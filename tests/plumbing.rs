@@ -320,6 +320,7 @@ fn summarize_feeds_the_log_to_the_model() {
                     timestamp: now_ms() - 3_600_000 + i as i64 * 1000,
                     sender_name: None,
                     from_own_device: true,
+                    attachments: Vec::new(),
                     mentions: Vec::new(),
                 })
                 .unwrap();
@@ -649,6 +650,7 @@ fn long_windows_are_chunked_and_reduced() {
                     timestamp: now_ms() - 3_600_000 + i as i64 * 1000,
                     sender_name: None,
                     from_own_device: true,
+                    attachments: Vec::new(),
                     mentions: Vec::new(),
                 })
                 .unwrap();

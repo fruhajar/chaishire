@@ -224,6 +224,7 @@ mod tests {
             timestamp: ts,
             sender_name: None,
             from_own_device: false,
+            attachments: Vec::new(),
             mentions: Vec::new(),
         }
     }

@@ -1,10 +1,10 @@
 use crate::clock;
 use crate::commands;
 use crate::config::Config;
-use crate::llm::{Llm, Turn};
+use crate::llm::{Llm, Turn, Vision};
 use crate::rpc::Rpc;
 use crate::search::Search;
-use crate::signal::{Api, Incoming, Thread, parse_envelope};
+use crate::signal::{Api, Attachment, Incoming, Thread, parse_envelope};
 use crate::store::Store;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -166,6 +166,77 @@ impl<'a> Bot<'a> {
         }
     }
 
+    /// None when there is nothing to look at, or vision is off.
+    fn look_at_pictures(&mut self, inc: &Incoming, caption: &str) -> Option<String> {
+        let cfg = self.cfg;
+        let images: Vec<&Attachment> =
+            inc.attachments.iter().filter(|a| a.is_image()).collect();
+        if images.is_empty() {
+            return None;
+        }
+        let vision = Vision::new(&cfg.vision);
+        if !vision.enabled() {
+            // Said once per message rather than silently ignored: a picture that
+            // vanishes into nothing looks like a broken bot.
+            return Some("I cannot see pictures: vision.url is not set.".to_string());
+        }
+
+        let first = images[0];
+        let path = std::path::Path::new(&cfg.vision.attachments_dir).join(&first.id);
+        let bytes = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > cfg.vision.max_bytes => {
+                return Some(format!(
+                    "that picture is {:.1} MB and my limit is {:.1} MB; send a smaller one",
+                    meta.len() as f64 / 1e6,
+                    cfg.vision.max_bytes as f64 / 1e6
+                ));
+            }
+            Ok(_) => std::fs::read(&path),
+            Err(e) => {
+                eprintln!("[chai] attachment {}: {e}", first.id);
+                return Some("I was sent a picture but cannot find the file.".to_string());
+            }
+        };
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[chai] attachment {}: {e}", first.id);
+                return Some("I was sent a picture but could not read it.".to_string());
+            }
+        };
+
+        let mut hint = caption.trim().to_string();
+        if let Some(name) = &first.filename {
+            hint.push_str(&format!(" (file name: {name})"));
+        }
+        let started = std::time::Instant::now();
+        let out = vision.look(&bytes, &first.content_type, &hint);
+
+        if cfg.vision.delete_after {
+            // signal-cli keeps every attachment it receives otherwise.
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!("[chai] could not delete {}: {e}", path.display());
+            }
+        }
+
+        Some(match out {
+            Ok(text) => {
+                println!(
+                    "[chai] {:?} looked at {} ({:.0}s)",
+                    inc.thread,
+                    first.content_type,
+                    started.elapsed().as_secs_f32()
+                );
+                if images.len() > 1 {
+                    format!("{text}\n(I looked at the first of {} pictures)", images.len())
+                } else {
+                    text
+                }
+            }
+            Err(e) => format!("(vision: {e})"),
+        })
+    }
+
     /// Why a message that arrived got no reply. Silence is otherwise
     /// indistinguishable from never having received it.
     fn note_declined(&self, reason: &str) {
@@ -213,6 +284,19 @@ impl<'a> Bot<'a> {
                 account: self.cfg.signal.account.clone(),
             }
             .typing(&inc.thread, false);
+        }
+
+        // A picture is its own path: the vision model is a different server and
+        // the caption is the question.
+        if let Some(reply) = self.look_at_pictures(inc, prompt) {
+            if self.cfg.signal.typing_indicator {
+                Api {
+                    rpc: &mut self.rpc,
+                    account: self.cfg.signal.account.clone(),
+                }
+                .typing(&inc.thread, true);
+            }
+            return self.say(&inc.thread, &reply);
         }
 
         if let Some((name, args)) = commands::split(prompt) {

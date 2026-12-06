@@ -98,6 +98,32 @@ they cost prefill once rather than per message.
 `task_temperature`, with no examples, because a verdict wants the job done rather
 than a voice imitated.
 
+### Pictures
+
+Send a picture and it says what it sees, with the caption and file name passed
+along as hints, since a caption is usually the actual question. Off by default:
+set `[vision] url` and run the second backend.
+
+**It is a second `llama-server` on purpose.** Loading a vision projector into the
+chat server disables `--cache-reuse` for every request, and re-prefilling a whole
+thread on every message costs far more than the occasional picture is worth.
+`deploy/llama-vision.service` runs one on port 8090 from `CHAI_VISION_MODEL`,
+which needs a repo that ships an `mmproj` file (the unsloth Qwen3.5 repos do,
+which is why the chat unit passes `--no-mmproj`).
+
+Expect it to be slow. Image tokens dominate the context and the projector runs
+on the same four cores, so a photo is tens of seconds, and generation blocks the
+loop while it happens. Pictures over `max_bytes` are refused with a reason
+instead of queued, because there is no image library here to downscale with.
+
+Two details worth knowing. An attachment id is used as a file name, so ids that
+could escape the attachments directory are dropped rather than sanitised, with a
+test for the obvious attempts. And `delete_after` removes the file once it has
+been looked at, because signal-cli keeps every attachment it receives whether or
+not anything uses it, which is other people's pictures accumulating on disk for
+no reason. That applies only to files the bot read: anything it never looked at
+is still sitting in `~/.local/share/signal-cli/attachments`.
+
 ### The message log
 
 `/summarize` needs messages the bot was never asked to answer, so it appends what
@@ -564,7 +590,8 @@ deleted in Signal from one they did not.
   before it lands. Fixing it properly needs a re-ping thread.
 - Conversational context lives in memory, so a restart forgets every thread. The
   message log on disk survives, so `/summarize` does not care.
-- Attachments, reactions and voice notes are ignored. Text only. A quoted message
+- Reactions and voice notes are ignored, and non-image attachments are seen but
+  not read. A quoted message
   is read only far enough to know that its mentions are not addressed to the bot.
 - No streaming: the reply arrives whole, after the full generation.
 - Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire exits

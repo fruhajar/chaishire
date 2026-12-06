@@ -1,0 +1,26 @@
+[Unit]
+Description=llama-server with a vision projector, for chaishire's picture replies
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/chaishire/env
+# A second server on purpose. Loading a projector into the chat server disables
+# --cache-reuse for every request, and re-prefilling a whole thread on every
+# message costs far more than looking at the occasional picture.
+#
+# No --cache-reuse here either: multimodal does not support it, and a picture is
+# a one-off anyway. -c 4096 because image tokens are the bulk of the context.
+ExecStart=/usr/bin/env llama-server \
+    -hf ${CHAI_VISION_MODEL} \
+    --jinja \
+    --reasoning off \
+    -c 4096 \
+    -t 4 \
+    -lm mmap \
+    --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

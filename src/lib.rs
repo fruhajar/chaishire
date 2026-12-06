@@ -1,3 +1,4 @@
+pub mod base64;
 pub mod bot;
 pub mod clock;
 pub mod commands;

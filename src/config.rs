@@ -10,6 +10,8 @@ pub struct Config {
     pub store: Store,
     #[serde(default)]
     pub search: Search,
+    #[serde(default)]
+    pub vision: Vision,
     /// E.164 to display name, used in logged transcripts so a summary reads as
     /// names rather than numbers.
     #[serde(default)]
@@ -77,6 +79,47 @@ impl Default for Store {
             retention_days: default_retention(),
             summary_chars: default_summary_chars(),
             max_chunks: default_max_chunks(),
+        }
+    }
+}
+
+/// Looking at pictures. A second llama-server with a vision projector, because
+/// loading one into the chat server disables --cache-reuse for every request,
+/// and re-prefilling a whole thread per message costs more than vision is worth.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vision {
+    /// Empty disables it, which is the default.
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_vision_prompt")]
+    pub prompt: String,
+    /// Bigger pictures are refused with a reason rather than queued: there is
+    /// no image library here to downscale with, and a 12 MP photo on four cores
+    /// is minutes.
+    #[serde(default = "default_vision_max_bytes")]
+    pub max_bytes: u64,
+    #[serde(default = "default_vision_timeout")]
+    pub timeout_secs: u64,
+    /// Where signal-cli has already written the file.
+    #[serde(default = "default_attachments_dir")]
+    pub attachments_dir: String,
+    /// Delete the file once it has been looked at. signal-cli keeps every
+    /// attachment it receives otherwise, which is other people's pictures
+    /// accumulating on disk for no reason.
+    #[serde(default = "yes")]
+    pub delete_after: bool,
+}
+
+impl Default for Vision {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            prompt: default_vision_prompt(),
+            max_bytes: default_vision_max_bytes(),
+            timeout_secs: default_vision_timeout(),
+            attachments_dir: default_attachments_dir(),
+            delete_after: true,
         }
     }
 }
@@ -271,6 +314,21 @@ fn default_results() -> usize {
 fn default_search_timeout() -> u64 {
     20
 }
+fn default_vision_prompt() -> String {
+    "Say what is in this picture, in at most three sentences of plain text. \
+     Describe only what you can see. If the caption or file name asks something \
+     specific, answer that."
+        .into()
+}
+fn default_vision_max_bytes() -> u64 {
+    4 * 1024 * 1024
+}
+fn default_vision_timeout() -> u64 {
+    600
+}
+fn default_attachments_dir() -> String {
+    "$HOME/.local/share/signal-cli/attachments".into()
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -279,6 +337,10 @@ impl Config {
             toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
+        cfg.vision.attachments_dir = expand(&cfg.vision.attachments_dir);
+        if !cfg.vision.url.is_empty() && !cfg.vision.url.starts_with("http://") {
+            return Err("vision.url must be plain http://: chaishire speaks no TLS".into());
+        }
         if !cfg.search.url.is_empty() && !cfg.search.url.starts_with("http://") {
             return Err("search.url must be plain http://: chaishire speaks no TLS".into());
         }

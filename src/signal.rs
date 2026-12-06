@@ -8,6 +8,22 @@ pub enum Thread {
     Group(String),
 }
 
+/// A file signal-cli has already written to its attachments directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    /// signal-cli's id, which is also the file name on disk.
+    pub id: String,
+    pub content_type: String,
+    pub filename: Option<String>,
+    pub size: u64,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        self.content_type.starts_with("image/")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Incoming {
     pub thread: Thread,
@@ -21,6 +37,7 @@ pub struct Incoming {
     pub sender_name: Option<String>,
     /// True when this arrived as a sync transcript from another of our devices.
     pub from_own_device: bool,
+    pub attachments: Vec<Attachment>,
     /// Every identifier Signal attached to an @mention in this message: number,
     /// uuid and name as sent, since which of them is populated varies.
     pub mentions: Vec<String>,
@@ -32,7 +49,12 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     let timestamp = env.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
 
     if let Some(dm) = env.get("dataMessage") {
-        let text = nonempty(dm.get("message"))?;
+        let attachments = parse_attachments(dm.get("attachments"));
+        // A picture with no caption is still a message worth answering.
+        let text = nonempty(dm.get("message")).unwrap_or_default();
+        if text.is_empty() && attachments.is_empty() {
+            return None;
+        }
         // JSON null is Some(Value::Null), not None, so or_else on get() never
         // falls through: with phone number privacy sourceNumber is null and
         // this silently dropped every message until 2026-12-06.
@@ -51,6 +73,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
                 .and_then(Value::as_i64)
                 .unwrap_or(timestamp),
             from_own_device: false,
+            attachments,
             mentions: mention_ids(dm),
         });
     }
@@ -58,7 +81,11 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     // A linked device sees our own outgoing messages as sent transcripts; that is
     // how Note-to-Self and anything typed on the phone reaches us.
     let sent = env.get("syncMessage")?.get("sentMessage")?;
-    let text = nonempty(sent.get("message"))?;
+    let attachments = parse_attachments(sent.get("attachments"));
+    let text = nonempty(sent.get("message")).unwrap_or_default();
+    if text.is_empty() && attachments.is_empty() {
+        return None;
+    }
     let thread = match group_id(sent) {
         Some(id) => Thread::Group(id),
         None => {
@@ -82,8 +109,49 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
             .and_then(Value::as_i64)
             .unwrap_or(timestamp),
         from_own_device: true,
+        attachments,
         mentions: mention_ids(sent),
     })
+}
+
+/// The id becomes a path under the attachments directory, so anything that
+/// could escape it is dropped rather than sanitised.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn parse_attachments(list: Option<&Value>) -> Vec<Attachment> {
+    let Some(rows) = list.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|a| {
+            let id = a.get("id").and_then(Value::as_str)?;
+            if !safe_id(id) {
+                eprintln!("[chai] ignoring an attachment with a suspicious id");
+                return None;
+            }
+            Some(Attachment {
+                id: id.to_string(),
+                content_type: a
+                    .get("contentType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+                filename: a
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_string),
+                size: a.get("size").and_then(Value::as_u64).unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 /// Which account each @mention points at. Clients populate different keys, so
@@ -340,12 +408,67 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_with_no_caption_is_still_a_message() {
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 20i64,
+            "dataMessage": {
+                "timestamp": 20i64,
+                "message": Value::Null,
+                "attachments": [{
+                    "id": "aBc-1_2.jpg", "contentType": "image/jpeg",
+                    "filename": "cat.jpg", "size": 12345u64
+                }]
+            }
+        });
+        let inc = parse_envelope(&env, ME).expect("a caption-less picture must not be dropped");
+        assert_eq!(inc.text, "");
+        assert_eq!(inc.attachments.len(), 1);
+        assert!(inc.attachments[0].is_image());
+        assert_eq!(inc.attachments[0].filename.as_deref(), Some("cat.jpg"));
+    }
+
+    /// The id is used as a file name, so anything that could escape the
+    /// attachments directory is dropped rather than cleaned up.
+    #[test]
+    fn hostile_attachment_ids_are_dropped() {
+        for id in ["../../etc/passwd", "/etc/passwd", ".hidden", "", "a/b", "x\u{0}y"] {
+            let env = json!({
+                "sourceNumber": "+420999888777",
+                "timestamp": 21i64,
+                "dataMessage": {
+                    "timestamp": 21i64, "message": "look",
+                    "attachments": [{"id": id, "contentType": "image/png", "size": 1u64}]
+                }
+            });
+            let inc = parse_envelope(&env, ME).unwrap();
+            assert!(inc.attachments.is_empty(), "accepted a bad id: {id:?}");
+        }
+    }
+
+    #[test]
+    fn a_voice_note_is_not_an_image() {
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 22i64,
+            "dataMessage": {
+                "timestamp": 22i64, "message": "",
+                "attachments": [{"id": "snd1", "contentType": "audio/aac", "size": 999u64}]
+            }
+        });
+        let inc = parse_envelope(&env, ME).unwrap();
+        assert_eq!(inc.attachments.len(), 1);
+        assert!(!inc.attachments[0].is_image());
+    }
+
+    #[test]
     fn nothing_to_answer() {
         for env in [
             json!({"receiptMessage": {"when": 1i64, "isRead": true}}),
             json!({"typingMessage": {"action": "STARTED"}}),
             json!({"dataMessage": {"reaction": {"emoji": "\u{1F431}"}}}),
             json!({"dataMessage": {"message": "   "}}),
+            json!({"dataMessage": {"message": "", "attachments": []}}),
             json!({"syncMessage": {"readMessages": []}}),
         ] {
             assert!(parse_envelope(&env, ME).is_none(), "should ignore {env}");

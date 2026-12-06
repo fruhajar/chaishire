@@ -106,6 +106,9 @@ SIGNAL_ACCOUNT=$acct
 CHAI_MODEL=$model
 # The SearXNG instance /news and /fact-check search, read by search-proxy.
 SEARXNG_UPSTREAM=$upstream
+# A vision-capable repo for llama-vision.service, e.g.
+# unsloth/Qwen3.5-2B-GGUF:Q4_K_M, whose repo ships an mmproj file.
+CHAI_VISION_MODEL=${CHAI_VISION_MODEL:-}
 EOF
     echo "model: $model"
     install -m644 "$HERE"/*.service "$UNIT_DIR/"

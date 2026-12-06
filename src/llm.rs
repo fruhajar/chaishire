@@ -1,4 +1,4 @@
-use crate::config::{Example, Llm as LlmCfg};
+use crate::config::{Example, Llm as LlmCfg, Vision as VisionCfg};
 use crate::http::post_json;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -136,6 +136,62 @@ pub fn strip_thinking(text: &str) -> String {
         }
     }
     s.trim().to_string()
+}
+
+/// A llama-server started with a vision projector. Separate from `Llm` because
+/// it is a separate process on a separate port, for the cache-reuse reason in
+/// the config comment.
+pub struct Vision<'a> {
+    cfg: &'a VisionCfg,
+}
+
+impl<'a> Vision<'a> {
+    pub fn new(cfg: &'a VisionCfg) -> Self {
+        Self { cfg }
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.cfg.url.trim().is_empty()
+    }
+
+    /// `hint` is whatever the sender wrote with the picture, plus the file name:
+    /// a caption is usually the question.
+    pub fn look(&self, image: &[u8], mime: &str, hint: &str) -> Result<String, String> {
+        if !self.enabled() {
+            return Err("no vision backend: set vision.url".into());
+        }
+        let mut text = self.cfg.prompt.clone();
+        if !hint.trim().is_empty() {
+            text.push_str("\n\nWhat came with it: ");
+            text.push_str(hint.trim());
+        }
+        let data_url = format!("data:{mime};base64,{}", crate::base64::encode(image));
+        let req = json!({
+            "model": "local",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]}],
+            "max_tokens": 300,
+            "temperature": 0.2,
+            "stream": false,
+        });
+        let body = post_json(
+            &format!("{}/v1/chat/completions", self.cfg.url.trim_end_matches('/')),
+            &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+            Duration::from_secs(self.cfg.timeout_secs),
+        )?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
+        let out = strip_thinking(
+            v["choices"][0]["message"]["content"]
+                .as_str()
+                .ok_or_else(|| format!("no content: {}", &body[..body.len().min(200)]))?,
+        );
+        if out.is_empty() {
+            return Err("the vision model returned nothing usable".into());
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

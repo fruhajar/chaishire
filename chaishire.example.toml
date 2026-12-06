@@ -130,3 +130,22 @@ timeout_secs = 20
 # Unlisted senders show as the last four digits.
 [names]
 # "+420111222333" = "Jerry"
+
+# Looking at pictures, through a second llama-server started with a vision
+# projector (deploy/llama-vision.service, port 8090). Empty disables it, which is
+# the default: a projector in the chat server would disable --cache-reuse for
+# every request, and re-prefilling the thread per message costs more than vision
+# is worth.
+[vision]
+url = ""                      # e.g. "http://127.0.0.1:8090"
+# The caption and file name are appended as hints, since a caption is usually
+# the actual question.
+prompt = """Say what is in this picture, in at most three sentences of plain \
+text. Describe only what you can see. If the caption or file name asks \
+something specific, answer that."""
+max_bytes = 4194304           # bigger is refused with a reason: no downscaler here
+timeout_secs = 600            # a photo on four cores is slow
+attachments_dir = "$HOME/.local/share/signal-cli/attachments"
+# signal-cli keeps every attachment it receives; this deletes the ones the bot
+# actually looked at.
+delete_after = true

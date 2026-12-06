@@ -54,7 +54,9 @@ backlog:
 - **No agent loop or tools.** Every turn that considers tools costs prefill, and
   prefill here is 107 tok/s. A 2B is also a poor tool caller, so the loop would
   spend the budget deciding badly.
-- **No image generation or vision.** Nothing on this machine has the GPU for it.
+- **No image generation.** Nothing on this machine has the GPU for it. Vision,
+  on the other hand, turned out to be affordable on a second `llama-server`, at
+  tens of seconds a picture.
 - **No MCP.** Same reason as tools, plus it is a capability surface, and the
   injection note above explains why this bot has deliberately few.
 - **No per-group models.** One `llama-server`, one model, chosen by measurement.
