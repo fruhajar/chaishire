@@ -50,6 +50,24 @@ curl -s 'http://127.0.0.1:8888/search?q=prague+trams&format=json' | head -c 200
 
 JSON means done. HTML or a 403 means one of the two settings above did not take.
 
+## 3b. If the instance is HTTPS
+
+chaishire speaks no TLS by design, and `Config::load` refuses a `search.url`
+that is not plain `http://`. For an instance behind HTTPS, terminate it on
+loopback:
+
+```
+python3 deploy/search-proxy.py --listen 127.0.0.1:8088 --upstream https://searx.example
+```
+
+Then `search.url = "http://127.0.0.1:8088"`. It forwards only `/search`, so it
+cannot serve as a general proxy, and it logs the path without the query string
+because the query is what the user searched for.
+
+A public instance is worth thinking about twice: the operator sees your query
+text and your address, many refuse `format=json`, and many rate-limit anything
+that is not a browser. Your own instance has none of those problems.
+
 ## 4. Point chaishire at it
 
 In `~/.config/chaishire/chaishire.toml`:
