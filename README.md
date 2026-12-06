@@ -147,6 +147,14 @@ which is why the chat unit passes `--no-mmproj`). Check the start logged
 `image input is not supported` to every picture, and the unit refuses to start
 on an empty `CHAI_VISION_MODEL` for that reason.
 
+The vision model is whichever repo carries the projector, which is usually a
+stock one, so pictures are answered by a model with its refusal behaviour intact
+even when the chat model is abliterated. To pair a projector with a different
+language model, set `CHAI_VISION_MMPROJ` to an `mmproj-*.gguf` path: the unit
+passes it through, and the projector should still map into an abliterated model
+since that edit does not change the architecture. Unverified, so check the
+descriptions stay sane rather than assuming.
+
 Expect it to be slow. Image tokens dominate the context and the projector runs
 on the same four cores, so a photo is tens of seconds, and generation blocks the
 loop while it happens. Pictures over `max_bytes` are refused with a reason

@@ -14,15 +14,20 @@ EnvironmentFile=%h/.config/chaishire/env
 # The repo must ship an mmproj file: llama.cpp loads it automatically and logs
 # "loaded multimodal model". Without one the server starts happily and answers
 # "image input is not supported", so the start is gated on the variable instead.
-ExecStartPre=/usr/bin/env sh -c '[ -n "$CHAI_VISION_MODEL" ] || { echo "CHAI_VISION_MODEL is empty; see deploy/setup.sh install"; exit 1; }'
-ExecStart=/usr/bin/env llama-server \
-    -hf ${CHAI_VISION_MODEL} \
-    --jinja \
-    --reasoning off \
-    -c 4096 \
-    -t 4 \
-    -lm mmap \
-    --host 127.0.0.1 --port 8090
+# The repo must bring a projector: llama.cpp loads one automatically from the
+# -hf repo and logs "loaded multimodal model". Without it the server starts
+# happily and answers "image input is not supported".
+#
+# CHAI_VISION_MMPROJ pairs a projector with a different language model, which is
+# how an abliterated model gets vision: the abliterated repos ship no projector,
+# but the edit is a projection on the write matrices rather than a change of
+# architecture, so the stock projector should still map into it. Unverified, and
+# worth checking the descriptions stay sane.
+ExecStart=/usr/bin/env sh -c 'test -n "$CHAI_VISION_MODEL" || { echo "CHAI_VISION_MODEL is empty; see deploy/setup.sh install"; exit 1; }; \
+    exec llama-server -hf "$CHAI_VISION_MODEL" \
+        ${CHAI_VISION_MMPROJ:+--mmproj "$CHAI_VISION_MMPROJ"} \
+        --jinja --reasoning off -c 4096 -t 4 -lm mmap \
+        --host 127.0.0.1 --port 8090'
 Restart=always
 RestartSec=5
 
