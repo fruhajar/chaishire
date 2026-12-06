@@ -19,25 +19,34 @@ addition rather than a rewrite:
   Signal network
         |
   signal-cli daemon ---- unix socket, JSON-RPC 2.0 ---- chaishire
-        |                                                   |
-  linked device on your own number           HTTP /v1/chat/completions
-                                                            |
-                                                      llama-server
+        |                                                |    |  \
+  its own number, or a                                   |    |   `--- SearXNG
+  linked device on yours      HTTP /v1/chat/completions --'    |        (optional)
+                                      |                        |
+                                llama-server          JSONL message log
+                                                      (for /summarize)
 ```
 
-`chaishire` is ~700 lines of Rust over `serde_json` and `toml`. No async runtime,
-no HTTP crate, no TLS: the only socket that leaves the box is signal-cli's, which
-brings its own encryption.
+`chaishire` is about 2300 lines of Rust over `serde`, `serde_json` and `toml`. No
+async runtime, no HTTP crate, no TLS: every socket it opens is on loopback or a
+unix path, and the one that leaves the box is signal-cli's, which brings its own
+encryption.
 
 ## What it does
 
-- **Note to Self is the command channel.** Message yourself, the model answers in
-  the same thread. No second phone number, no group to set up.
-- Answers in allowlisted DMs and groups when the message starts with `chai`, or,
-  with `mention_only`, when the account is @mentioned and only then.
-- Everything not allowlisted is ignored, including your own outgoing messages to
-  other people. Default config answers in Note to Self only.
+- **Summoned, not listening.** On its own number with `mention_only`, it answers
+  when the account is @mentioned in a permitted group, and stays quiet otherwise.
+  A mention of somebody else, or one carried inside a quoted message, is not an
+  address.
+- **Or riding on your own number**, as a linked device, where Note to Self
+  becomes a private command channel and the trigger word `chai` gates everything
+  else. Both modes are config, not code.
+- Nine slash commands, from `/joke` to `/summarize`, listed below.
+- Logs what it sees so `/summarize` can look back further than the few turns it
+  keeps in memory.
 - Sends a read receipt and a typing indicator so you know it picked the message up.
+- **Every message it declines says why** in the journal. Silence with no reason
+  printed means the message never arrived, which is a different problem.
 
 ## Commands
 
@@ -76,8 +85,10 @@ so summaries do not summarise their own invocations. Set `store.enabled = false`
 and nothing is written, at the cost of `/summarize` seeing only the current
 conversation.
 
-Set `[names]` in the config to render transcripts as names; unlisted senders
-appear as the last four digits of their number rather than the number itself.
+Transcripts are rendered with names, not identifiers: `[names]` in the config
+wins, then whatever display name Signal attached to the sender, then the last
+four characters of the identifier. That order matters because with phone number
+privacy the identifier is a bare UUID.
 
 ### Search
 
@@ -190,21 +201,25 @@ thermal and filesystem settings that decide whether this laptop is usable.
 
 ### 0. Get the code onto the laptop
 
-Copy the project across, without the 353 MB of build artifacts. The source is
-140 KB:
-
 ```sh
-rsync -av --filter=':- .gitignore' /path/to/work/chaishire/ you@laptop:~/chaishire/
+git clone https://github.com/fruhajar/chaishire.git ~/chaishire
 ```
 
-Run that from your own machine, not from inside a container: `/work` is the
-container's view of the bind mount, so use the host path. The trailing slashes
-matter. `--filter=':- .gitignore'` makes rsync honour `.gitignore`, so `target/`
-and your real `chaishire.toml` stay behind.
+Updates afterwards are `git -C ~/chaishire pull && ~/chaishire/deploy/setup.sh
+install`. Nothing in the repo holds your configuration: that lives in
+`~/.config/chaishire`, so a clone or a pull never touches it.
 
-Then build on the laptop rather than copying a binary, which `deploy/setup.sh
-install` does for you in step 4. Same architecture, but a binary built against a
-different glibc is a pointless thing to debug.
+Working from an unpushed copy instead, rsync honours `.gitignore`, which keeps
+the build artifacts and your real `chaishire.toml` behind. The trailing slashes
+matter:
+
+```sh
+rsync -av --filter=':- .gitignore' /path/to/chaishire/ you@laptop:~/chaishire/
+```
+
+Either way, build on the laptop rather than copying a binary, which
+`deploy/setup.sh install` does for you in step 4. Same architecture, but a binary
+built against a different glibc is a pointless thing to debug.
 
 ### 1. Prerequisites
 
@@ -217,12 +232,26 @@ deploy/setup.sh check
   releases page and skip Java entirely.
 - **llama.cpp** for `llama-server` (distro package, or build it).
 - **cargo** to build this.
+- **python3**, for `setup.sh groups`, `deploy/rpc.py`, `bench.py` and `sweep.py`.
 - **qrencode**, only for the linking step.
 
-### 2. Link signal-cli to your account
+### 2. Give it a Signal identity
 
-This makes the laptop a linked device, like Signal Desktop. It does not take over
-your number and your phone keeps working.
+Two ways, differing in config only. **Its own number** is what this is built
+around; a linked device is the cheaper way to try it.
+
+**A. Its own number.** The laptop becomes a primary device for a dedicated
+account, so the bot sees only the groups you add it to. Needs a number that can
+receive one SMS, once. The full walkthrough, including which eSIMs work and how
+to keep the number alive, is in [Its own number](#its-own-number) below. Once
+registered:
+
+```sh
+deploy/setup.sh account +1BOTNUMBER   # writes it to both files that hold it
+```
+
+**B. A linked device on your own number.** Like Signal Desktop: your phone keeps
+working, and Note to Self becomes the private command channel.
 
 ```sh
 deploy/setup.sh link
@@ -283,16 +312,42 @@ journalctl --user -fu llama-server -u signal-cli -u chaishire
 sudo loginctl enable-linger "$USER"   # keep answering with the lid shut
 ```
 
+It restarts all three rather than relying on `enable --now`, which leaves an
+already-running unit alone: that is how a signal-cli daemon ends up still serving
+the previous account while everything else has moved on.
+
 Then edit `~/.config/chaishire/chaishire.toml` for groups and DMs:
 
 ```sh
-deploy/setup.sh groups     # prints group ids for allow_groups
+deploy/setup.sh groups     # group ids, membership state, via the running daemon
 systemctl --user restart chaishire
+```
+
+The rest of `setup.sh`, all of which assumes the three user units:
+
+| | |
+|---|---|
+| `check` | what is missing, and whether the account agrees in both files |
+| `account [+E164]` | show or set the number in `env` **and** the toml |
+| `model [REPO:QUANT]` | show or switch `CHAI_MODEL`, reload the backend, print what serves |
+| `groups` | group ids, flagging `PENDING-INVITE` and `NOT-A-MEMBER` |
+| `stop` / `start` | all three in dependency order |
+| `units` | reinstall the unit files after editing them |
+
+`deploy/rpc.py` talks to the daemon's socket directly, which is the way to call
+signal-cli while the daemon holds the account lock:
+
+```sh
+python3 deploy/rpc.py "$XDG_RUNTIME_DIR/signal-cli/socket" updateProfile '{"avatar":"/path/to.png"}'
+python3 deploy/rpc.py "$XDG_RUNTIME_DIR/signal-cli/socket" --watch   # raw envelopes
 ```
 
 ### 5. Try it
 
-Message yourself in Note to Self. For a first smoke test without systemd:
+@mention the bot in a permitted group, or message yourself in Note to Self on a
+linked device. Start with `/usage`: it answers locally, so a reply proves the
+whole Signal path without involving the model. For a first smoke test without
+systemd:
 
 ```sh
 cargo run -- --config ~/.config/chaishire/chaishire.toml --once
@@ -301,11 +356,12 @@ cargo run -- --config ~/.config/chaishire/chaishire.toml --once
 `--once` handles exactly one message and exits, which makes a bad socket path or a
 dead backend obvious immediately.
 
-## Variant: its own number instead of your device
+## Its own number
 
-A dedicated account makes the laptop a **primary** device rather than a linked one.
-Blast radius shrinks to nothing (it sees only what you send it) and Note to Self
-stops being the channel: you DM the bot directly instead.
+A dedicated account makes the laptop a **primary** device rather than a linked
+one. Blast radius shrinks to nothing, since it sees only the groups you add it
+to, and Note to Self stops being the channel: you @mention it in a group
+instead.
 
 ### Getting a number
 
@@ -388,6 +444,33 @@ Two hazards specific to a dedicated account:
   three month window and signal-cli lags one to two months behind it, so updating
   signal-cli is a standing quarterly chore, not a one-off install.
 
+## When it stays silent
+
+In order, because each step rules out a layer:
+
+1. **Is anything arriving?** `ls ~/.local/state/chaishire/log/`. Every envelope is
+   appended before any accept decision, so a file there means messages reach the
+   bot and the problem is a rule. An empty directory means they do not, and
+   nothing in the bot's configuration can explain it.
+2. **Did it decline, and why?** `journalctl --user -u chaishire --since "5 min ago"`
+   prints a reason for every declined message, up to eight per run: a group not in
+   `allow_groups` (with the id it saw, to paste in), a mention matching neither
+   the account nor `signal.uuid`, a message mentioning nobody under
+   `mention_only`, or a DM without the trigger word.
+3. **Is the daemon delivering?** Stop the bot and watch the socket raw:
+   `systemctl --user stop chaishire` then
+   `python3 deploy/rpc.py "$XDG_RUNTIME_DIR/signal-cli/socket" --watch`. JSON on a
+   new message means the daemon is fine.
+4. **Is it the account?** The number lives in `env` for signal-cli and in the toml
+   for the bot. `setup.sh check` compares them, the binary refuses to start on a
+   mismatch, and `setup.sh account` is the only thing that should write either.
+
+Two traps worth knowing before they cost an evening. A running daemon holds the
+account lock, so plain `signal-cli` commands block with *Config file is in use by
+another instance* while it is up; use `deploy/rpc.py`, or stop the services. And
+a manual `signal-cli receive` **consumes** messages, so a message you tested with
+by hand will never reach the bot.
+
 ## Known limits
 
 - One message at a time. llama-server has a single slot by default and generation
@@ -395,8 +478,14 @@ Two hazards specific to a dedicated account:
   busy group.
 - Typing indicators expire after about 15 seconds, so a slow answer shows as idle
   before it lands. Fixing it properly needs a re-ping thread.
-- History lives in memory, so a restart forgets every thread.
-- Attachments, reactions, quotes and voice notes are ignored. Text only.
+- Conversational context lives in memory, so a restart forgets every thread. The
+  message log on disk survives, so `/summarize` does not care.
+- `/summarize` truncates rather than chunking: a window longer than
+  `store.summary_chars` is summarised from its tail only, with the dropped count
+  stated. Chunked summarisation is the top item in
+  [docs/from-crawly.md](docs/from-crawly.md).
+- Attachments, reactions and voice notes are ignored. Text only. A quoted message
+  is read only far enough to know that its mentions are not addressed to the bot.
 - No streaming: the reply arrives whole, after the full generation.
 - Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire exits
   and systemd starts it again five seconds later.
@@ -404,20 +493,27 @@ Two hazards specific to a dedicated account:
 ## Tests
 
 ```sh
-cargo test      # 9 tests
+cargo test      # 49 tests
 cargo clippy --all-targets
 ```
 
 `tests/plumbing.rs` runs the real transports against fakes: a unix-socket server
 speaking signal-cli's JSON-RPC and a TCP server speaking the OpenAI chat API. It
-asserts the Note-to-Self round trip (including that a `<think>` block is stripped
-and the reply is addressed back to your own number) and that a stranger's DM
-produces no traffic at all. Envelope parsing is covered separately, against the
-shapes signal-cli actually emits: group messages, sync transcripts from your own
-phone, receipts, typing and reaction-only envelopes.
+covers the Note-to-Self round trip (including a stripped `<think>` block), a
+stranger's DM producing no traffic at all, `/usage` answering without costing a
+generation, `/summarize` handing a seeded log to the model with names substituted,
+a group that answers only when mentioned, and `allow_groups = ["*"]` admitting a
+group that was never listed while an empty list still admits none.
 
-Not verified anywhere yet: a real signal-cli, a real model, real Signal delivery.
-The first real run is on the laptop.
+The rest is unit tested where the cost of being wrong is silence: envelope shapes
+signal-cli actually emits (including `sourceNumber: null`, which dropped every
+message until it was fixed), mentions inside quotes, the chunked HTTP decoder
+against multibyte boundaries and malformed framing, civil-date arithmetic and
+window parsing, log retention and file permissions, and every command's rendering.
+
+Verified against the real thing as of 2026-12-06: signal-cli delivery, a real
+model, real Signal messages in a group and a DM. What is still unverified is
+SearXNG, so `/news` and `/fact-check` have never run against a live instance.
 
 ## The seam for iteration 2
 
