@@ -167,6 +167,14 @@ pub struct Signal {
     /// stops working there, which is the point: being addressed is explicit.
     #[serde(default)]
     pub mention_only: bool,
+    /// Minutes /stay lasts when no number is given.
+    #[serde(default = "default_stay_minutes")]
+    pub stay_minutes: i64,
+    /// The hard ceiling. While staying, every message in the thread reaches the
+    /// model, which is CPU and an injection surface, so this is not unbounded
+    /// and 0 disables /stay entirely.
+    #[serde(default = "default_stay_max_minutes")]
+    pub stay_max_minutes: i64,
     #[serde(default = "yes")]
     pub typing_indicator: bool,
     #[serde(default = "yes")]
@@ -295,6 +303,12 @@ fn default_history_turns() -> usize {
 }
 fn default_timeout() -> u64 {
     180
+}
+fn default_stay_minutes() -> i64 {
+    10
+}
+fn default_stay_max_minutes() -> i64 {
+    30
 }
 fn default_log_dir() -> String {
     "$HOME/.local/state/chaishire/log".into()

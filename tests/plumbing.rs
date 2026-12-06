@@ -57,10 +57,18 @@ fn fake_llm(reply: &'static str) -> (String, mpsc::Receiver<Value>, thread::Join
     (url, rx, handle)
 }
 
-/// Pushes one notification, then answers every request with a send timestamp.
 fn fake_signal(
     name: &str,
     notification: String,
+) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    fake_signal_seq(name, vec![notification])
+}
+
+/// Pushes each notification in turn, then answers every request with a send
+/// timestamp. listAccounts is answered so the bot can learn its own uuid.
+fn fake_signal_seq(
+    name: &str,
+    notifications: Vec<String>,
 ) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
     let path = std::env::temp_dir().join(format!("chai-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -69,8 +77,10 @@ fn fake_signal(
     let handle = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
-        writer.write_all(notification.as_bytes()).unwrap();
-        writer.write_all(b"\n").unwrap();
+        for n in &notifications {
+            writer.write_all(n.as_bytes()).unwrap();
+            writer.write_all(b"\n").unwrap();
+        }
         writer.flush().unwrap();
         for line in BufReader::new(stream).lines() {
             let Ok(line) = line else { break };
@@ -738,4 +748,87 @@ fn the_account_uuid_is_learned_from_the_daemon() {
     }
     assert!(methods.contains(&"listAccounts".to_string()), "{methods:?}");
     let _ = std::fs::remove_dir_all(log_dir("uuid"));
+}
+
+/// /stay makes a mention_only thread answer plain messages, /shut ends it.
+#[test]
+fn staying_answers_without_being_named() {
+    let group = "Z3JvdXA=";
+    let msg = |text: &str, ts: i64| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "receive",
+            "params": {"envelope": {
+                "sourceNumber": "+420999888777",
+                "timestamp": ts,
+                "dataMessage": {
+                    "timestamp": ts, "message": text,
+                    "groupInfo": {"groupId": group}
+                }
+            }}
+        })
+        .to_string()
+    };
+    // "chai /stay" is addressed by the trigger word, which mention_only ignores,
+    // so the first one carries a mention of the bot's learned uuid.
+    let mention = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000020000i64,
+            "dataMessage": {
+                "timestamp": 1700000020000i64,
+                "message": "\u{FFFC} /stay 5",
+                "groupInfo": {"groupId": group},
+                "mentions": [{"uuid": "11111111-2222-3333-4444-555555555555",
+                              "start": 0, "length": 1}]
+            }
+        }}
+    })
+    .to_string();
+
+    let (llm_url, asked, _llm) = fake_llm("I am here.");
+    let (socket, requests, _signal) = fake_signal_seq(
+        "stay",
+        vec![mention, msg("what about the trams?", 1700000021000), msg("/shut", 1700000022000),
+             msg("still there?", 1700000023000)],
+    );
+    let cfg = config_extra(
+        "stay",
+        &socket,
+        &llm_url,
+        &format!("allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false"),
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    for _ in 0..4 {
+        bot.run_once().unwrap();
+    }
+
+    let mut replies = Vec::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_millis(800)) {
+        if req["method"] == "send" {
+            replies.push(req["params"]["message"].as_str().unwrap_or("").to_string());
+        }
+    }
+    assert!(replies.len() >= 3, "stay, the plain question, and shut: {replies:?}");
+    assert!(replies[0].contains("5 minutes"), "{:?}", replies[0]);
+    assert!(replies[1].contains("I am here."), "a plain message must be answered: {replies:?}");
+    assert!(replies[2].contains("summoned"), "{:?}", replies[2]);
+    assert_eq!(replies.len(), 3, "after /shut the last message is ignored: {replies:?}");
+
+    // and the plain question actually reached the model
+    let mut prompts = Vec::new();
+    while let Ok(req) = asked.recv_timeout(std::time::Duration::from_millis(400)) {
+        prompts.push(
+            req["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert!(prompts.contains(&"what about the trams?".to_string()), "{prompts:?}");
+    assert!(!prompts.contains(&"still there?".to_string()), "{prompts:?}");
+    let _ = std::fs::remove_dir_all(log_dir("stay"));
 }

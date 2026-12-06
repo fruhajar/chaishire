@@ -66,6 +66,8 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/news <topic>` | search | headlines, verbatim, no model in the path |
 | `/fact-check <claim>` | search + model | SUPPORTED, CONTRADICTED or UNCLEAR, then why, from search results |
 | `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h, group threads only by default |
+| `/stay [minutes]` | nothing | answer this thread without being named, for a bounded while |
+| `/shut` | nothing | stop staying |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
 | `/status` | nothing | backend, context, log days, search |
 
@@ -77,6 +79,22 @@ model, because a model this small asked to digest news invents sources. And
 word: a leading token is far harder for a small model to hedge than a sentence
 is, and it says plainly enough that the answer came from search results rather
 than from the model's own knowledge.
+
+### Staying
+
+`/stay` suspends the mention requirement in one thread, so the bot answers plain
+messages, and `/shut` ends it. `/status` says how much is left.
+
+It is bounded on purpose. `stay_minutes` is the default and `stay_max_minutes`
+the ceiling an argument cannot exceed, because while staying **every** message in
+that thread goes to the model: that is CPU on four cores, a reply blocking the
+loop each time, and the widest injection surface the bot has, since nobody has
+to address it for its output to be steered. `stay_max_minutes = 0` disables the
+command outright.
+
+It lives in memory, so a restart leaves the bot summoned rather than listening,
+and expiry is noticed on the next message rather than announced, since there is
+no timer in the loop.
 
 ### Voice and length
 

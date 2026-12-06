@@ -22,6 +22,9 @@ pub struct Bot<'a> {
     /// Bounded: enough to debug a fresh mention_only setup, not enough to fill
     /// the journal from a busy group.
     declined_logged: std::cell::Cell<u32>,
+    /// Threads answering without being named, and when that stops. In memory
+    /// on purpose: a restart should leave the bot summoned, not listening.
+    staying: HashMap<Thread, i64>,
     /// Own account uuid, from config or asked of the daemon. Clients mention by
     /// uuid, so without this every mention of the bot looks like somebody else.
     uuid: String,
@@ -58,6 +61,7 @@ impl<'a> Bot<'a> {
             store,
             offset_secs,
             declined_logged: std::cell::Cell::new(0),
+            staying: HashMap::new(),
             uuid: cfg.signal.uuid.trim().to_string(),
         };
         if bot.uuid.is_empty() {
@@ -150,9 +154,25 @@ impl<'a> Bot<'a> {
         }
     }
 
+    /// Minutes left of a /stay here, if any. Expiry is lazy: there is no timer,
+    /// so it is noticed on the next message.
+    fn staying_until(&self, thread: &Thread) -> Option<i64> {
+        let until = *self.staying.get(thread)?;
+        let left = until - clock::now_ms();
+        (left > 0).then_some(left)
+    }
+
     /// None means stay quiet. Some(text) is the prompt with the trigger stripped.
     fn accept(&self, inc: &Incoming) -> Option<String> {
         let s = &self.cfg.signal;
+        // While staying, this thread needs no name and no trigger word. The
+        // text still goes through mention stripping so a placeholder never
+        // reaches the model.
+        if self.staying_until(&inc.thread).is_some() && !inc.from_own_device {
+            let text = crate::signal::strip_mentions(&inc.text);
+            let stripped = strip_trigger(&text, &s.trigger);
+            return Some(stripped.unwrap_or(text));
+        }
         match &inc.thread {
             Thread::SelfNote => {
                 if !s.self_chat {
@@ -453,6 +473,36 @@ impl<'a> Bot<'a> {
 
             "summarize" => self.summarize(inc, args),
 
+            "stay" => {
+                let max = cfg.signal.stay_max_minutes;
+                if max <= 0 {
+                    return "staying is disabled here (signal.stay_max_minutes is 0)"
+                        .to_string();
+                }
+                let minutes =
+                    commands::stay_minutes(args, cfg.signal.stay_minutes, max);
+                self.staying.insert(
+                    inc.thread.clone(),
+                    clock::now_ms() + minutes * 60_000,
+                );
+                println!("[chai] {:?} staying for {minutes} min", inc.thread);
+                format!(
+                    "Listening here for {minutes} minutes, no need to name me. /shut when \
+                     you have had enough."
+                )
+            }
+
+            "shut" => {
+                // Prune expired entries while we are here.
+                let now = clock::now_ms();
+                self.staying.retain(|_, until| *until > now);
+                if self.staying.remove(&inc.thread).is_some() {
+                    "Back to being summoned.".to_string()
+                } else {
+                    "I was not listening anyway.".to_string()
+                }
+            }
+
             "reset" => {
                 let n = self.history.remove(&inc.thread).map_or(0, |h| h.len());
                 format!("forgot {n} messages of context in this thread (the log is untouched)")
@@ -473,8 +523,13 @@ impl<'a> Bot<'a> {
                     Err(e) => format!("unreachable ({e})"),
                 };
                 let searching = if search.enabled() { &cfg.search.url } else { "off" };
+                let listening = match self.staying_until(&inc.thread) {
+                    Some(left) => format!("; staying {} more min", left / 60_000 + 1),
+                    None => String::new(),
+                };
                 format!(
-                    "model {backend}; {turns} turns of context here; log {log}; search {searching}"
+                    "model {backend}; {turns} turns of context here; log {log}; \
+                     search {searching}{listening}"
                 )
             }
 

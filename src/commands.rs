@@ -31,6 +31,12 @@ pub const COMMANDS: &[Spec] = &[
         args: "[6h|2d|today|yesterday|2026-12-01..2026-12-03]",
         help: "this thread over a window, default 12h",
     },
+    Spec {
+        name: "stay",
+        args: "[minutes]",
+        help: "answer this thread without being named, for a while",
+    },
+    Spec { name: "shut", args: "", help: "stop staying, go back to being summoned" },
     Spec { name: "reset", args: "", help: "forget this thread's memory" },
     Spec { name: "status", args: "", help: "backend, model and log health" },
 ];
@@ -49,6 +55,8 @@ pub fn split(text: &str) -> Option<(String, String)> {
         "factcheck" | "fact_check" | "fact-check" | "check" => "fact-check",
         "summarise" | "summarize" | "summary" | "recap" => "summarize",
         "intro" | "introduce" | "whoami" => "introduce",
+        "stay" | "listen" => "stay",
+        "shut" | "hush" | "quiet" => "shut",
         "pun" | "puns" | "wordplay" => "pun",
         other => return Some((other.to_string(), tail.to_string())),
     };
@@ -242,6 +250,19 @@ pub fn joke_prompt(topic: &str) -> String {
     }
 }
 
+/// Minutes for /stay: the argument, clamped to the ceiling, or the default.
+/// Nonsense reads as the default rather than an error, since "/stay a bit" is
+/// a reasonable thing for someone to type.
+pub fn stay_minutes(args: &str, default: i64, max: i64) -> i64 {
+    let asked = args
+        .split_whitespace()
+        .next()
+        .and_then(|w| w.trim_end_matches(|c: char| c.is_alphabetic()).parse::<i64>().ok())
+        .filter(|m| *m > 0)
+        .unwrap_or(default);
+    asked.min(max).max(1)
+}
+
 /// Puns need a word with two senses, which is exactly what a small model will
 /// skip if simply asked for one: naming the mechanism gets wordplay rather than
 /// another joke.
@@ -327,6 +348,20 @@ mod tests {
         assert!(split("what is 2+2").is_none());
         assert!(split("3/4 of it").is_none());
         assert!(split("").is_none());
+    }
+
+    #[test]
+    fn stay_durations_are_clamped() {
+        assert_eq!(stay_minutes("", 10, 30), 10);
+        assert_eq!(stay_minutes("5", 10, 30), 5);
+        assert_eq!(stay_minutes("5m", 10, 30), 5);
+        assert_eq!(stay_minutes("90", 10, 30), 30, "the ceiling holds");
+        assert_eq!(stay_minutes("0", 10, 30), 10, "zero reads as unspecified");
+        assert_eq!(stay_minutes("-5", 10, 30), 10);
+        assert_eq!(stay_minutes("a while", 10, 30), 10);
+        assert_eq!(stay_minutes("", 10, 0), 1, "a zero ceiling is handled by the caller");
+        assert_eq!(split("/listen 5").unwrap(), ("stay".into(), "5".into()));
+        assert_eq!(split("/hush").unwrap().0, "shut");
     }
 
     #[test]

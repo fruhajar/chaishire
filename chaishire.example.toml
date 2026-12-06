@@ -30,6 +30,12 @@ allow_groups = []
 # word there. Being addressed becomes explicit, which is what you want once the
 # bot has its own identity rather than riding on yours.
 mention_only = false
+# /stay makes this thread answer plain messages for a while, /shut ends it.
+# While staying, every message in the thread reaches the model, which costs CPU
+# and widens the injection surface, so the ceiling is a hard limit and 0
+# disables the command.
+stay_minutes = 10
+stay_max_minutes = 30
 # Own account UUID, only needed when a client sends mentions without a number.
 # `signal-cli listAccounts` prints it. A mention that matches nothing is logged.
 uuid = ""
