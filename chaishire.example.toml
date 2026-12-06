@@ -148,6 +148,10 @@ timeout_secs = 20
 # is worth.
 [vision]
 url = ""                      # e.g. "http://127.0.0.1:8090"
+# Empty asks the server what it serves. A multimodal llama-server rejects a
+# placeholder name with "model 'local' not found", while the text server accepts
+# one, so this failed only for pictures.
+model = ""
 # The caption and file name are appended as hints, since a caption is usually
 # the actual question.
 prompt = """Say what is in this picture, in at most three sentences of plain \

@@ -92,6 +92,11 @@ pub struct Vision {
     /// Empty disables it, which is the default.
     #[serde(default)]
     pub url: String,
+    /// Model name sent with the request. Empty asks the server what it serves:
+    /// a multimodal llama-server rejects a placeholder like "local", while the
+    /// text one accepts it, which made this fail only for pictures.
+    #[serde(default)]
+    pub model: String,
     #[serde(default = "default_vision_prompt")]
     pub prompt: String,
     /// Bigger pictures are refused with a reason rather than queued: there is
@@ -115,6 +120,7 @@ impl Default for Vision {
     fn default() -> Self {
         Self {
             url: String::new(),
+            model: String::new(),
             prompt: default_vision_prompt(),
             max_bytes: default_vision_max_bytes(),
             timeout_secs: default_vision_timeout(),

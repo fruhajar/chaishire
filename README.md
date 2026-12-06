@@ -149,6 +149,12 @@ on the same four cores, so a photo is tens of seconds, and generation blocks the
 loop while it happens. Pictures over `max_bytes` are refused with a reason
 instead of queued, because there is no image library here to downscale with.
 
+One thing that bites: a multimodal `llama-server` validates the model name and
+rejects a placeholder, answering `model 'local' not found` in milliseconds, while
+the text server accepts the same placeholder happily. Both the bot and the probe
+therefore ask `/v1/models` what is being served and send that. `[vision] model`
+overrides it.
+
 Check the backend before blaming the bot:
 
 ```sh

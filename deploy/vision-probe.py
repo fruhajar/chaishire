@@ -49,6 +49,7 @@ def main() -> int:
         "what it costs and whether it fits the context",
     )
     ap.add_argument("--ask", default="What colour is this image? One word.")
+    ap.add_argument("--model", default="", help="default: whatever the server serves")
     ap.add_argument("--timeout", type=float, default=600.0)
     args = ap.parse_args()
 
@@ -63,9 +64,27 @@ def main() -> int:
     else:
         image = png(args.size, args.size, (220, 30, 30))
         mime, ask = "image/png", args.ask
+    # A multimodal llama-server refuses a made-up model name, so ask it.
+    model = args.model
+    if not model:
+        try:
+            with urllib.request.urlopen(
+                args.url.rstrip("/") + "/v1/models", timeout=10
+            ) as resp:
+                served = json.load(resp)
+            model = (
+                (served.get("data") or [{}])[0].get("id")
+                or (served.get("models") or [{}])[0].get("name")
+                or "local"
+            )
+        except OSError as exc:
+            print(f"could not list models at {args.url}: {exc}")
+            return 1
+    print(f"model: {model}")
+
     body = json.dumps(
         {
-            "model": "local",
+            "model": model,
             "max_tokens": 60,
             "temperature": 0,
             "messages": [
@@ -85,6 +104,7 @@ def main() -> int:
             ],
         }
     ).encode()
+
 
     what = args.image if args.image else f"a {args.size}x{args.size} red square"
     print(f"posting {what} ({len(image)} bytes, {mime}) to {args.url}")

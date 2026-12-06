@@ -25,6 +25,8 @@ pub struct Bot<'a> {
     /// Threads answering without being named, and when that stops. In memory
     /// on purpose: a restart should leave the bot summoned, not listening.
     staying: HashMap<Thread, i64>,
+    /// Resolved once: see Vision::model_id.
+    vision_model: Option<String>,
     /// Own account uuid, from config or asked of the daemon. Clients mention by
     /// uuid, so without this every mention of the bot looks like somebody else.
     uuid: String,
@@ -62,6 +64,8 @@ impl<'a> Bot<'a> {
             offset_secs,
             declined_logged: std::cell::Cell::new(0),
             staying: HashMap::new(),
+            vision_model: Some(cfg.vision.model.clone())
+                .filter(|m| !m.trim().is_empty()),
             uuid: cfg.signal.uuid.trim().to_string(),
         };
         if bot.uuid.is_empty() {
@@ -310,8 +314,18 @@ impl<'a> Bot<'a> {
         if let Some(name) = &first.filename {
             hint.push_str(&format!(" (file name: {name})"));
         }
+        if self.vision_model.is_none() {
+            match vision.model_id() {
+                Ok(id) => {
+                    println!("[chai] vision serving {id}");
+                    self.vision_model = Some(id);
+                }
+                Err(e) => return Some(format!("(vision: asking what it serves: {e})")),
+            }
+        }
+        let model = self.vision_model.clone().unwrap_or_default();
         let started = std::time::Instant::now();
-        let out = vision.look(&bytes, &first.content_type, &hint);
+        let out = vision.look(&model, &bytes, &first.content_type, &hint);
 
         if cfg.vision.delete_after {
             // signal-cli keeps every attachment it receives otherwise.

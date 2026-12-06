@@ -154,9 +154,32 @@ impl<'a> Vision<'a> {
         !self.cfg.url.trim().is_empty()
     }
 
+    /// What the server says it serves. Needed because a multimodal server
+    /// refuses a made-up model name.
+    pub fn model_id(&self) -> Result<String, String> {
+        let body = crate::http::get(
+            &format!("{}/v1/models", self.cfg.url.trim_end_matches('/')),
+            Duration::from_secs(10),
+        )?;
+        let v: Value = serde_json::from_str(body.trim()).map_err(|e| e.to_string())?;
+        // Newer builds answer with both shapes; take whichever is there.
+        for id in [&v["data"][0]["id"], &v["models"][0]["name"], &v["models"][0]["model"]] {
+            if let Some(s) = id.as_str().filter(|s| !s.is_empty()) {
+                return Ok(s.to_string());
+            }
+        }
+        Err("no model id in /v1/models".into())
+    }
+
     /// `hint` is whatever the sender wrote with the picture, plus the file name:
     /// a caption is usually the question.
-    pub fn look(&self, image: &[u8], mime: &str, hint: &str) -> Result<String, String> {
+    pub fn look(
+        &self,
+        model: &str,
+        image: &[u8],
+        mime: &str,
+        hint: &str,
+    ) -> Result<String, String> {
         if !self.enabled() {
             return Err("no vision backend: set vision.url".into());
         }
@@ -167,7 +190,7 @@ impl<'a> Vision<'a> {
         }
         let data_url = format!("data:{mime};base64,{}", crate::base64::encode(image));
         let req = json!({
-            "model": "local",
+            "model": model,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": text},
                 {"type": "image_url", "image_url": {"url": data_url}},
