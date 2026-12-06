@@ -1,9 +1,20 @@
-# Measured against signal-bot-crawly
+# An expansion of signal-bot-crawly
 
-`/work/signal-bot-crawly` is an earlier Signal bot of the same author's, running
-in a private group since March 2026. Chaishire was built independently and
-shares no code with it. This file records where the two designs disagree, so the
-differences are choices rather than oversights.
+Signal Bot Crawly has run in a private group since March 2026: zero-dependency
+Rust in front of Open WebUI, deployed with Docker, polling a signal-cli REST
+gateway. Chaishire is the same idea moved onto one quiet laptop, with
+`llama-server` reached directly and systemd in place of containers.
+
+**Expansion of the intent, not a fork of the code.** Comparing same-named modules
+line by line: `config.rs`, `main.rs` and `store.rs` share nothing at all,
+`http.rs` shares four lines (`use std::net::TcpStream;` and two error-mapping
+idioms), and `signal.rs` shares exactly one, `pub sender_name: Option<String>,`
+which both arrived at separately. Chaishire also has seven modules crawly has
+none of, and crawly six that chaishire does not need.
+
+So the useful comparison is not textual. What follows is where the two designs
+disagree, so the differences are choices rather than oversights, and what crawly
+already does that this has not reached yet.
 
 | | crawly | chaishire |
 |---|---|---|
@@ -29,7 +40,10 @@ differences are choices rather than oversights.
   phone number matching by prefix. Chaishire reads structured JSON and compares
   whole strings; both are now pinned by tests that exist because crawly's did.
 
-## Gaps worth closing, in the order I would do them
+## Roadmap inherited from crawly
+
+Features it has and this does not, in the order worth doing. An expansion should
+converge on these rather than rediscover them.
 
 1. **Chunked summarisation.** crawly packs a transcript into chunks that fit the
    context window and summarises in parts. Chaishire drops the oldest lines past
