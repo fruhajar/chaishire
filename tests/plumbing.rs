@@ -832,3 +832,42 @@ fn staying_answers_without_being_named() {
     assert!(!prompts.contains(&"still there?".to_string()), "{prompts:?}");
     let _ = std::fs::remove_dir_all(log_dir("stay"));
 }
+
+/// A voice note with no caption must not become an empty prompt.
+#[test]
+fn a_caption_less_voice_note_is_declined_not_sent() {
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420111222333",
+            "timestamp": 1700000030000i64,
+            "syncMessage": {"sentMessage": {
+                "destinationNumber": "+420111222333",
+                "timestamp": 1700000030000i64,
+                "message": "",
+                "attachments": [{"id": "snd1", "contentType": "audio/aac", "size": 4096u64}]
+            }}
+        }}
+    })
+    .to_string();
+    let (llm_url, asked, _llm) = fake_llm("the model must not be asked");
+    let (socket, requests, _signal) = fake_signal("voice", notification);
+    let cfg = config_extra("voice", &socket, &llm_url, "");
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let mut reply = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            reply = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(reply.contains("audio/aac"), "it should say what it got: {reply}");
+    assert!(
+        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "an empty prompt must never reach the model"
+    );
+    let _ = std::fs::remove_dir_all(log_dir("voice"));
+}

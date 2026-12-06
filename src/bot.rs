@@ -376,6 +376,25 @@ impl<'a> Bot<'a> {
             return self.say(&inc.thread, &reply);
         }
 
+        // A voice note or a document with no caption: there is no prompt to
+        // send, and an empty user turn makes a small model ramble.
+        if prompt.trim().is_empty() {
+            let kinds: Vec<&str> = inc
+                .attachments
+                .iter()
+                .map(|a| a.content_type.as_str())
+                .collect();
+            let what = if kinds.is_empty() {
+                "nothing I can read".to_string()
+            } else {
+                kinds.join(", ")
+            };
+            return self.say(
+                &inc.thread,
+                &format!("I only look at pictures, and that was {what}."),
+            );
+        }
+
         if let Some((name, args)) = commands::split(prompt) {
             let reply = self.dispatch(inc, &name, &args);
             if self.cfg.signal.typing_indicator {
