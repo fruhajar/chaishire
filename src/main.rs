@@ -118,13 +118,37 @@ fn run(path: &std::path::Path, once: bool) -> Result<(), String> {
     }
     match llm::Llm::new(&cfg.llm).probe() {
         Ok(id) => println!("[chai] backend {} serving {id}", cfg.llm.url),
+        // Not fatal: a 503 means llama.cpp is still loading, and the first
+        // message will be along later than the socket anyway.
         Err(e) => eprintln!("[chai] backend {} not answering yet ({e})", cfg.llm.url),
     }
-    let rpc = rpc::Rpc::connect(std::path::Path::new(&cfg.signal.socket))
-        .map_err(|e| format!("{}: {e}", cfg.signal.socket))?;
+    let rpc = connect_waiting(&cfg.signal.socket)?;
     println!("[chai] listening as {}", cfg.signal.account);
     let mut bot = bot::Bot::new(&cfg, rpc);
     if once { bot.run_once() } else { bot.run() }
+}
+
+/// signal-cli is java and takes tens of seconds to create its socket, longer
+/// when the machine is loading models at the same time. Exiting and letting
+/// systemd retry worked, but filled the journal with the same error for minutes
+/// and left the bot down for all of it.
+fn connect_waiting(socket: &str) -> Result<rpc::Rpc, String> {
+    let path = std::path::Path::new(socket);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut said = false;
+    loop {
+        match rpc::Rpc::connect(path) {
+            Ok(rpc) => return Ok(rpc),
+            Err(e) if std::time::Instant::now() < deadline => {
+                if !said {
+                    println!("[chai] waiting for {socket} ({e})");
+                    said = true;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => return Err(format!("{socket}: {e} (waited 2 minutes)")),
+        }
+    }
 }
 
 fn default_config_path() -> PathBuf {

@@ -29,7 +29,10 @@ systemctl --user --no-pager --plain --lines=0 \
 
 section "config"
 if [[ -x "$HOME/.local/bin/chaishire" ]]; then
-    "$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check
+    # With the same environment the service gets: without it, anything that
+    # falls back to env (the vision model) reads as unset and looks broken.
+    (set -a; [[ -f "$CONF_DIR/env" ]] && . "$CONF_DIR/env"; set +a
+     "$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check)
 else
     echo "binary not installed"
 fi
@@ -56,7 +59,9 @@ except Exception: raise SystemExit("")
 rows = d.get("data") or d.get("models") or []
 print(", ".join(str(r.get("id") or r.get("name")) for r in rows[:4]), end="")
 print(f" (+{len(rows)-4} more)" if len(rows) > 4 else "", end="")' 2>/dev/null)"
-    printf '%s: health %s%s\n' "$port" "${code:-no answer}" "${ids:+, serving $ids}"
+    note=""
+    [[ "$port" == 8088 && "$code" == "404" ]] && note="  (expected: the proxy serves /search only)"
+    printf '%s: health %s%s%s\n' "$port" "${code:-no answer}" "${ids:+, serving $ids}" "$note"
 done
 echo "multimodal in llama-vision's last start:"
 journalctl --user -u llama-vision --no-pager 2>/dev/null |
@@ -64,6 +69,8 @@ journalctl --user -u llama-vision --no-pager 2>/dev/null |
 
 section "signal daemon"
 echo "socket: $([[ -S "$SOCKET" ]] && echo present || echo MISSING) $SOCKET"
+systemctl --user --no-pager --lines=3 status signal-cli.service 2>/dev/null |
+    sed -n '/Active:/p;/signal-cli\[/p' | cut -c1-120
 if [[ -S "$SOCKET" && -f "$HERE/rpc.py" ]]; then
     timeout 10 python3 "$HERE/rpc.py" "$SOCKET" listGroups 2>&1 | tail -4
 fi
@@ -73,9 +80,11 @@ ps -eo pid,etime,cmd 2>/dev/null | grep -E 'llama-server|signal-cli' |
     grep -vE 'grep|doctor\.sh' | cut -c1-100 || echo "no processes"
 
 section "storage"
-log_dir="$(sed -n 's/^dir = "\(.*\)"/\1/p' "$CONF_DIR/chaishire.toml" 2>/dev/null | head -1)"
-log_dir="${log_dir/\$HOME/$HOME}"
-echo "log dir: ${log_dir:-unset}"
+# From the parsed config, not the file: [store] is optional and usually absent,
+# in which case the default applies and grepping the toml finds nothing.
+log_dir="$("$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check 2>/dev/null |
+    sed -n 's/.*log  *[A-Za-z]* in \([^ ]*\).*/\1/p' | head -1)"
+echo "log dir: ${log_dir:-unknown}"
 [[ -d "$log_dir" ]] && echo "  $(ls "$log_dir" | wc -l) day file(s), $(du -sh "$log_dir" 2>/dev/null | cut -f1)"
 att="$HOME/.local/share/signal-cli/attachments"
 echo "attachments: $([[ -d "$att" ]] && echo "$(ls "$att" 2>/dev/null | wc -l) file(s), $(du -sh "$att" 2>/dev/null | cut -f1)" || echo "no directory")"

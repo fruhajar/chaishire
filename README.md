@@ -679,8 +679,11 @@ deleted in Signal from one they did not.
   not read. A quoted message
   is read only far enough to know that its mentions are not addressed to the bot.
 - No streaming: the reply arrives whole, after the full generation.
-- Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire exits
-  and systemd starts it again five seconds later.
+- Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire
+  exits and systemd starts it again five seconds later. At startup it waits up
+  to two minutes for the socket instead, since the java daemon takes tens of
+  seconds to create it and losing that race used to mean minutes of crash
+  looping.
 
 ## Tests
 
