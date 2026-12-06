@@ -20,16 +20,16 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-LLAMA = "http://127.0.0.1:8080"
+DEFAULT_LLAMA = "http://127.0.0.1:8080"
 
 # Added by crawly for zero-data-retention backends. llama.cpp has no provider
 # to deny, and an unknown field is a needless risk on a hand-rolled parser.
 STRIP = ("provider", "data_collection")
 
 
-def forward(path: str, body: bytes | None, timeout: float):
+def forward(base: str, path: str, body: bytes | None, timeout: float):
     req = urllib.request.Request(
-        LLAMA.rstrip("/") + path,
+        base.rstrip("/") + path,
         data=body,
         headers={"content-type": "application/json"},
         method="POST" if body is not None else "GET",
@@ -45,10 +45,12 @@ def forward(path: str, body: bytes | None, timeout: float):
 
 class Shim(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    llama = DEFAULT_LLAMA
 
     def log_message(self, fmt, *args):
-        # Path and status only. Never the body: these carry conversations.
-        print(f"[shim] {self.command} {self.path} -> {args[1] if len(args) > 1 else '?'}")
+        # Method, path and status only. Never the body: these carry conversations.
+        status = args[1] if len(args) > 1 else "?"
+        print(f"[shim] {self.command} {self.path} -> {status}", flush=True)
 
     def reply(self, status: int, payload: bytes):
         self.send_response(status)
@@ -59,7 +61,7 @@ class Shim(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") == "/api/models":
-            status, body = forward("/v1/models", None, 15)
+            status, body = forward(self.llama, "/v1/models", None, 15)
             return self.reply(status, body)
         self.unsupported()
 
@@ -74,7 +76,9 @@ class Shim(BaseHTTPRequestHandler):
             return self.reply(400, json.dumps({"error": f"bad json: {exc}"}).encode())
         for key in STRIP:
             payload.pop(key, None)
-        status, body = forward("/v1/chat/completions", json.dumps(payload).encode(), 900)
+        status, body = forward(
+            self.llama, "/v1/chat/completions", json.dumps(payload).encode(), 900
+        )
         self.reply(status, body)
 
     def unsupported(self):
@@ -93,12 +97,11 @@ class Shim(BaseHTTPRequestHandler):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", default="127.0.0.1:8081")
-    ap.add_argument("--llama", default=LLAMA)
+    ap.add_argument("--llama", default=DEFAULT_LLAMA)
     args = ap.parse_args()
-    global LLAMA
-    LLAMA = args.llama
+    Shim.llama = args.llama
     host, _, port = args.listen.rpartition(":")
-    print(f"[shim] {args.listen} -> {LLAMA} (chat completions and models only)")
+    print(f"[shim] {args.listen} -> {args.llama} (chat completions and models only)", flush=True)
     ThreadingHTTPServer((host, int(port)), Shim).serve_forever()
     return 0
 
