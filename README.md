@@ -98,9 +98,13 @@ Mind where they go: `[[llm.examples]]` must come after every plain key in
 `[llm]`, because TOML quietly makes anything that follows a block part of *that
 example*. `max_tokens` after an example block becomes a field of the example, the
 file still parses, and the bot refuses to start with `unknown field max_tokens,
-expected user or reply`. `deploy/fix-examples.py` repairs that by hoisting the
-stolen keys back and moving the blocks to the end, and `chaishire --check` is
-what catches it in the first place.
+expected user or reply`. `chaishire --check` is what catches it, and
+`deploy/normalize-config.py` repairs it: it works from the parsed document
+rather than the text, so it hoists stolen keys back into `[llm]`, collapses
+examples duplicated by a repeated append, and re-emits every section in an order
+where nothing can swallow anything. It keeps a `.bak` and refuses to write if any
+setting would be lost. Comments are not preserved, which is what the shipped
+example config is for.
 
 `/summarize` and `/fact-check` see neither: they use `task_system` at
 `task_temperature`, with no examples, because a verdict wants the job done rather
