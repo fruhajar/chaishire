@@ -375,7 +375,10 @@ impl<'a> Bot<'a> {
         if self.vision_model.is_none() {
             match vision.model_id() {
                 Ok(id) => {
-                    println!("[chai] vision serving {id}");
+                    println!(
+                        "[chai] vision model not configured, using {id} from /v1/models; \
+                         set [vision] model or CHAI_VISION_MODEL if that is the wrong one"
+                    );
                     self.vision_model = Some(id);
                 }
                 Err(e) => return Some(format!("(vision: asking what it serves: {e})")),

@@ -84,7 +84,18 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
     );
     let off_or = |u: &str| if u.is_empty() { "off".to_string() } else { u.to_string() };
     println!("  search       {}", off_or(&cfg.search.url));
-    println!("  vision       {}", off_or(&cfg.vision.url));
+    println!(
+        "  vision       {}{}",
+        off_or(&cfg.vision.url),
+        if cfg.vision.url.is_empty() {
+            String::new()
+        } else if cfg.vision.model.is_empty() {
+            ", model unset (asks /v1/models, which a router answers with its whole catalogue)"
+                .to_string()
+        } else {
+            format!(", model {}", cfg.vision.model)
+        }
+    );
     Ok(())
 }
 

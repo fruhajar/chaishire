@@ -92,9 +92,12 @@ pub struct Vision {
     /// Empty disables it, which is the default.
     #[serde(default)]
     pub url: String,
-    /// Model name sent with the request. Empty asks the server what it serves:
-    /// a multimodal llama-server rejects a placeholder like "local", while the
-    /// text one accepts it, which made this fail only for pictures.
+    /// Model name sent with the request, and it must be exact. Recent
+    /// llama.cpp acts as a router over every model in the HF cache and spawns
+    /// a child server for the name it is given, so a wrong name quietly serves
+    /// a model with no projector, which answers "image input is not supported".
+    /// Empty falls back to CHAI_VISION_MODEL from the environment, which is
+    /// what starts the vision unit, and then to whatever /v1/models lists first.
     #[serde(default)]
     pub model: String,
     #[serde(default = "default_vision_prompt")]
@@ -361,6 +364,15 @@ impl Config {
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
         cfg.vision.attachments_dir = expand(&cfg.vision.attachments_dir);
+        if cfg.vision.model.trim().is_empty() {
+            // chaishire.service reads the same EnvironmentFile that starts the
+            // vision server, so this keeps one source of truth for the name.
+            if let Ok(m) = std::env::var("CHAI_VISION_MODEL")
+                && !m.trim().is_empty()
+            {
+                cfg.vision.model = m.trim().to_string();
+            }
+        }
         if !cfg.vision.url.is_empty() && !cfg.vision.url.starts_with("http://") {
             return Err("vision.url must be plain http://: chaishire speaks no TLS".into());
         }
