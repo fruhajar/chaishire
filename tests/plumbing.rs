@@ -113,6 +113,9 @@ system = "be brief"
 [store]
 dir = "{log}"
 retention_days = 2
+# "all" so the Note-to-Self tests exercise the log; the shipped default is
+# "groups", covered by store.rs unit tests.
+scope = "all"
 
 [names]
 "+420111222333" = "Jerry"

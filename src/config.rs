@@ -16,12 +16,30 @@ pub struct Config {
     pub names: HashMap<String, String>,
 }
 
+/// Which threads reach the disk. A group transcript is already shared with
+/// everyone in that group, so logging it tells nobody anything new. A one-to-one
+/// message is not shared with anyone, which makes it the thing whose exposure
+/// would be a betrayal rather than an inconvenience, so it stays in memory.
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogScope {
+    #[default]
+    Groups,
+    /// Includes DMs and Note to Self. Only worth it on an account nobody else
+    /// messages, and it is never the default.
+    All,
+    None,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Store {
     /// Off means /summarize sees nothing: the bot keeps no messages on disk.
+    /// Same as scope = "none".
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default)]
+    pub scope: LogScope,
     #[serde(default = "default_log_dir")]
     pub dir: String,
     /// Day files older than this are deleted, enforced not advisory.
@@ -49,6 +67,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             enabled: true,
+            scope: LogScope::Groups,
             dir: default_log_dir(),
             retention_days: default_retention(),
             summary_chars: default_summary_chars(),
@@ -71,7 +90,9 @@ pub struct Signal {
     /// Own account, E.164. Note-to-Self is detected by comparing against this.
     pub account: String,
     pub socket: String,
-    /// Numbers allowed to DM the bot, or ["*"] for anyone. Empty means none.
+    /// Numbers or UUIDs allowed to DM the bot. Empty means none, which is the
+    /// default. There is deliberately no wildcard here: a group is a room
+    /// somebody had to add the bot to, a DM is a stranger with the number.
     #[serde(default)]
     pub allow_dm: Vec<String>,
     /// Group ids, or ["*"] for any group this account is a member of. Empty

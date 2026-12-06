@@ -6,7 +6,7 @@
 //! 0600, and retention_days is enforced rather than advisory.
 
 use crate::clock::{days_in, local_date};
-use crate::config::Store as StoreCfg;
+use crate::config::{LogScope, Store as StoreCfg};
 use crate::signal::{Incoming, Thread};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub struct Store {
     dir: PathBuf,
+    scope: LogScope,
     retention_days: i64,
     offset_secs: i64,
     /// Last day written, so retention runs when the file rolls instead of only
@@ -51,6 +52,7 @@ impl Store {
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         let store = Self {
             dir,
+            scope: cfg.scope,
             retention_days: cfg.retention_days,
             offset_secs,
             last_day: String::new(),
@@ -62,11 +64,25 @@ impl Store {
         Ok(store)
     }
 
+    /// Whether this thread reaches the disk at all. Checked before the write
+    /// and again before a summary, so a thread that was never logged says so
+    /// instead of reporting an empty window.
+    pub fn logs(&self, thread: &Thread) -> bool {
+        match self.scope {
+            LogScope::All => true,
+            LogScope::None => false,
+            LogScope::Groups => matches!(thread, Thread::Group(_)),
+        }
+    }
+
     fn path(&self, day: &str) -> PathBuf {
         self.dir.join(format!("{day}.jsonl"))
     }
 
     pub fn append(&mut self, inc: &Incoming) -> Result<(), String> {
+        if !self.logs(&inc.thread) {
+            return Ok(());
+        }
         let day = local_date(inc.timestamp, self.offset_secs);
         if day != self.last_day {
             if !self.last_day.is_empty() {
@@ -192,6 +208,7 @@ mod tests {
     fn cfg(dir: &Path) -> StoreCfg {
         StoreCfg {
             enabled: true,
+            scope: crate::config::LogScope::All,
             dir: dir.to_string_lossy().into_owned(),
             retention_days: 14,
             summary_chars: 4000,
@@ -252,6 +269,38 @@ mod tests {
         assert_eq!(s.prune().unwrap(), 1);
         assert_eq!(s.days_on_disk(), 1);
         assert!(dir.join("notes.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The shipped default: a group transcript is already shared with the
+    /// group, a one-to-one message is shared with nobody.
+    #[test]
+    fn group_scope_keeps_one_to_one_messages_off_disk() {
+        let dir = tmpdir("scope");
+        let mut c = cfg(&dir);
+        c.scope = crate::config::LogScope::Groups;
+        let mut s = Store::open(&c, 0).unwrap();
+        let now = crate::clock::now_ms();
+        let group = Thread::Group("Z3JvdXA=".into());
+
+        assert!(s.logs(&group));
+        assert!(!s.logs(&Thread::SelfNote));
+        assert!(!s.logs(&Thread::Dm("+420999888777".into())));
+
+        s.append(&inc(group.clone(), now, "+4201", "in the group")).unwrap();
+        s.append(&inc(Thread::SelfNote, now, "+4201", "a private note")).unwrap();
+        s.append(&inc(Thread::Dm("+4209".into()), now, "+4209", "a private message"))
+            .unwrap();
+
+        let day = fs::read_to_string(dir.join(format!("{}.jsonl", local_date(now, 0)))).unwrap();
+        assert!(day.contains("in the group"));
+        assert!(!day.contains("a private note"), "self chat must not reach disk");
+        assert!(!day.contains("a private message"), "DMs must not reach disk");
+        assert_eq!(s.window(&group, now - 1000, now + 1000).unwrap().len(), 1);
+
+        c.scope = crate::config::LogScope::None;
+        let none = Store::open(&c, 0).unwrap();
+        assert!(!none.logs(&group) && !none.logs(&Thread::SelfNote));
         fs::remove_dir_all(&dir).unwrap();
     }
 

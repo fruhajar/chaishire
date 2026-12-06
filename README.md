@@ -63,7 +63,7 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/pun [topic]` | model | one pun, asked for as wordplay rather than as a joke |
 | `/news <topic>` | search | headlines, verbatim, no model in the path |
 | `/fact-check <claim>` | search + model | what the results say, with a caveat the bot appends itself |
-| `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h |
+| `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h, group threads only by default |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
 | `/status` | nothing | backend, context, log days, search |
 
@@ -76,14 +76,25 @@ confident small model cannot talk its way out of the disclaimer.
 
 ### The message log
 
-`/summarize` needs messages the bot was never asked to answer, so with
-`store.enabled` it appends everything it sees to `~/.local/state/chaishire/log`,
-one JSONL file per local day. That includes threads it stays silent in. The
-directory is 0700 and the files 0600, `retention_days` is enforced rather than
-advisory, and commands are filtered out of a transcript before the model sees it
-so summaries do not summarise their own invocations. Set `store.enabled = false`
-and nothing is written, at the cost of `/summarize` seeing only the current
-conversation.
+`/summarize` needs messages the bot was never asked to answer, so it appends what
+it sees to `~/.local/state/chaishire/log`, one JSONL file per local day,
+including messages in threads it stays silent in. The directory is 0700 and the
+files 0600, `retention_days` is enforced rather than advisory, and commands are
+filtered out of a transcript before the model sees it so summaries do not
+summarise their own invocations.
+
+**`store.scope` decides what reaches the disk, and the default is `groups`.** A
+group transcript is already shared with everyone in that group, so logging it
+tells nobody anything new. A one-to-one message is shared with nobody, which
+makes it the thing whose exposure would be a betrayal rather than an
+inconvenience, so DMs and Note to Self stay in memory and `/summarize` says so
+when asked in one. `all` includes them, which is only reasonable on an account
+nobody else messages; `none` writes nothing, like `enabled = false`.
+
+One honest caveat about group logging: Signal does not give a new member the
+conversation from before they joined, but this log does, so somebody added to a
+group today can `/summarize 2d` and read yesterday. `retention_days` is the only
+bound on that. Lower it, or keep the bot out of groups where that matters.
 
 Transcripts are rendered with names, not identifiers: `[names]` in the config
 wins, then whatever display name Signal attached to the sender, then the last
@@ -405,8 +416,10 @@ allow_groups = ["*"]              # any group it is added to
 
 With phone number privacy on, Signal identifies senders by UUID and sends
 `sourceNumber: null`, so a DM thread is keyed by UUID and a number in `allow_dm`
-will never match. Use the UUID the journal prints, or `["*"]`. Group mentions are
-unaffected, because a mention carries the number as well as the UUID.
+will never match: use the UUID the journal prints when it declines. There is no
+wildcard for `allow_dm`, deliberately, because a DM is anyone who has the number.
+Group mentions are unaffected, since a mention carries the number as well as the
+UUID.
 
 `allow_groups = ["*"]` means any group the account is a member of, which is the
 right default here: somebody had to add the bot to a group deliberately, and the

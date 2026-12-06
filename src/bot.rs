@@ -40,7 +40,8 @@ impl<'a> Bot<'a> {
         };
         if let Some(s) = &store {
             println!(
-                "[chai] logging to {} ({} day(s) on disk, {} day retention)",
+                "[chai] logging {:?} threads to {} ({} day(s) on disk, {} day retention)",
+                cfg.store.scope,
                 cfg.store.dir,
                 s.days_on_disk(),
                 cfg.store.retention_days
@@ -112,9 +113,9 @@ impl<'a> Bot<'a> {
             // Our own outgoing DM to a third party: never butt in.
             Thread::Dm(_) if inc.from_own_device => None,
             Thread::Dm(who) => {
-                // "*" accepts a DM from anyone who knows the number: fine for a
-                // dedicated account under test, worth narrowing afterwards.
-                if !s.allow_dm.iter().any(|a| a == "*" || a == who) {
+                // No wildcard on purpose: a DM is whoever has the number, and
+                // one-to-one messages are the ones worth not getting wrong.
+                if !s.allow_dm.iter().any(|a| a == who) {
                     self.note_declined(&format!("{who} is not in allow_dm"));
                     return None;
                 }
@@ -346,6 +347,13 @@ impl<'a> Bot<'a> {
             return "no message log, so there is nothing to summarise: set store.enabled = true"
                 .to_string();
         };
+        if !store.logs(&inc.thread) {
+            return format!(
+                "this thread is not logged (store.scope = {:?}), so there is nothing to \
+                 summarise here. Group threads are logged; one-to-one messages are not.",
+                cfg.store.scope
+            );
+        }
         let (from, to) = match clock::parse_window(args, clock::now_ms(), self.offset_secs) {
             Ok(w) => w,
             Err(e) => return e,

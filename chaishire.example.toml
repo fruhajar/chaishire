@@ -17,7 +17,10 @@ trigger = "chai"
 # it, so a trigger word only gets in the way. Leave true on a linked device,
 # where a DM thread is your conversation with a person.
 trigger_in_dm = true
-allow_dm = []                 # e.g. ["+420111222333"], or ["*"] for anyone
+# Numbers or UUIDs allowed to DM the bot. Empty, the default, means none. No
+# wildcard exists here on purpose: a group is a room somebody added the bot to,
+# a DM is anyone who has the number.
+allow_dm = []
 # Group ids from `deploy/setup.sh groups`, or ["*"] for any group the account is
 # added to. "*" is right for a dedicated number, where being added to a group is
 # itself the decision; on a linked device it would mean every group you are in.
@@ -59,6 +62,12 @@ min_p = 0.0
 # retention_days is enforced on startup and whenever the day file rolls.
 [store]
 enabled = true
+# Which threads reach the disk. "groups" is the default: a group transcript is
+# already shared with everyone in that group, so logging it tells nobody
+# anything new, while a one-to-one message is shared with nobody and stays in
+# memory only. "all" includes DMs and Note to Self, "none" is the same as
+# enabled = false.
+scope = "groups"
 dir = "$HOME/.local/state/chaishire/log"
 retention_days = 14
 # Chars of transcript handed to the model per /summarize, oldest dropped first.
