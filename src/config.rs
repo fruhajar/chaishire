@@ -49,6 +49,11 @@ pub struct Store {
     /// tok/s here, so 4000 chars is already 10 to 20s before the first word.
     #[serde(default = "default_summary_chars")]
     pub summary_chars: usize,
+    /// Parts a long window is cut into, each one a model call plus a final
+    /// reduce pass. At 11s a reply this is the difference between a summary and
+    /// a two-minute silence, so it is a hard cap and the reply says when it bit.
+    #[serde(default = "default_max_chunks")]
+    pub max_chunks: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +76,7 @@ impl Default for Store {
             dir: default_log_dir(),
             retention_days: default_retention(),
             summary_chars: default_summary_chars(),
+            max_chunks: default_max_chunks(),
         }
     }
 }
@@ -224,6 +230,9 @@ fn default_retention() -> i64 {
 }
 fn default_summary_chars() -> usize {
     4000
+}
+fn default_max_chunks() -> usize {
+    4
 }
 fn default_results() -> usize {
     5

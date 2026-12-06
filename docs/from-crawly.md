@@ -62,12 +62,11 @@ backlog:
 What is still worth taking is the handful of things that serve a helper rather
 than an assistant.
 
-1. **Chunked summarisation.** crawly packs a transcript into chunks that fit the
-   context window and summarises in parts. Chaishire drops the oldest lines past
-   `summary_chars`, so `/summarize 2d` silently summarises only the tail. This is
-   the one real functional gap, and it matters more here than there: summarising
-   a thread is the clearest thing a small model can do well, so it is the
-   helper's best feature running at half capacity.
+1. ~~**Chunked summarisation.**~~ Done in 0.4.0, following crawly's shape: pack
+   lines into chunks that fit the context, summarise each, then summarise the
+   summaries. `store.max_chunks` caps the model calls, which matters more here
+   than there: four parts on a 2B is a minute of waiting, so the cap is a hard
+   limit and the reply states when it bit.
 2. **DM access by shared group.** crawly's `DM_ACCESS=members` admits anyone who
    shares a group with the bot. Chaishire has only an explicit list or `["*"]`,
    and with phone number privacy the list has to hold UUIDs. Needs group

@@ -16,7 +16,7 @@ fn fake_llm(reply: &'static str) -> (String, mpsc::Receiver<Value>, thread::Join
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(4) {
+        for stream in listener.incoming().take(12) {
             let mut stream = stream.unwrap();
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
@@ -113,6 +113,8 @@ system = "be brief"
 [store]
 dir = "{log}"
 retention_days = 2
+summary_chars = 1200
+max_chunks = 4
 # "all" so the Note-to-Self tests exercise the log; the shipped default is
 # "groups", covered by store.rs unit tests.
 scope = "all"
@@ -615,4 +617,64 @@ fn empty_allow_groups_still_means_none() {
     assert!(asked.recv_timeout(std::time::Duration::from_millis(300)).is_err());
     assert!(requests.recv_timeout(std::time::Duration::from_millis(300)).is_err());
     let _ = std::fs::remove_dir_all(log_dir("noneg"));
+}
+
+/// A window too long for one pass is summarised in parts, then combined.
+#[test]
+fn long_windows_are_chunked_and_reduced() {
+    use chaishire::clock::now_ms;
+    use chaishire::signal::{Incoming, Thread};
+    use chaishire::store::Store;
+
+    let (llm_url, asked, _llm) = fake_llm("a part summary");
+    let (socket, requests, _signal) =
+        fake_signal("chunked", self_note("/summarize 6h", 1700000010000));
+    let cfg = config_extra("chunked", &socket, &llm_url, "");
+
+    {
+        let mut store = Store::open(&cfg.store, 0).unwrap();
+        // ~2.4 KB of transcript against a 1200 char budget: at least two parts
+        for i in 0..40 {
+            store
+                .append(&Incoming {
+                    thread: Thread::SelfNote,
+                    sender: "+420111222333".into(),
+                    text: format!("message {i} with enough words in it to take up room"),
+                    timestamp: now_ms() - 3_600_000 + i as i64 * 1000,
+                    sender_name: None,
+                    from_own_device: true,
+                    mentions: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let mut prompts = Vec::new();
+    // Short: this drains until the sender stops, so the timeout is paid once.
+    while let Ok(req) = asked.recv_timeout(std::time::Duration::from_millis(800)) {
+        prompts.push(
+            req["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert!(prompts.len() >= 3, "expected parts plus a reduce, got {}", prompts.len());
+    assert!(prompts[0].contains("part 1 of"), "{}", prompts[0]);
+    let last = prompts.last().unwrap();
+    assert!(last.contains("Part 1: a part summary"), "the reduce pass sees the parts: {last}");
+    assert!(!last.contains("message 0"), "the reduce pass must not re-read the transcript");
+
+    let mut reply = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            reply = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(reply.contains("parts"), "the reply states how many parts: {reply}");
+    let _ = std::fs::remove_dir_all(log_dir("chunked"));
 }

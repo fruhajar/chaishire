@@ -212,6 +212,7 @@ mod tests {
             dir: dir.to_string_lossy().into_owned(),
             retention_days: 14,
             summary_chars: 4000,
+            max_chunks: 4,
         }
     }
 

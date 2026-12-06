@@ -85,6 +85,13 @@ files 0600, `retention_days` is enforced rather than advisory, and commands are
 filtered out of a transcript before the model sees it so summaries do not
 summarise their own invocations.
 
+A window too long for one pass is summarised in parts and the parts combined,
+rather than being truncated: `store.summary_chars` sizes each part and
+`store.max_chunks` caps how many, because each part is a model call and four of
+them on a 2B is a minute of waiting. The reply says how many messages, how many
+parts and how long it took, and says so explicitly when the cap dropped the
+oldest parts.
+
 **`store.scope` decides what reaches the disk, and the default is `groups`.** A
 group transcript is already shared with everyone in that group, so logging it
 tells nobody anything new. A one-to-one message is shared with nobody, which
@@ -524,10 +531,6 @@ deleted in Signal from one they did not.
   before it lands. Fixing it properly needs a re-ping thread.
 - Conversational context lives in memory, so a restart forgets every thread. The
   message log on disk survives, so `/summarize` does not care.
-- `/summarize` truncates rather than chunking: a window longer than
-  `store.summary_chars` is summarised from its tail only, with the dropped count
-  stated. Chunked summarisation is the top item in
-  [docs/from-crawly.md](docs/from-crawly.md).
 - Attachments, reactions and voice notes are ignored. Text only. A quoted message
   is read only far enough to know that its mentions are not addressed to the bot.
 - No streaming: the reply arrives whole, after the full generation.

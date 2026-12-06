@@ -379,10 +379,55 @@ impl<'a> Bot<'a> {
         } else {
             args.trim().to_string()
         };
-        let text = commands::transcript(&msgs, &cfg.names, self.offset_secs, cfg.store.summary_chars);
-        match Llm::new(&cfg.llm).chat(&[], &commands::summary_prompt(&label, &text)) {
-            Ok(t) => format!("{t}\n({} messages, {label})", msgs.len()),
-            Err(e) => format!("(chaishire: {e})"),
+
+        let lines = commands::transcript_lines(&msgs, &cfg.names, self.offset_secs);
+        // Headroom for the instruction wrapped around each chunk, which is
+        // charged to the same context as the transcript.
+        let budget = cfg.store.summary_chars.saturating_sub(500).max(500);
+        let chunks = commands::chunk_lines(&lines, budget);
+        let llm = Llm::new(&cfg.llm);
+        let started = std::time::Instant::now();
+
+        if chunks.len() <= 1 {
+            let text = chunks.first().cloned().unwrap_or_default();
+            return match llm.chat(&[], &commands::summary_prompt(&label, &text)) {
+                Ok(t) => format!("{t}\n({} messages, {label})", msgs.len()),
+                Err(e) => format!("(chaishire: {e})"),
+            };
+        }
+
+        // Map: one pass per part, oldest first, bounded. Over the cap the
+        // newest parts are kept, since the recent end of a window is the part
+        // worth reading.
+        let total = chunks.len();
+        let dropped = total.saturating_sub(cfg.store.max_chunks);
+        let kept: Vec<&String> = chunks.iter().skip(dropped).collect();
+        let mut parts = Vec::with_capacity(kept.len());
+        for (i, chunk) in kept.iter().enumerate() {
+            match llm.chat(&[], &commands::part_prompt(&label, i + 1, kept.len(), chunk)) {
+                Ok(t) => parts.push(t),
+                Err(e) => return format!("(chaishire: part {} of {}: {e})", i + 1, kept.len()),
+            }
+        }
+
+        // Reduce: the part summaries into one answer.
+        match llm.chat(&[], &commands::reduce_prompt(&label, &parts)) {
+            Ok(t) => {
+                let mut note = format!(
+                    "{t}\n({} messages in {} parts, {label}, {:.0}s)",
+                    msgs.len(),
+                    parts.len(),
+                    started.elapsed().as_secs_f32()
+                );
+                if dropped > 0 {
+                    note.push_str(&format!(
+                        "\n(the oldest {dropped} of {total} parts were skipped at the \
+                         store.max_chunks limit)"
+                    ));
+                }
+                note
+            }
+            Err(e) => format!("(chaishire: combining {} parts: {e})", parts.len()),
         }
     }
 
