@@ -31,8 +31,29 @@ impl<'a> Llm<'a> {
         Ok(v["data"][0]["id"].as_str().unwrap_or("unknown").to_string())
     }
 
+    /// A one-shot with the task system prompt and task temperature, for work
+    /// that wants an answer rather than a voice.
+    pub fn task(&self, user: &str) -> Result<String, String> {
+        self.complete(
+            &self.cfg.task_system,
+            &[],
+            user,
+            Some(self.cfg.task_temperature),
+        )
+    }
+
     pub fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
-        let mut messages = vec![json!({"role": "system", "content": self.cfg.system})];
+        self.complete(&self.cfg.system, history, user, None)
+    }
+
+    fn complete(
+        &self,
+        system: &str,
+        history: &[Turn],
+        user: &str,
+        temperature: Option<f32>,
+    ) -> Result<String, String> {
+        let mut messages = vec![json!({"role": "system", "content": system})];
         for t in history {
             messages.push(json!({"role": t.role, "content": t.content}));
         }
@@ -42,7 +63,7 @@ impl<'a> Llm<'a> {
             "model": self.cfg.model,
             "messages": messages,
             "max_tokens": self.cfg.max_tokens,
-            "temperature": self.cfg.temperature,
+            "temperature": temperature.unwrap_or(self.cfg.temperature),
             "top_p": self.cfg.top_p,
             "top_k": self.cfg.top_k,
             "min_p": self.cfg.min_p,

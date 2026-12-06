@@ -293,10 +293,11 @@ pub fn fact_prompt(claim: &str, hits: &[Hit]) -> String {
         ));
     }
     format!(
-        "Claim: {claim}\n\nSearch results:{sources}\n\nUsing only these results, say in at most \
-         three sentences whether they support the claim, contradict it, or do not settle it. \
-         Refer to the results by number. If they do not address the claim, say exactly that. \
-         Do not add anything the results do not contain."
+        "Claim: {claim}\n\nSearch results:{sources}\n\nStart your answer with exactly one of \
+         SUPPORTED, CONTRADICTED or UNCLEAR, then one or two sentences citing the result \
+         numbers you used. Use UNCLEAR only when the results genuinely do not touch the \
+         claim; if they address it at all, commit to SUPPORTED or CONTRADICTED and say which \
+         result decided it. Add nothing the results do not contain."
     )
 }
 
@@ -461,7 +462,12 @@ mod tests {
         let p = fact_prompt("the sky is green", &hits);
         assert!(p.contains("Claim: the sky is green"));
         assert!(p.contains("1. A") && p.contains("2. B"));
-        assert!(p.contains("do not settle it"));
+        // A leading verdict token is harder for a small model to hedge than a
+        // sentence is, and UNCLEAR is deliberately the narrow option.
+        for verdict in ["SUPPORTED", "CONTRADICTED", "UNCLEAR"] {
+            assert!(p.contains(verdict), "{verdict} missing");
+        }
+        assert!(p.contains("genuinely do not touch"));
         assert!(fact_footer(2).contains("not a verdict"));
     }
 

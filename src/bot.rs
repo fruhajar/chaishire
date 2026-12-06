@@ -304,7 +304,7 @@ impl<'a> Bot<'a> {
                 Ok(hits) if hits.is_empty() => {
                     format!("no search results for \"{args}\", so nothing to check")
                 }
-                Ok(hits) => match llm.chat(&[], &commands::fact_prompt(args, &hits)) {
+                Ok(hits) => match llm.task(&commands::fact_prompt(args, &hits)) {
                     Ok(t) => format!("{t}{}", commands::fact_footer(hits.len())),
                     Err(e) => format!("(chaishire: {e})"),
                 },
@@ -390,7 +390,7 @@ impl<'a> Bot<'a> {
 
         if chunks.len() <= 1 {
             let text = chunks.first().cloned().unwrap_or_default();
-            return match llm.chat(&[], &commands::summary_prompt(&label, &text)) {
+            return match llm.task(&commands::summary_prompt(&label, &text)) {
                 Ok(t) => format!("{t}\n({} messages, {label})", msgs.len()),
                 Err(e) => format!("(chaishire: {e})"),
             };
@@ -404,14 +404,14 @@ impl<'a> Bot<'a> {
         let kept: Vec<&String> = chunks.iter().skip(dropped).collect();
         let mut parts = Vec::with_capacity(kept.len());
         for (i, chunk) in kept.iter().enumerate() {
-            match llm.chat(&[], &commands::part_prompt(&label, i + 1, kept.len(), chunk)) {
+            match llm.task(&commands::part_prompt(&label, i + 1, kept.len(), chunk)) {
                 Ok(t) => parts.push(t),
                 Err(e) => return format!("(chaishire: part {} of {}: {e})", i + 1, kept.len()),
             }
         }
 
         // Reduce: the part summaries into one answer.
-        match llm.chat(&[], &commands::reduce_prompt(&label, &parts)) {
+        match llm.task(&commands::reduce_prompt(&label, &parts)) {
             Ok(t) => {
                 let mut note = format!(
                     "{t}\n({} messages in {} parts, {label}, {:.0}s)",

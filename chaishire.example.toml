@@ -52,6 +52,14 @@ only, no markdown, no bullet lists. Be useful first and cryptic second: when the
 question is real, answer it. If you do not know, say so in one line."""
 # Three sentences rarely needs more, and a tight cap bounds the damage when a
 # small model starts repeating itself.
+# /summarize and /fact-check use this instead of the persona above: a cat that
+# speaks in riddles is the wrong voice for a verdict, and a small model cannot
+# hold both briefs at once.
+task_system = """You are a careful, literal assistant doing a specific job. \
+No persona, no riddles, no markdown, no preamble. State what the material supports and \
+nothing beyond it."""
+task_temperature = 0.2
+
 max_tokens = 200
 history_turns = 8             # user+assistant pairs kept per thread
 timeout_secs = 180

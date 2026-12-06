@@ -138,6 +138,14 @@ pub struct Llm {
     pub model: String,
     #[serde(default = "default_system")]
     pub system: String,
+    /// Used instead of `system` for /summarize and /fact-check. A persona that
+    /// speaks in riddles is the wrong voice for a verdict, and the model cannot
+    /// hold both briefs at once.
+    #[serde(default = "default_task_system")]
+    pub task_system: String,
+    /// Tasks want recall, not variety. Qwen's 0.7 is a chat setting.
+    #[serde(default = "default_task_temperature")]
+    pub task_temperature: f32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     #[serde(default = "default_temperature")]
@@ -197,6 +205,15 @@ fn default_system() -> String {
      and cryptic second: when the question is real, answer it. If you do not know, say so \
      in one line."
         .into()
+}
+fn default_task_system() -> String {
+    "You are a careful, literal assistant doing a specific job. No persona, no \
+     riddles, no markdown, no preamble. State what the material supports and \
+     nothing beyond it."
+        .into()
+}
+fn default_task_temperature() -> f32 {
+    0.2
 }
 fn default_max_tokens() -> u32 {
     400

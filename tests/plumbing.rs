@@ -332,6 +332,12 @@ fn summarize_feeds_the_log_to_the_model() {
     let req = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("model was never handed a transcript");
+    let system = req["messages"].as_array().unwrap()[0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("careful, literal"),
+        "a summary must use the task prompt, not the persona: {system}"
+    );
+    assert_eq!(req["temperature"].as_f64().map(|t| (t * 100.0).round()), Some(20.0));
     let prompt = req["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap()
