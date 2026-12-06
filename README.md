@@ -337,8 +337,10 @@ thermal and filesystem settings that decide whether this laptop is usable.
 git clone https://github.com/fruhajar/chaishire.git ~/chaishire
 ```
 
-Updates afterwards are `git -C ~/chaishire pull && ~/chaishire/deploy/setup.sh
-install`. Nothing in the repo holds your configuration: that lives in
+Updates afterwards are `~/chaishire/deploy/setup.sh update`, which fetches,
+discards the `Cargo.lock` churn a local build leaves behind, fast-forwards and
+reinstalls. It refuses if anything other than that is modified, so it cannot eat
+work you did on the laptop. Nothing in the repo holds your configuration: that lives in
 `~/.config/chaishire`, so a clone or a pull never touches it.
 
 Working from an unpushed copy instead, rsync honours `.gitignore`, which keeps

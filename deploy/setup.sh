@@ -9,6 +9,7 @@
 #   ./setup.sh units    reinstall the unit files after editing them
 #   ./setup.sh model    show CHAI_MODEL, or set it and reload the backend
 #   ./setup.sh account  set the Signal number in both places that hold it
+#   ./setup.sh update   fetch, discard local build churn, reinstall
 set -euo pipefail
 
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/chaishire"
@@ -139,6 +140,36 @@ EOF
     echo "If the laptop should answer while the lid is shut: sudo loginctl enable-linger $USER"
 }
 
+# The laptop is a build host for a repo it never edits, and cargo rewrites
+# Cargo.lock whenever its resolver differs, which blocks every pull. So this
+# discards tracked changes rather than merging them. It lists what goes first,
+# and refuses if anything but build churn is dirty.
+cmd_update() {
+    local branch
+    branch="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+    git -C "$REPO" fetch --quiet origin "$branch"
+
+    local dirty
+    dirty="$(git -C "$REPO" status --porcelain --untracked-files=no | awk '{print $2}')"
+    local unexpected=""
+    for f in $dirty; do
+        [[ "$f" == "Cargo.lock" ]] || unexpected+=" $f"
+    done
+    if [[ -n "$unexpected" ]]; then
+        echo "refusing to discard your edits:$unexpected" >&2
+        echo "commit or stash them, or check them out by hand" >&2
+        return 1
+    fi
+    [[ -n "$dirty" ]] && echo "discarding build churn: $dirty"
+    git -C "$REPO" checkout --quiet -- . 2>/dev/null || true
+    git -C "$REPO" merge --quiet --ff-only "origin/$branch" || {
+        echo "cannot fast-forward: the history diverged, re-clone" >&2
+        return 1
+    }
+    git -C "$REPO" log --oneline -1
+    cmd_install
+}
+
 cmd_units() {
     mkdir -p "$UNIT_DIR"
     install -m644 "$HERE"/*.service "$UNIT_DIR/"
@@ -235,7 +266,8 @@ case "${1:-check}" in
     stop)    cmd_stop ;;
     start)   cmd_start ;;
     units)   cmd_units ;;
+    update)  cmd_update ;;
     model)   cmd_model "${2:-}" ;;
     account) cmd_account "${2:-}" ;;
-    *) echo "usage: $0 {check|link|groups|install|stop|start|units|model [REPO:QUANT]|account [+E164]}" >&2; exit 2 ;;
+    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|model [REPO:QUANT]|account [+E164]}" >&2; exit 2 ;;
 esac
