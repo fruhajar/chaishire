@@ -461,10 +461,11 @@ Two hazards specific to a dedicated account:
 
 In order, because each step rules out a layer:
 
-1. **Is anything arriving?** `ls ~/.local/state/chaishire/log/`. Every envelope is
-   appended before any accept decision, so a file there means messages reach the
-   bot and the problem is a rule. An empty directory means they do not, and
-   nothing in the bot's configuration can explain it.
+1. **Is anything arriving?** `ls ~/.local/state/chaishire/log/`. A group message
+   is appended before any accept decision, so a file there means messages reach
+   the bot and the problem is a rule. Note the limit of this test: under the
+   default `store.scope = "groups"` a DM is never written, so an empty directory
+   proves nothing about DMs. For those, go straight to the journal.
 2. **Did it decline, and why?** `journalctl --user -u chaishire --since "5 min ago"`
    prints a reason for every declined message, up to eight per run: a group not in
    `allow_groups` (with the id it saw, to paste in), a mention matching neither
