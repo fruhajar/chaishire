@@ -349,3 +349,118 @@ mod tests {
         assert!(introduce(None, "u", "h", true).contains("/news"));
     }
 }
+
+/// A mention the bot intends to send: who, and where the placeholder sits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ping {
+    pub id: String,
+    /// Offset in UTF-16 code units, which is what Signal counts. An emoji
+    /// earlier in the message is two units, not one.
+    pub start: usize,
+}
+
+/// Turns `@Name` into Signal's wire form: the name is replaced by one U+FFFC
+/// and a Ping records where it landed.
+///
+/// Only names listed in `[names]` can be mentioned, however the text got here.
+/// The model cannot invent an identifier, and a message telling it to ping
+/// someone outside that map resolves to nothing.
+pub fn resolve_pings(
+    text: &str,
+    names: &HashMap<String, String>,
+    max: usize,
+) -> (String, Vec<Ping>) {
+    let mut out = String::with_capacity(text.len());
+    let mut pings = Vec::new();
+    let mut units = 0usize; // UTF-16 code units written so far
+    let mut rest = text;
+
+    while let Some(at) = rest.find('@') {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        units += before.encode_utf16().count();
+
+        let word_end = after[1..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .map_or(after.len(), |i| i + 1);
+        let word = &after[1..word_end];
+
+        let hit = (!word.is_empty() && pings.len() < max)
+            .then(|| {
+                names
+                    .iter()
+                    .find(|(_, name)| name.eq_ignore_ascii_case(word))
+                    .map(|(id, _)| id.clone())
+            })
+            .flatten();
+
+        match hit {
+            Some(id) => {
+                pings.push(Ping { id, start: units });
+                out.push('\u{FFFC}');
+                units += 1;
+            }
+            // Not a known name, or over the cap: leave the text as typed.
+            None => {
+                out.push_str(&after[..word_end]);
+                units += after[..word_end].encode_utf16().count();
+            }
+        }
+        rest = &after[word_end..];
+    }
+    out.push_str(rest);
+    (out, pings)
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+
+    fn names() -> HashMap<String, String> {
+        HashMap::from([
+            ("uuid-jerry".to_string(), "Jerry".to_string()),
+            ("uuid-alice".to_string(), "Alice".to_string()),
+        ])
+    }
+
+    #[test]
+    fn resolves_known_names_only() {
+        let (text, pings) = resolve_pings("@Jerry look at this", &names(), 2);
+        assert_eq!(text, "\u{FFFC} look at this");
+        assert_eq!(pings, vec![Ping { id: "uuid-jerry".into(), start: 0 }]);
+
+        // a stranger's name is left as plain text, not turned into a ping
+        let (text, pings) = resolve_pings("@Mallory hello", &names(), 2);
+        assert_eq!(text, "@Mallory hello");
+        assert!(pings.is_empty());
+    }
+
+    #[test]
+    fn offsets_are_utf16_code_units() {
+        // the cat emoji is one char but two UTF-16 units
+        let (text, pings) = resolve_pings("🐱 @Jerry", &names(), 2);
+        assert_eq!(text, "🐱 \u{FFFC}");
+        assert_eq!(pings[0].start, 3, "emoji counts as 2, space as 1");
+
+        let (_, pings) = resolve_pings("ahoj @Alice a @Jerry", &names(), 2);
+        assert_eq!(pings[0].start, 5);
+        assert_eq!(pings[1].start, 9, "the first placeholder is one unit wide");
+    }
+
+    #[test]
+    fn the_cap_holds() {
+        let (text, pings) = resolve_pings("@Jerry @Alice @Jerry", &names(), 1);
+        assert_eq!(pings.len(), 1, "a cap is the whole defence against ping spam");
+        assert!(text.contains("@Alice"), "the rest stays literal: {text}");
+        assert_eq!(resolve_pings("@Jerry", &names(), 0).1.len(), 0);
+    }
+
+    #[test]
+    fn plain_text_is_untouched() {
+        for s in ["no mentions here", "email a@b.c", "@", "@@", "price @ 5"] {
+            let (text, pings) = resolve_pings(s, &names(), 2);
+            assert_eq!(text, s, "{s}");
+            assert!(pings.is_empty(), "{s}");
+        }
+    }
+}
