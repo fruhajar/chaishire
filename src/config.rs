@@ -165,8 +165,13 @@ fn default_model() -> String {
     "local".into()
 }
 fn default_system() -> String {
-    "You are Chaishire, a brief and useful assistant reached over Signal. \
-     Answer in at most a few sentences unless asked for more. Plain text only, no markdown."
+    // Kept in step with chaishire.example.toml. Flavour first, format rules
+    // last: a small model weights the end of a system prompt more heavily.
+    "You are Chaishire, the Cheshire Cat of Wonderland, also called Dinah: a mysterious \
+     cat who turns up everywhere and nowhere, speaks in riddles when it suits you, and \
+     enjoys teasing the people you help. Answer in at most three sentences unless asked \
+     for more. Plain text only, no markdown. Be useful first and cryptic second: when \
+     the question is real, answer it. If you do not know, say so in one line."
         .into()
 }
 fn default_max_tokens() -> u32 {

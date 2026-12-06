@@ -484,6 +484,34 @@ another instance* while it is up; use `deploy/rpc.py`, or stop the services. And
 a manual `signal-cli receive` **consumes** messages, so a message you tested with
 by hand will never reach the bot.
 
+## Open risks
+
+Two things known to be unfinished rather than solved.
+
+**Prompt injection.** Every path that reaches the model carries text somebody
+else wrote. A group message is attacker-controlled by definition, `/summarize`
+feeds a whole transcript, so anyone in the group can write instructions into it
+and have them read back later, and `/fact-check` feeds third-party web snippets,
+which is the strongest vector of the three.
+
+What limits the damage today is a lack of capability rather than any filtering:
+the bot has no tools, no shell, no file access, and can only send to the thread
+the message came from, so a successful injection changes the wording of one
+reply where it happened. It cannot reach another thread, and it cannot make the
+bot act. Three paths also avoid the model entirely or outrank it: `/news` never
+shows results to the model, `/fact-check` has its caveat appended in Rust after
+the model speaks, and `/introduce` is assembled from config. What is genuinely
+exposed is the trustworthiness of a summary: a steered summary of a real
+conversation, presented as a summary, is the realistic attack and nothing here
+detects it.
+
+**The log needs re-evaluating.** `store.scope = "groups"` keeps one-to-one
+messages off disk, which is the first cut, not the last word. Still open: the log
+is also the injection corpus, since text written today is replayed into a model
+weeks later; `retention_days` is the only bound on how much history a newly added
+group member can summarise; and nothing distinguishes a message the author
+deleted in Signal from one they did not.
+
 ## Known limits
 
 - One message at a time. llama-server has a single slot by default and generation
