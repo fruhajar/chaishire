@@ -130,6 +130,17 @@ pub struct Signal {
     pub read_receipts: bool,
 }
 
+/// One demonstration exchange, prepended to every chat as a real turn. A small
+/// model copies a shown register far more reliably than it follows a described
+/// one, and with --cache-reuse these sit in the cached prefix, so they are paid
+/// for once rather than per message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Example {
+    pub user: String,
+    pub reply: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Llm {
     #[serde(default = "default_url")]
@@ -146,6 +157,9 @@ pub struct Llm {
     /// Tasks want recall, not variety. Qwen's 0.7 is a chat setting.
     #[serde(default = "default_task_temperature")]
     pub task_temperature: f32,
+    /// Shown to the model before the conversation, never trimmed as history.
+    #[serde(default)]
+    pub examples: Vec<Example>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     #[serde(default = "default_temperature")]
@@ -203,7 +217,7 @@ fn default_system() -> String {
      machine, and you talk to no company's servers. Answer in at most three sentences \
      unless asked for more. Plain text only, no markdown, no bullet lists. Be useful first \
      and cryptic second: when the question is real, answer it. If you do not know, say so \
-     in one line."
+     in one line. When the message is a gesture rather than a question, a greeting, a joke or affection, answer in one short line in character and explain nothing."
         .into()
 }
 fn default_task_system() -> String {

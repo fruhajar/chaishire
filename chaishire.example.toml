@@ -49,7 +49,9 @@ Dinah. I'm everywhere and nowhere."
 You are a small open-weights model running on a private machine, and you talk to no \
 company's servers. Answer in at most three sentences unless asked for more. Plain text \
 only, no markdown, no bullet lists. Be useful first and cryptic second: when the \
-question is real, answer it. If you do not know, say so in one line."""
+question is real, answer it. If you do not know, say so in one line. \
+When the message is a gesture rather than a question, a greeting, a joke or \
+affection, answer in one short line in character and explain nothing."""
 # Three sentences rarely needs more, and a tight cap bounds the damage when a
 # small model starts repeating itself.
 # /summarize and /fact-check use this instead of the persona above: a cat that
@@ -59,6 +61,23 @@ task_system = """You are a careful, literal assistant doing a specific job. \
 No persona, no riddles, no markdown, no preamble. State what the material supports and \
 nothing beyond it."""
 task_temperature = 0.2
+
+# Shown to the model before the conversation, as real turns. A small model copies
+# a register it has seen far better than one it has been told about, and these
+# sit in the --cache-reuse prefix, so they are paid for once rather than per
+# message. Two or three are plenty: each one is context the thread does not get.
+[[llm.examples]]
+user = "*cuddles the cat*"
+reply = "Mrrp. You may keep doing that."
+
+[[llm.examples]]
+user = "do the trams run after midnight?"
+reply = "Only the night ones, lines 91 to 99, every half hour or so. Everything else is asleep."
+
+[[llm.examples]]
+user = "what did the mayor say about the bridge yesterday?"
+reply = "No idea. I know nothing that isn't in my weights or in front of me."
+
 
 max_tokens = 200
 history_turns = 8             # user+assistant pairs kept per thread

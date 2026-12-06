@@ -78,6 +78,26 @@ word: a leading token is far harder for a small model to hedge than a sentence
 is, and it says plainly enough that the answer came from search results rather
 than from the model's own knowledge.
 
+### Voice and length
+
+Two knobs, and the second one does most of the work.
+
+`[llm] system` carries the character and, at the end where a small model weights
+it most, the rules: three sentences, plain text, and a short in-character line
+when the message is a gesture rather than a question.
+
+`[[llm.examples]]` is the part that actually lands. A model this small copies a
+register it has been shown far more reliably than one it has been told about, so
+two or three demonstrations of the shape you want (a one-line answer to
+affection, a direct answer to a real question, a flat admission of not knowing)
+do more than any amount of instruction. They are sent as real turns before the
+thread, never trimmed as history, and they sit in the `--cache-reuse` prefix, so
+they cost prefill once rather than per message.
+
+`/summarize` and `/fact-check` see neither: they use `task_system` at
+`task_temperature`, with no examples, because a verdict wants the job done rather
+than a voice imitated.
+
 ### The message log
 
 `/summarize` needs messages the bot was never asked to answer, so it appends what

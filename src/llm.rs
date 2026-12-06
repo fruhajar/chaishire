@@ -1,4 +1,4 @@
-use crate::config::Llm as LlmCfg;
+use crate::config::{Example, Llm as LlmCfg};
 use crate::http::post_json;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -34,8 +34,10 @@ impl<'a> Llm<'a> {
     /// A one-shot with the task system prompt and task temperature, for work
     /// that wants an answer rather than a voice.
     pub fn task(&self, user: &str) -> Result<String, String> {
+        // No examples: a task wants the job done, not a voice imitated.
         self.complete(
             &self.cfg.task_system,
+            &[],
             &[],
             user,
             Some(self.cfg.task_temperature),
@@ -43,21 +45,18 @@ impl<'a> Llm<'a> {
     }
 
     pub fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
-        self.complete(&self.cfg.system, history, user, None)
+        self.complete(&self.cfg.system, &self.cfg.examples, history, user, None)
     }
 
     fn complete(
         &self,
         system: &str,
+        examples: &[Example],
         history: &[Turn],
         user: &str,
         temperature: Option<f32>,
     ) -> Result<String, String> {
-        let mut messages = vec![json!({"role": "system", "content": system})];
-        for t in history {
-            messages.push(json!({"role": t.role, "content": t.content}));
-        }
-        messages.push(json!({"role": "user", "content": user}));
+        let messages = messages(system, examples, history, user);
 
         let mut req = json!({
             "model": self.cfg.model,
@@ -101,6 +100,27 @@ impl<'a> Llm<'a> {
     }
 }
 
+/// System prompt, then the demonstrations, then the thread, then the question.
+/// Examples go before history so the oldest thing the model sees is the register
+/// it should copy, and so trimming history never drops them.
+pub fn messages(
+    system: &str,
+    examples: &[Example],
+    history: &[Turn],
+    user: &str,
+) -> Vec<Value> {
+    let mut out = vec![json!({"role": "system", "content": system})];
+    for e in examples {
+        out.push(json!({"role": "user", "content": e.user}));
+        out.push(json!({"role": "assistant", "content": e.reply}));
+    }
+    for t in history {
+        out.push(json!({"role": t.role, "content": t.content}));
+    }
+    out.push(json!({"role": "user", "content": user}));
+    out
+}
+
 /// Models that ignore enable_thinking still emit the block inline.
 pub fn strip_thinking(text: &str) -> String {
     let mut s = text;
@@ -120,7 +140,29 @@ pub fn strip_thinking(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_thinking;
+    use super::{Example, Turn, messages, strip_thinking};
+
+    #[test]
+    fn examples_come_before_history_as_real_turns() {
+        let ex = [
+            Example { user: "*cuddles*".into(), reply: "Mrrp. Warm.".into() },
+            Example { user: "what is 2+2".into(), reply: "Four.".into() },
+        ];
+        let history = [Turn { role: "user", content: "earlier".into() }];
+        let m = messages("be a cat", &ex, &history, "now");
+
+        let roles: Vec<&str> = m.iter().map(|v| v["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "user", "user"]);
+        assert_eq!(m[1]["content"], "*cuddles*");
+        assert_eq!(m[2]["content"], "Mrrp. Warm.");
+        // history after the demonstrations, the live question last
+        assert_eq!(m[5]["content"], "earlier");
+        assert_eq!(m[6]["content"], "now");
+
+        // no examples configured is the old shape exactly
+        let plain = messages("be a cat", &[], &history, "now");
+        assert_eq!(plain.len(), 3);
+    }
 
     #[test]
     fn thinking_blocks() {
