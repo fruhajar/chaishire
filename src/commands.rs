@@ -301,12 +301,6 @@ pub fn fact_prompt(claim: &str, hits: &[Hit]) -> String {
     )
 }
 
-/// Appended by the bot, not written by the model, so the caveat cannot be
-/// talked out of existence by a confident small model.
-pub fn fact_footer(n: usize) -> String {
-    format!("\n(what {n} search results say, checked by a small local model, not a verdict)")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn fact_check_keeps_its_caveat() {
+    fn fact_check_demands_a_verdict() {
         let hits = [hit("A", None), hit("B", None)];
         let p = fact_prompt("the sky is green", &hits);
         assert!(p.contains("Claim: the sky is green"));
@@ -468,7 +462,6 @@ mod tests {
             assert!(p.contains(verdict), "{verdict} missing");
         }
         assert!(p.contains("genuinely do not touch"));
-        assert!(fact_footer(2).contains("not a verdict"));
     }
 
     #[test]

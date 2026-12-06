@@ -305,7 +305,7 @@ impl<'a> Bot<'a> {
                     format!("no search results for \"{args}\", so nothing to check")
                 }
                 Ok(hits) => match llm.task(&commands::fact_prompt(args, &hits)) {
-                    Ok(t) => format!("{t}{}", commands::fact_footer(hits.len())),
+                    Ok(t) => t,
                     Err(e) => format!("(chaishire: {e})"),
                 },
             },

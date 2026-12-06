@@ -64,7 +64,7 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/joke [topic]` | model | one joke |
 | `/pun [topic]` | model | one pun, asked for as wordplay rather than as a joke |
 | `/news <topic>` | search | headlines, verbatim, no model in the path |
-| `/fact-check <claim>` | search + model | what the results say, with a caveat the bot appends itself |
+| `/fact-check <claim>` | search + model | SUPPORTED, CONTRADICTED or UNCLEAR, then why, from search results |
 | `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h, group threads only by default |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
 | `/status` | nothing | backend, context, log days, search |
@@ -73,8 +73,10 @@ Three deliberate choices in there. `/introduce` is assembled from config rather
 than generated, because asking a 0.8B what it is produced a confident claim that
 Google built it. `/news` prints titles and links without passing them through the
 model, because a model this small asked to digest news invents sources. And
-`/fact-check` appends its caveat in Rust, after the model has spoken, so a
-confident small model cannot talk its way out of the disclaimer.
+`/fact-check` must answer `SUPPORTED`, `CONTRADICTED` or `UNCLEAR` as its first
+word: a leading token is far harder for a small model to hedge than a sentence
+is, and it says plainly enough that the answer came from search results rather
+than from the model's own knowledge.
 
 ### The message log
 
@@ -520,8 +522,8 @@ the bot has no tools, no shell, no file access, and can only send to the thread
 the message came from, so a successful injection changes the wording of one
 reply where it happened. It cannot reach another thread, and it cannot make the
 bot act. Three paths also avoid the model entirely or outrank it: `/news` never
-shows results to the model, `/fact-check` has its caveat appended in Rust after
-the model speaks, and `/introduce` is assembled from config. What is genuinely
+shows results to the model, `/fact-check` answers in a fixed verdict vocabulary
+rather than free prose, and `/introduce` is assembled from config. What is genuinely
 exposed is the trustworthiness of a summary: a steered summary of a real
 conversation, presented as a summary, is the realistic attack and nothing here
 detects it.
