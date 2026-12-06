@@ -3,13 +3,15 @@
 A Signal bot backed by a local model. The Cheshire Cat: everpresent, occasionally
 useless, grins a lot.
 
-An expansion of [signal-bot-crawly](https://github.com/fruhajar/signal-bot-crawly),
-by the same author and aimed at the same problem, rewritten for a different
-environment: `llama-server` in place of Open WebUI, systemd user units in place
-of Docker, and a pushed socket in place of a polled REST gateway. No code is
-inherited; what carries over is the intent and, in several places, the
-conclusions. [docs/from-crawly.md](docs/from-crawly.md) records what moved, what
-is still missing here, and which differences are deliberate.
+A companion to [signal-bot-crawly](https://github.com/fruhajar/signal-bot-crawly),
+by the same author, built for the opposite end of the hardware. Crawly is the
+full assistant: a 20B behind Open WebUI with an agent loop, tools and image
+generation. Chaishire is the helper: one small model on four laptop cores,
+answering when named and going quiet again, where the design problem is what
+still works at 11 seconds a reply. No code is shared, and the feature gap is
+mostly deliberate. [docs/from-crawly.md](docs/from-crawly.md) sets out the
+division of labour, what each took from the other, and what is actually still
+missing here.
 
 Iteration 1 is one laptop doing everything. The three pieces talk over stable
 interfaces so iteration 2 (a phone-side front model, this laptop as HQ) is an

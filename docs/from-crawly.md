@@ -40,15 +40,34 @@ already does that this has not reached yet.
   phone number matching by prefix. Chaishire reads structured JSON and compares
   whole strings; both are now pinned by tests that exist because crawly's did.
 
-## Roadmap inherited from crawly
+## Two jobs, not one lagging behind the other
 
-Features it has and this does not, in the order worth doing. An expansion should
-converge on these rather than rediscover them.
+Crawly is the full assistant: a 20B behind Open WebUI, with an agent loop, tools,
+MCP servers, image generation and vision. It assumes hardware that can afford all
+of that. Chaishire is the helper: one small model on four cores in a quiet
+laptop, answering when named and going quiet again, where the whole design
+problem is what still works at 11 seconds a reply and 4/6 on obedience probes.
+
+That makes most of crawly's feature list a deliberate decline rather than a
+backlog:
+
+- **No agent loop or tools.** Every turn that considers tools costs prefill, and
+  prefill here is 107 tok/s. A 2B is also a poor tool caller, so the loop would
+  spend the budget deciding badly.
+- **No image generation or vision.** Nothing on this machine has the GPU for it.
+- **No MCP.** Same reason as tools, plus it is a capability surface, and the
+  injection note above explains why this bot has deliberately few.
+- **No per-group models.** One `llama-server`, one model, chosen by measurement.
+
+What is still worth taking is the handful of things that serve a helper rather
+than an assistant.
 
 1. **Chunked summarisation.** crawly packs a transcript into chunks that fit the
    context window and summarises in parts. Chaishire drops the oldest lines past
    `summary_chars`, so `/summarize 2d` silently summarises only the tail. This is
-   the one real functional gap.
+   the one real functional gap, and it matters more here than there: summarising
+   a thread is the clearest thing a small model can do well, so it is the
+   helper's best feature running at half capacity.
 2. **DM access by shared group.** crawly's `DM_ACCESS=members` admits anyone who
    shares a group with the bot. Chaishire has only an explicit list or `["*"]`,
    and with phone number privacy the list has to hold UUIDs. Needs group
@@ -56,13 +75,33 @@ converge on these rather than rediscover them.
 3. **Fact-check a quoted message.** crawly answers `is this true?` against the
    reply chain. In a group that is the natural gesture, and chaishire ignores the
    `quote` field entirely today, so a claim has to be retyped.
-4. **Scheduled digests.** Daily, weekly or monthly in crawly. A systemd timer
-   calling a one-shot would fit chaishire without an internal scheduler.
-5. **Stay mode.** `stay` and `shut` suspend the mention requirement for a while,
+4. **Stay mode.** `stay` and `shut` suspend the mention requirement for a while,
    which matters more under `mention_only` than it did under a trigger word.
-6. **Slow commands off the loop.** crawly runs image generation on a worker
+5. **Slow commands off the loop.** crawly runs image generation on a worker
    thread behind a busy flag. Chaishire blocks the loop for the whole generation,
-   which on a 2B is 25 seconds of deafness.
+   which on a 2B is 25 seconds of deafness, and a helper that goes deaf for 25
+   seconds is a worse helper than a slow one.
+
+Scheduled digests are a maybe: a systemd timer calling a one-shot would fit
+without an internal scheduler, but a helper that speaks unprompted is a
+different thing from one that answers when named.
+
+## What goes the other way
+
+The traffic is not one directional. Crawly took the signal-cli daemon transport,
+`DM_ALLOW`, asking signal-cli for `BOT_UUID`, and manual receive mode from this
+project's findings. Two bugs found here are worth knowing in any Signal bot:
+`get("sourceNumber")` returns `Some(Value::Null)` rather than `None` when phone
+number privacy is on, which silently drops every message, and a mention carried
+inside a quoted message is not an address.
+
+What chaishire can produce that crawly cannot is the data at the bottom end.
+`deploy/sweep.py` measures speed, instruction following, factual recall,
+calibration and verbosity across models from 350M to 4B on one machine, and the
+README table is the result. A bot that assumes a 20B never has to find out where
+the floor is. The shim in `deploy/crawly-shim.py` serves just enough of Open
+WebUI's API for crawly to run against a bare `llama-server`, so the two can be
+compared on one model and one machine when that question comes up again.
 
 ## Divergences kept on purpose
 
