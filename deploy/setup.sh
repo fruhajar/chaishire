@@ -106,6 +106,12 @@ cmd_install() {
     if [[ -z "$upstream" && -f "$CONF_DIR/env" ]]; then
         upstream="$(sed -n 's/^SEARXNG_UPSTREAM=//p' "$CONF_DIR/env" | head -1)"
     fi
+    # Same again. Blanking this leaves llama-vision serving a model with no
+    # projector, which answers "image input is not supported".
+    local vision="${CHAI_VISION_MODEL:-}"
+    if [[ -z "$vision" && -f "$CONF_DIR/env" ]]; then
+        vision="$(sed -n 's/^CHAI_VISION_MODEL=//p' "$CONF_DIR/env" | head -1)"
+    fi
     cat > "$CONF_DIR/env" <<EOF
 SIGNAL_ACCOUNT=$acct
 CHAI_MODEL=$model
@@ -113,9 +119,9 @@ CHAI_MODEL=$model
 SEARXNG_UPSTREAM=$upstream
 # A vision-capable repo for llama-vision.service, e.g.
 # unsloth/Qwen3.5-2B-GGUF:Q4_K_M, whose repo ships an mmproj file.
-CHAI_VISION_MODEL=${CHAI_VISION_MODEL:-}
+CHAI_VISION_MODEL=$vision
 EOF
-    echo "model: $model"
+    echo "model: $model${vision:+, vision: $vision}"
     install -m644 "$HERE"/*.service "$UNIT_DIR/"
     systemctl --user daemon-reload
     systemctl --user enable llama-server.service signal-cli.service chaishire.service \

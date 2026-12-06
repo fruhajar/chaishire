@@ -11,6 +11,10 @@ EnvironmentFile=%h/.config/chaishire/env
 #
 # No --cache-reuse here either: multimodal does not support it, and a picture is
 # a one-off anyway. -c 4096 because image tokens are the bulk of the context.
+# The repo must ship an mmproj file: llama.cpp loads it automatically and logs
+# "loaded multimodal model". Without one the server starts happily and answers
+# "image input is not supported", so the start is gated on the variable instead.
+ExecStartPre=/usr/bin/env sh -c '[ -n "$CHAI_VISION_MODEL" ] || { echo "CHAI_VISION_MODEL is empty; see deploy/setup.sh install"; exit 1; }'
 ExecStart=/usr/bin/env llama-server \
     -hf ${CHAI_VISION_MODEL} \
     --jinja \

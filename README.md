@@ -142,7 +142,10 @@ chat server disables `--cache-reuse` for every request, and re-prefilling a whol
 thread on every message costs far more than the occasional picture is worth.
 `deploy/llama-vision.service` runs one on port 8090 from `CHAI_VISION_MODEL`,
 which needs a repo that ships an `mmproj` file (the unsloth Qwen3.5 repos do,
-which is why the chat unit passes `--no-mmproj`).
+which is why the chat unit passes `--no-mmproj`). Check the start logged
+`loaded multimodal model`: without a projector the server runs fine and answers
+`image input is not supported` to every picture, and the unit refuses to start
+on an empty `CHAI_VISION_MODEL` for that reason.
 
 Expect it to be slow. Image tokens dominate the context and the projector runs
 on the same four cores, so a photo is tens of seconds, and generation blocks the
