@@ -46,8 +46,19 @@ impl<'a> Llm<'a> {
             "top_p": self.cfg.top_p,
             "top_k": self.cfg.top_k,
             "min_p": self.cfg.min_p,
+            "repeat_penalty": self.cfg.repeat_penalty,
+            "repeat_last_n": self.cfg.repeat_last_n,
+            "presence_penalty": self.cfg.presence_penalty,
+            "frequency_penalty": self.cfg.frequency_penalty,
             "stream": false,
         });
+        if self.cfg.dry_multiplier > 0.0 {
+            // base and allowed_length are llama.cpp's own defaults; only the
+            // multiplier is worth a config knob.
+            req["dry_multiplier"] = json!(self.cfg.dry_multiplier);
+            req["dry_base"] = json!(1.75);
+            req["dry_allowed_length"] = json!(2);
+        }
         if !self.cfg.enable_thinking {
             req["chat_template_kwargs"] = json!({"enable_thinking": false});
         }

@@ -50,7 +50,9 @@ You are a small open-weights model running on a private machine, and you talk to
 company's servers. Answer in at most three sentences unless asked for more. Plain text \
 only, no markdown, no bullet lists. Be useful first and cryptic second: when the \
 question is real, answer it. If you do not know, say so in one line."""
-max_tokens = 400
+# Three sentences rarely needs more, and a tight cap bounds the damage when a
+# small model starts repeating itself.
+max_tokens = 200
 history_turns = 8             # user+assistant pairs kept per thread
 timeout_secs = 180
 enable_thinking = false       # thinking traces cost 10-30s of silence on this hardware
@@ -60,6 +62,15 @@ temperature = 0.7
 top_p = 0.8
 top_k = 20
 min_p = 0.0
+
+# Repetition control. llama.cpp applies none by default, and a model this small
+# will otherwise circle one phrase until max_tokens. Raise dry_multiplier to
+# about 0.8 if a loop survives repeat_penalty.
+repeat_penalty = 1.1
+repeat_last_n = 256
+presence_penalty = 0.0
+frequency_penalty = 0.0
+dry_multiplier = 0.0
 
 # Everything the bot sees is appended here, one JSONL file per local day, so
 # /summarize can look further back than the few turns kept in memory. This holds

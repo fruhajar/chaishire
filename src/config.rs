@@ -142,6 +142,20 @@ pub struct Llm {
     pub top_k: u32,
     #[serde(default)]
     pub min_p: f32,
+    /// Without this llama.cpp applies no repetition control and a small model
+    /// circles a phrase until max_tokens: "very small, and very small, and".
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f32,
+    #[serde(default = "default_repeat_last_n")]
+    pub repeat_last_n: i32,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    /// llama.cpp's DRY sampler, the strongest tool against a loop that survives
+    /// repeat_penalty. 0 is off; 0.8 is a reasonable setting.
+    #[serde(default)]
+    pub dry_multiplier: f32,
     /// User+assistant pairs kept per thread, oldest dropped first.
     #[serde(default = "default_history_turns")]
     pub history_turns: usize,
@@ -189,6 +203,12 @@ fn default_top_p() -> f32 {
 }
 fn default_top_k() -> u32 {
     20
+}
+fn default_repeat_penalty() -> f32 {
+    1.1
+}
+fn default_repeat_last_n() -> i32 {
+    256
 }
 fn default_history_turns() -> usize {
     8

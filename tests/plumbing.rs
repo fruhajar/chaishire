@@ -180,6 +180,13 @@ fn note_to_self_round_trip() {
         .expect("model was never asked");
     assert_eq!(req["stream"], false);
     assert_eq!(req["chat_template_kwargs"]["enable_thinking"], false);
+    // Repetition control must reach llama.cpp: its own default is none, and a
+    // small model loops without it.
+    // f32 1.1 widens to 1.1000000238..., so compare with a tolerance
+    let penalty = req["repeat_penalty"].as_f64().expect("repeat_penalty missing");
+    assert!((penalty - 1.1).abs() < 1e-6, "{penalty}");
+    assert_eq!(req["repeat_last_n"], 256);
+    assert!(req.get("dry_multiplier").is_none(), "DRY stays off unless configured");
     let msgs = req["messages"].as_array().unwrap();
     assert_eq!(msgs[0]["role"], "system");
     assert_eq!(msgs.last().unwrap()["content"], "what time do the trains run");
