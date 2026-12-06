@@ -6,7 +6,7 @@ use crate::rpc::Rpc;
 use crate::search::Search;
 use crate::signal::{Api, Attachment, Incoming, Thread, parse_envelope};
 use crate::store::Store;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
 pub struct Bot<'a> {
@@ -77,19 +77,43 @@ impl<'a> Bot<'a> {
     }
 
     /// signal-cli knows it, so asking beats a config knob that is wrong by
-    /// default. `uuid` on older daemons, `aci` on newer ones.
+    /// default. Not every daemon implements listAccounts (ours answers
+    /// "Method not implemented"), so getUserStatus on our own number is the
+    /// fallback. `uuid` on older daemons, `aci` on newer ones.
     fn ask_own_uuid(&mut self) -> Option<String> {
-        let accounts = self.rpc.call("listAccounts", Value::Null).ok()?;
-        let found = accounts.as_array()?.iter().find(|a| {
-            a.get("number").and_then(Value::as_str) == Some(self.cfg.signal.account.as_str())
-        })?;
-        let uuid = ["uuid", "aci"]
-            .iter()
-            .filter_map(|k| found.get(*k).and_then(Value::as_str))
-            .find(|s| !s.is_empty())?
-            .to_string();
-        self.uuid = uuid.clone();
-        Some(uuid)
+        let account = self.cfg.signal.account.clone();
+        let pick = |v: &Value| -> Option<String> {
+            let rows = v.as_array()?;
+            let row = rows
+                .iter()
+                .find(|a| {
+                    let n = a.get("number").and_then(Value::as_str);
+                    n == Some(account.as_str()) || (rows.len() == 1 && n.is_none())
+                })
+                .or_else(|| rows.first())?;
+            ["uuid", "aci", "uuidOrNumber"]
+                .iter()
+                .filter_map(|k| row.get(*k).and_then(Value::as_str))
+                .find(|s| s.contains('-') && !s.is_empty())
+                .map(str::to_string)
+        };
+
+        for (method, params) in [
+            ("listAccounts", Value::Null),
+            ("getUserStatus", json!({"recipient": [account.clone()]})),
+        ] {
+            match self.rpc.call(method, params) {
+                Ok(v) => {
+                    if let Some(uuid) = pick(&v) {
+                        self.uuid = uuid.clone();
+                        return Some(uuid);
+                    }
+                    eprintln!("[chai] {method} gave no uuid: {}", truncate(&v.to_string(), 160));
+                }
+                Err(e) => eprintln!("[chai] {method}: {e}"),
+            }
+        }
+        None
     }
 
     pub fn run(&mut self) -> Result<(), String> {

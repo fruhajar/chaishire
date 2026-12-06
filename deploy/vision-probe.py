@@ -13,6 +13,7 @@ A wrong colour means the picture did not reach the model.
 
 import argparse
 import base64
+import pathlib
 import json
 import struct
 import urllib.error
@@ -42,10 +43,26 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8090")
     ap.add_argument("--size", type=int, default=96)
+    ap.add_argument(
+        "--image",
+        help="post this file instead of a generated square: a real photo, to see "
+        "what it costs and whether it fits the context",
+    )
+    ap.add_argument("--ask", default="What colour is this image? One word.")
     ap.add_argument("--timeout", type=float, default=600.0)
     args = ap.parse_args()
 
-    image = png(args.size, args.size, (220, 30, 30))
+    if args.image:
+        path = pathlib.Path(args.image)
+        image = path.read_bytes()
+        mime = {
+            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+            ".webp": "image/webp", ".gif": "image/gif",
+        }.get(path.suffix.lower(), "image/jpeg")
+        ask = args.ask if args.ask != ap.get_default("ask") else "What is in this picture?"
+    else:
+        image = png(args.size, args.size, (220, 30, 30))
+        mime, ask = "image/png", args.ask
     body = json.dumps(
         {
             "model": "local",
@@ -55,11 +72,11 @@ def main() -> int:
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": "What colour is this image? One word."},
+                        {"type": "text", "text": ask},
                         {
                             "type": "image_url",
                             "image_url": {
-                                "url": "data:image/png;base64,"
+                                "url": f"data:{mime};base64,"
                                 + base64.b64encode(image).decode()
                             },
                         },
@@ -69,7 +86,8 @@ def main() -> int:
         }
     ).encode()
 
-    print(f"posting a {args.size}x{args.size} red square ({len(image)} bytes) to {args.url}")
+    what = args.image if args.image else f"a {args.size}x{args.size} red square"
+    print(f"posting {what} ({len(image)} bytes, {mime}) to {args.url}")
     req = urllib.request.Request(
         args.url.rstrip("/") + "/v1/chat/completions",
         data=body,
@@ -101,6 +119,9 @@ def main() -> int:
             f"{timings.get('prompt_per_second', 0):.1f} tok/s, "
             f"{timings.get('predicted_n', '?')} generated"
         )
+    if args.image:
+        print("the backend answered; judge the description yourself")
+        return 0
     ok = "red" in answer.lower()
     print("PASS: the image reached the model" if ok else "FAIL: that is not the colour")
     return 0 if ok else 2
