@@ -140,3 +140,58 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::read_chunked;
+    use std::io::{BufReader, Cursor};
+
+    fn decode(raw: &[u8]) -> Result<String, String> {
+        read_chunked(&mut BufReader::new(Cursor::new(raw.to_vec())))
+    }
+
+    #[test]
+    fn single_and_multiple_chunks() {
+        assert_eq!(decode(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), "hello");
+        assert_eq!(
+            decode(b"5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n\r\n").unwrap(),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn empty_body() {
+        assert_eq!(decode(b"0\r\n\r\n").unwrap(), "");
+    }
+
+    /// The reason bytes are collected before any utf8 conversion: a chunk
+    /// boundary can fall inside a multi-byte character, and decoding per chunk
+    /// would turn it into replacement characters.
+    #[test]
+    fn multibyte_split_across_a_boundary() {
+        // "Příbram" cut after ř: 3 bytes then 6, so the í is whole but the
+        // string is assembled from two chunks.
+        let raw = b"3\r\nP\xc5\x99\r\n6\r\n\xc3\xadbram\r\n0\r\n\r\n";
+        assert_eq!(decode(raw).unwrap(), "Příbram");
+
+        let split = b"1\r\n\xc3\r\n1\r\n\xa9\r\n0\r\n\r\n";
+        assert_eq!(decode(split).unwrap(), "é");
+    }
+
+    #[test]
+    fn size_lines_as_servers_actually_write_them() {
+        // uppercase hex, and a chunk extension after a semicolon
+        assert_eq!(decode(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(), "0123456789");
+        assert_eq!(
+            decode(b"5;name=value\r\nhello\r\n0\r\n\r\n").unwrap(),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn malformed_framing_is_an_error_not_a_panic() {
+        assert!(decode(b"zz\r\nhello\r\n0\r\n\r\n").is_err(), "bad hex size");
+        assert!(decode(b"5\r\nhi\r\n").is_err(), "chunk shorter than its size");
+        assert!(decode(b"").is_err(), "no size line at all");
+    }
+}

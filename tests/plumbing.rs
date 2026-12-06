@@ -288,7 +288,12 @@ fn summarize_feeds_the_log_to_the_model() {
 
     let (llm_url, asked, _llm) = fake_llm("You agreed to meet at six.");
     let (socket, requests, _signal) =
-        fake_signal("summ", self_note("/summarize today", 1700000002000));
+        // A relative window, not "today": messages seeded at now - 1h fall into
+        // yesterday for the first hour after local midnight, and the bot would
+        // correctly answer "only 0 messages" instead of calling the model. Day
+        // boundaries are covered by clock.rs tests, which do not depend on when
+        // the suite runs.
+        fake_signal("summ", self_note("/summarize 6h", 1700000002000));
     let cfg = config("summ", &socket, &llm_url);
 
     // Seed the log as if the bot had been listening all day.
@@ -333,6 +338,7 @@ fn summarize_feeds_the_log_to_the_model() {
     }
     assert!(reply.contains("You agreed to meet at six."), "{reply}");
     assert!(reply.contains("2 messages"), "{reply}");
+    assert!(reply.contains("6h"), "the window label comes back with the summary: {reply}");
     assert!(!prompt.contains("/summarize"), "the command itself is not part of the transcript");
     let _ = std::fs::remove_dir_all(log_dir("summ"));
 }
