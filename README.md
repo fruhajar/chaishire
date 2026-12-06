@@ -640,9 +640,13 @@ deleted in Signal from one they did not.
 
 ## Known limits
 
-- One message at a time. llama-server has a single slot by default and generation
-  blocks the loop; a second question waits. Correct for personal use, wrong for a
-  busy group.
+- One message at a time, but it keeps listening. A reader loop takes messages
+  off the socket and one worker answers them, so a 60-second picture no longer
+  makes the bot deaf: receipts land, `/shut` arrives, and the queue drains in
+  order. Exactly one model call runs at a time, which is deliberate rather than a
+  limitation, since the chat and vision backends share four cores and would halve
+  each other. Past eight waiting messages the rest are dropped with a log line,
+  because a pile of stale questions answered ten minutes late is worse than none.
 - Typing indicators expire after about 15 seconds, so a slow answer shows as idle
   before it lands. Fixing it properly needs a re-ping thread.
 - Conversational context lives in memory, so a restart forgets every thread. The

@@ -8,10 +8,20 @@ use crate::signal::{Api, Attachment, Incoming, Thread, parse_envelope};
 use crate::store::Store;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+/// How many messages may wait while one is being answered. Past this they are
+/// dropped with a log line rather than queued: a pile of stale questions
+/// answered ten minutes late is worse than none.
+const QUEUE_DEPTH: usize = 8;
 
 pub struct Bot<'a> {
     cfg: &'a Config,
-    rpc: Rpc,
+    /// Shared with the reader loop in `run`. The lock is held only to write a
+    /// request or read a line, never across a model call.
+    rpc: Arc<Mutex<Rpc>>,
     history: HashMap<Thread, VecDeque<Turn>>,
     /// Timestamps of our own sends, so their sync transcripts are not answered.
     own_sent: VecDeque<i64>,
@@ -57,7 +67,7 @@ impl<'a> Bot<'a> {
         }
         let mut bot = Self {
             cfg,
-            rpc,
+            rpc: Arc::new(Mutex::new(rpc)),
             history: HashMap::new(),
             own_sent: VecDeque::new(),
             store,
@@ -106,7 +116,8 @@ impl<'a> Bot<'a> {
             ("listAccounts", Value::Null),
             ("getUserStatus", json!({"recipient": [account.clone()]})),
         ] {
-            match self.rpc.call(method, params) {
+            let call = self.rpc.lock().expect("rpc lock").call(method, params);
+            match call {
                 Ok(v) => {
                     if let Some(uuid) = pick(&v) {
                         self.uuid = uuid.clone();
@@ -120,27 +131,74 @@ impl<'a> Bot<'a> {
         None
     }
 
-    pub fn run(&mut self) -> Result<(), String> {
-        loop {
-            self.run_once()?;
-        }
+    /// One worker, so a chat reply and a picture never compute at the same
+    /// time, and a reader loop that keeps receiving while it does. The socket
+    /// read timeout is what lets the two share one connection.
+    pub fn run(mut self) -> Result<(), String> {
+        let rpc = Arc::clone(&self.rpc);
+        let account = self.cfg.signal.account.clone();
+        rpc.lock()
+            .expect("rpc lock")
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|e| format!("read timeout: {e}"))?;
+
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let worker_waiting = Arc::clone(&waiting);
+
+        // `move`, so the sender is dropped when this closure returns: left
+        // borrowed, the worker's recv() never ends and the scope waits forever
+        // for a thread that is waiting for it.
+        std::thread::scope(move |scope| {
+            scope.spawn(move || {
+                while let Ok(inc) = rx.recv() {
+                    worker_waiting.fetch_sub(1, Ordering::SeqCst);
+                    if let Err(e) = self.handle(inc) {
+                        eprintln!("[chai] {e}");
+                    }
+                }
+            });
+
+            loop {
+                let polled = rpc.lock().expect("rpc lock").poll_notification();
+                // A Mutex is not fair: releasing and immediately re-locking
+                // starves the worker, which then never sends anything. The
+                // pause is what hands the connection over.
+                std::thread::sleep(Duration::from_millis(15));
+                let msg = match polled {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => continue,
+                    Err(e) => return Err(e),
+                };
+                let Some(inc) = incoming_from(&msg, &account) else {
+                    continue;
+                };
+                if waiting.load(Ordering::SeqCst) >= QUEUE_DEPTH {
+                    eprintln!(
+                        "[chai] busy: dropped a message in {:?}, {QUEUE_DEPTH} already waiting",
+                        inc.thread
+                    );
+                    continue;
+                }
+                waiting.fetch_add(1, Ordering::SeqCst);
+                if tx.send(inc).is_err() {
+                    return Err("the worker stopped".into());
+                }
+            }
+        })
     }
 
     pub fn run_once(&mut self) -> Result<(), String> {
-        let msg = self.rpc.next_notification()?;
-        if msg.get("method").and_then(Value::as_str) != Some("receive") {
-            return Ok(());
-        }
-        let params = &msg["params"];
-        // manual receive-mode wraps the envelope one level deeper
-        let env = if params.get("envelope").is_some() {
-            &params["envelope"]
-        } else {
-            &params["result"]["envelope"]
-        };
-        let Some(inc) = parse_envelope(env, &self.cfg.signal.account) else {
+        let msg = self.rpc.lock().expect("rpc lock").next_notification()?;
+        let Some(inc) = incoming_from(&msg, &self.cfg.signal.account) else {
             return Ok(());
         };
+        self.handle(inc)
+    }
+
+    /// Everything after an envelope has been parsed: logging, the accept rules,
+    /// the reply. Runs on the worker in `run` and inline in `run_once`.
+    fn handle(&mut self, inc: Incoming) -> Result<(), String> {
         // Logged before anything else, including threads the bot stays quiet
         // in: that is the whole point of a window /summarize can look back over.
         if let Some(store) = self.store.as_mut()
@@ -388,14 +446,14 @@ impl<'a> Bot<'a> {
     fn answer(&mut self, inc: &Incoming, prompt: &str) -> Result<(), String> {
         if self.cfg.signal.read_receipts && !inc.from_own_device {
             Api {
-                rpc: &mut self.rpc,
+                rpc: &mut self.rpc.lock().expect("rpc lock"),
                 account: self.cfg.signal.account.clone(),
             }
             .read_receipt(&inc.sender, inc.timestamp);
         }
         if self.cfg.signal.typing_indicator {
             Api {
-                rpc: &mut self.rpc,
+                rpc: &mut self.rpc.lock().expect("rpc lock"),
                 account: self.cfg.signal.account.clone(),
             }
             .typing(&inc.thread, false);
@@ -406,7 +464,7 @@ impl<'a> Bot<'a> {
         if let Some(reply) = self.look_at_pictures(inc, prompt) {
             if self.cfg.signal.typing_indicator {
                 Api {
-                    rpc: &mut self.rpc,
+                    rpc: &mut self.rpc.lock().expect("rpc lock"),
                     account: self.cfg.signal.account.clone(),
                 }
                 .typing(&inc.thread, true);
@@ -437,7 +495,7 @@ impl<'a> Bot<'a> {
             let reply = self.dispatch(inc, &name, &args);
             if self.cfg.signal.typing_indicator {
                 Api {
-                    rpc: &mut self.rpc,
+                    rpc: &mut self.rpc.lock().expect("rpc lock"),
                     account: self.cfg.signal.account.clone(),
                 }
                 .typing(&inc.thread, true);
@@ -455,7 +513,7 @@ impl<'a> Bot<'a> {
 
         if self.cfg.signal.typing_indicator {
             Api {
-                rpc: &mut self.rpc,
+                rpc: &mut self.rpc.lock().expect("rpc lock"),
                 account: self.cfg.signal.account.clone(),
             }
             .typing(&inc.thread, true);
@@ -701,7 +759,7 @@ impl<'a> Bot<'a> {
 
     fn say(&mut self, thread: &Thread, text: &str) -> Result<(), String> {
         let ts = Api {
-            rpc: &mut self.rpc,
+            rpc: &mut self.rpc.lock().expect("rpc lock"),
             account: self.cfg.signal.account.clone(),
         }
         .send(thread, text)?;
@@ -711,6 +769,21 @@ impl<'a> Bot<'a> {
         }
         Ok(())
     }
+}
+
+/// The one envelope shape worth answering, out of a daemon notification.
+/// Manual receive-mode wraps it a level deeper than on-start does.
+fn incoming_from(msg: &Value, account: &str) -> Option<Incoming> {
+    if msg.get("method").and_then(Value::as_str) != Some("receive") {
+        return None;
+    }
+    let params = &msg["params"];
+    let env = if params.get("envelope").is_some() {
+        &params["envelope"]
+    } else {
+        &params["result"]["envelope"]
+    };
+    parse_envelope(env, account)
 }
 
 fn hostname() -> String {

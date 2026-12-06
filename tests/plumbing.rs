@@ -70,6 +70,17 @@ fn fake_signal_seq(
     name: &str,
     notifications: Vec<String>,
 ) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    fake_signal_closing(name, notifications, None)
+}
+
+/// `close_after` drops the connection once that many replies have been sent,
+/// which is how a test of the long-running `run` loop ends: the bot sees the
+/// socket close and returns.
+fn fake_signal_closing(
+    name: &str,
+    notifications: Vec<String>,
+    close_after: Option<usize>,
+) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
     let path = std::env::temp_dir().join(format!("chai-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
@@ -82,6 +93,7 @@ fn fake_signal_seq(
             writer.write_all(b"\n").unwrap();
         }
         writer.flush().unwrap();
+        let mut sent = 0usize;
         for line in BufReader::new(stream).lines() {
             let Ok(line) = line else { break };
             let req: Value = serde_json::from_str(&line).unwrap();
@@ -98,6 +110,12 @@ fn fake_signal_seq(
             let res = format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#);
             if writer.write_all(format!("{res}\n").as_bytes()).is_err() {
                 break;
+            }
+            if method == "send" {
+                sent += 1;
+                if close_after == Some(sent) {
+                    break;
+                }
             }
         }
     });
@@ -870,4 +888,36 @@ fn a_caption_less_voice_note_is_declined_not_sent() {
         "an empty prompt must never reach the model"
     );
     let _ = std::fs::remove_dir_all(log_dir("voice"));
+}
+
+/// `run` must keep reading while the worker is busy, and answer everything in
+/// order with one model call at a time.
+#[test]
+fn the_queue_answers_everything_it_receives() {
+    let notes: Vec<String> = (0..3)
+        .map(|i| self_note(&format!("question {i}"), 1700000040000 + i))
+        .collect();
+    let (llm_url, asked, _llm) = fake_llm("answered");
+    let (socket, requests, _signal) = fake_signal_closing("queue", notes, Some(3));
+    let cfg = config_extra("queue", &socket, &llm_url, "");
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    // run returns once the daemon closes the socket, which it does after the
+    // third reply.
+    let err = Bot::new(&cfg, rpc).run().unwrap_err();
+    assert!(err.contains("closed the socket") || err.contains("read"), "{err}");
+
+    let mut replies = 0;
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_millis(500)) {
+        if req["method"] == "send" {
+            replies += 1;
+        }
+    }
+    assert_eq!(replies, 3, "every queued message gets an answer");
+    let mut calls = 0;
+    while asked.recv_timeout(std::time::Duration::from_millis(300)).is_ok() {
+        calls += 1;
+    }
+    assert_eq!(calls, 3, "one model call each, none dropped or doubled");
+    let _ = std::fs::remove_dir_all(log_dir("queue"));
 }
