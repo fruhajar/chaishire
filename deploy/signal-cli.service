@@ -1,0 +1,18 @@
+[Unit]
+Description=signal-cli daemon, JSON-RPC on a unix socket
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/chaishire/env
+ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_ACCOUNT} daemon \
+    --socket %t/signal-cli/socket \
+    --receive-mode=on-start \
+    --no-receive-stdout \
+    --ignore-attachments
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

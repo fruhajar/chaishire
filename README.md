@@ -1,0 +1,425 @@
+# Chaishire
+
+A Signal bot backed by a local model. The Cheshire Cat: everpresent, occasionally
+useless, grins a lot.
+
+Iteration 1 is one laptop doing everything. The three pieces talk over stable
+interfaces so iteration 2 (a phone-side front model, this laptop as HQ) is an
+addition rather than a rewrite:
+
+```
+  Signal network
+        |
+  signal-cli daemon ---- unix socket, JSON-RPC 2.0 ---- chaishire
+        |                                                   |
+  linked device on your own number           HTTP /v1/chat/completions
+                                                            |
+                                                      llama-server
+```
+
+`chaishire` is ~700 lines of Rust over `serde_json` and `toml`. No async runtime,
+no HTTP crate, no TLS: the only socket that leaves the box is signal-cli's, which
+brings its own encryption.
+
+## What it does
+
+- **Note to Self is the command channel.** Message yourself, the model answers in
+  the same thread. No second phone number, no group to set up.
+- Answers in allowlisted DMs and groups when the message starts with `chai`, or,
+  with `mention_only`, when the account is @mentioned and only then.
+- Everything not allowlisted is ignored, including your own outgoing messages to
+  other people. Default config answers in Note to Self only.
+- Sends a read receipt and a typing indicator so you know it picked the message up.
+
+## Commands
+
+Slash commands work in any thread the bot answers in, behind whatever addresses
+it there: `chai /news prague trams` with a trigger word, `@Chaishire /news prague
+trams` with `mention_only`, or plain `/news prague trams` in Note to Self. `!` is
+accepted as well, so the older `!help` and `!reset` keep working.
+
+| Command | Needs | What it does |
+|---|---|---|
+| `/usage` | nothing | lists these, generated from the command table |
+| `/introduce` | nothing | name, model id, host, and whether search is on |
+| `/joke [topic]` | model | one joke |
+| `/pun [topic]` | model | one pun, asked for as wordplay rather than as a joke |
+| `/news <topic>` | search | headlines, verbatim, no model in the path |
+| `/fact-check <claim>` | search + model | what the results say, with a caveat the bot appends itself |
+| `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h |
+| `/reset` | nothing | forgets the thread's context, leaves the log alone |
+| `/status` | nothing | backend, context, log days, search |
+
+Three deliberate choices in there. `/introduce` is assembled from config rather
+than generated, because asking a 0.8B what it is produced a confident claim that
+Google built it. `/news` prints titles and links without passing them through the
+model, because a model this small asked to digest news invents sources. And
+`/fact-check` appends its caveat in Rust, after the model has spoken, so a
+confident small model cannot talk its way out of the disclaimer.
+
+### The message log
+
+`/summarize` needs messages the bot was never asked to answer, so with
+`store.enabled` it appends everything it sees to `~/.local/state/chaishire/log`,
+one JSONL file per local day. That includes threads it stays silent in. The
+directory is 0700 and the files 0600, `retention_days` is enforced rather than
+advisory, and commands are filtered out of a transcript before the model sees it
+so summaries do not summarise their own invocations. Set `store.enabled = false`
+and nothing is written, at the cost of `/summarize` seeing only the current
+conversation.
+
+Set `[names]` in the config to render transcripts as names; unlisted senders
+appear as the last four digits of their number rather than the number itself.
+
+### Search
+
+`/news` and `/fact-check` need a SearXNG instance, configured in `[search]`. See
+`deploy/searxng.md`, including the two settings without which every query comes
+back 403. Left empty, both commands say they are unavailable, which is the
+default.
+
+## Hardware this targets
+
+ThinkPad T15 Gen 2: i7-1185G7, 4 physical cores, 2x16 GB DDR4. Decode is bound by
+memory bandwidth divided by the weights read per token; prefill is bound by
+compute, and on four cores that means prefill is only 3 to 5 times decode, not
+the 20 to 50 times a GPU gives you.
+
+**Measured on this machine (2026-12-05), not estimated.** Reply time is a
+150-token answer after 600 tokens of uncached history, which is what you wait
+for in practice:
+
+| Model | Size | Decode | Prefill | Reply | Spec | Peak |
+|---|---|---|---|---|---|---|
+| `LiquidAI/LFM2.5-350M-GGUF:Q4_K_M` | 0.23 GB | 107 tok/s | 507 tok/s | 3 s | 2/6 | 46 C |
+| `unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M` | 0.52 GB | 30.2 tok/s | 107 tok/s | 11 s | 4/6 | 66 C |
+| `LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q4_K_M` | 0.73 GB | 25.5 tok/s | 70 tok/s | 14 s | 3/6 | 57 C |
+| `unsloth/Qwen3.5-2B-GGUF:Q4_K_M` | 1.27 GB | 11.9 tok/s | 49 tok/s | 25 s | 4/6 | 59 C |
+| `unsloth/Qwen3.5-4B-GGUF:Q4_K_M` | 2.73 GB | 5.7 tok/s | 19 tok/s | 58 s | 5/6 | 50 C |
+
+Spec is the six mechanical instruction probes in `deploy/sweep.py`. The 4B's
+decode and reply figures are from its standalone run: measured last in a sweep it
+reads 1.8 tok/s at 400 MHz, reproducibly, which is the embedded controller
+downshifting after twenty minutes of load and not a property of the model.
+
+Two things the table settles. **LFM2.5-1.2B is dominated**: it obeys less well
+than Qwen3.5-0.8B while taking longer, so size is not the thing to maximise. And
+**obedience is nearly flat from 0.8B up**: 4/6, 4/6, then 5/6 for a model that
+costs 47 more seconds a reply.
+
+Abliterated variants, measured the same way with `--set abliterated`, cost a
+probe at 0.8B (3/6 against 4/6, at identical speed) and nothing measurable at 2B
+(4/6, 25 s, same as stock). So uncensored weights are close to free at 2B and not
+free at 0.8B.
+
+Decode times model size is a near-constant 15 to 25 GB/s across every row, which
+is the signature of bandwidth-bound decode and the reason the column is
+predictable from file size alone. Prefill runs 3 to 4.5 times decode: a CPU
+ratio, not a GPU one.
+
+The CPU column is burst versus sustained, not throttling. A 350M finishes inside
+the turbo window; a 4B runs long enough to settle at the sustained power limit
+near 2.3 GHz on the working cores. Peak temperature stays under 60 C throughout,
+so nothing here is heat limited.
+
+Reproduce one model with `python3 deploy/bench.py`, which samples clocks during
+the request. To find the largest model that fits a latency budget, work upward
+from the smallest instead of defending a choice:
+
+```sh
+python3 deploy/sweep.py --budget 20 --history 600 --tokens 150
+```
+
+It serves each candidate in turn, measures decode and prefill, and reports two
+reply times. **Its reply** is the wait for the answer the model chose to write,
+measured by asking a rambling-friendly question under chaishire's own system
+prompt and counting the tokens it emitted. **Same at N tok** is the wait at a
+fixed length, which compares engines rather than models.
+
+They differ by exactly how much a model rambles, and that gap matters more than
+throughput: 300 tokens at 30 tok/s takes longer to finish than 60 tokens at 12.
+A model that holds "at most three sentences" is fast for a reason that has
+nothing to do with tok/s, which is why two models with identical decode rates can
+feel nothing alike. Models whose repo does not exist are reported as unavailable
+rather than aborting the run.
+
+Three things cost real throughput here, all found by measuring:
+
+- **The RAM is not a matched pair** (one single-rank module, one dual-rank), so
+  the controller runs both at 2667 MT/s instead of 3200. Costs about 17%.
+- **Backend dispatch picks `libggml-cpu-haswell.so`**, which is AVX2 only, while
+  Tiger Lake has AVX-512 with VNNI and `libggml-cpu-icelake.so` is installed.
+  Check with `grep -o 'libggml-cpu-[a-z0-9]*\.so' /proc/$(pgrep llama-server)/maps`.
+- **`--no-mmproj` and `--swa-full` are not optional.** The unsloth repo ships a
+  vision projector that llama.cpp loads automatically, and Qwen3.5 uses sliding
+  window attention. Either one makes llama.cpp disable `--cache-reuse`, and
+  without reuse every message re-prefills the whole thread: 70 seconds of
+  nothing before a reply to a conversation with some history.
+
+**`unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M`** is the default: 11 seconds a reply at 4/6,
+the same score the 2B gets for 25 seconds.
+
+That tie is the one number worth distrusting. Six mechanical probes are a coarse
+instrument, and equal scores on them are weak evidence of equal behaviour over a
+long thread, where identity drift and ignored constraints show up instead. If the
+0.8B keeps wandering off in use, **`unsloth/Qwen3.5-2B-GGUF:Q4_K_M`** at 25
+seconds is the upgrade, and `--set abliterated` says the uncensored 2B costs
+nothing extra against the stock 2B.
+
+Set it in `CHAI_MODEL` in `~/.config/chaishire/env`, which is the only place the
+model name appears. Re-run the sweep with `--budget` set to what you will
+actually tolerate rather than trusting the number above.
+
+The optional MX450 has 2 GB of VRAM and cannot hold any of these usefully: plan
+CPU-only. Measured temps peak at 60 to 63 C under sustained generation with
+clocks at 2.3 GHz on the working cores, so thermals are not the limit here.
+
+## Setup
+
+Starting from a bare laptop? [deploy/install-endeavouros.md](deploy/install-endeavouros.md)
+installs the OS, then [deploy/laptop-os.md](deploy/laptop-os.md) covers the power,
+thermal and filesystem settings that decide whether this laptop is usable.
+
+### 0. Get the code onto the laptop
+
+Copy the project across, without the 353 MB of build artifacts. The source is
+140 KB:
+
+```sh
+rsync -av --filter=':- .gitignore' /path/to/work/chaishire/ you@laptop:~/chaishire/
+```
+
+Run that from your own machine, not from inside a container: `/work` is the
+container's view of the bind mount, so use the host path. The trailing slashes
+matter. `--filter=':- .gitignore'` makes rsync honour `.gitignore`, so `target/`
+and your real `chaishire.toml` stay behind.
+
+Then build on the laptop rather than copying a binary, which `deploy/setup.sh
+install` does for you in step 4. Same architecture, but a binary built against a
+different glibc is a pointless thing to debug.
+
+### 1. Prerequisites
+
+```sh
+deploy/setup.sh check
+```
+
+- **signal-cli** 0.14.x, which needs **JRE 25+**. Either install a JRE and the
+  signal-cli tarball into `/opt`, or take the GraalVM native build from the
+  releases page and skip Java entirely.
+- **llama.cpp** for `llama-server` (distro package, or build it).
+- **cargo** to build this.
+- **qrencode**, only for the linking step.
+
+### 2. Link signal-cli to your account
+
+This makes the laptop a linked device, like Signal Desktop. It does not take over
+your number and your phone keeps working.
+
+```sh
+deploy/setup.sh link
+```
+
+A `sgnl://linkdevice?...` URI and a QR code appear. On the phone: **Signal >
+Settings > Linked devices > +**, scan, wait for it to report success. Then do one
+blocking receive so the account is synced:
+
+```sh
+signal-cli -a +420000000000 receive
+```
+
+> A linked device can decrypt every chat on your account. That is what makes Note
+> to Self work, and it is also why the allowlists default to empty. Keep the
+> account directory (`~/.local/share/signal-cli`) as private as your Signal app.
+
+### 3. Get a model
+
+```sh
+llama-server -hf unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M --jinja --reasoning off \
+  --no-mmproj --swa-full -c 8192 -t 4 --cache-reuse 256 -lm mmap+mlock \
+  --host 127.0.0.1 --port 8080
+```
+
+`-t 4` is deliberate: four physical cores, and using all eight threads is slower.
+`--reasoning off` is the current spelling; older llama.cpp builds want
+`--chat-template-kwargs '{"enable_thinking":false}'` instead and warn when they
+see it. The equivalent per-request field that `src/llm.rs` sends is a separate
+mechanism, and `strip_thinking()` covers the case where neither takes effect.
+`enable_thinking:false` matters more than it looks. With thinking on, a 4B on this
+laptop spends 20-40 seconds narrating before the first visible word.
+
+Measure what this laptop actually does before building habits on top of it:
+
+```sh
+python3 deploy/bench.py
+```
+
+It samples CPU clocks *during* the request, not around it, because an idle
+reading is 400 MHz on this chip and tells you nothing. Expect about 30 tok/s
+decode on the 0.8B and 12 on a 2B, per the table above. Materially less at the
+same model size means the cores are being held back rather than the model being
+too big.
+
+### 4. Configure and install
+
+```sh
+deploy/setup.sh install
+```
+
+Builds the release binary into `~/.local/bin`, writes
+`~/.config/chaishire/chaishire.toml` from the example, and enables three systemd
+**user** services: `llama-server`, `signal-cli`, `chaishire`.
+
+```sh
+journalctl --user -fu llama-server -u signal-cli -u chaishire
+sudo loginctl enable-linger "$USER"   # keep answering with the lid shut
+```
+
+Then edit `~/.config/chaishire/chaishire.toml` for groups and DMs:
+
+```sh
+deploy/setup.sh groups     # prints group ids for allow_groups
+systemctl --user restart chaishire
+```
+
+### 5. Try it
+
+Message yourself in Note to Self. For a first smoke test without systemd:
+
+```sh
+cargo run -- --config ~/.config/chaishire/chaishire.toml --once
+```
+
+`--once` handles exactly one message and exits, which makes a bad socket path or a
+dead backend obvious immediately.
+
+## Variant: its own number instead of your device
+
+A dedicated account makes the laptop a **primary** device rather than a linked one.
+Blast radius shrinks to nothing (it sees only what you send it) and Note to Self
+stops being the channel: you DM the bot directly instead.
+
+### Getting a number
+
+Signal needs a number that can receive one SMS, at registration, and nothing
+after that. Three things follow:
+
+- **Data-only eSIMs cannot do this.** Travel eSIMs have no number you can receive
+  on. You need a normal prepaid or contract profile with voice and SMS.
+- **The SIM never has to be in the laptop.** Put the profile in a phone, receive
+  the code there, and signal-cli holds the account from then on. The T15 Gen 2
+  only does cellular at all if the WWAN slot is populated, which most are not.
+- **Keep the number alive, by topping up.** On Czech prepaid the number's clock
+  runs from the last top-up, not from use, which suits a number Signal never
+  touches again: roughly 12 months at O2 and T-Mobile, 10 to 13 at Vodafone
+  depending on which terms are current. A single top-up of 500 CZK or more also
+  aligns credit validity to 12 months instead of 6, so it is one calendar
+  reminder a year rather than two. Keep the eSIM profile installed and the
+  activation QR saved as well: Signal can demand re-verification later, and that
+  needs an SMS on this number.
+
+```sh
+# captcha token is IP-tied and expires in minutes, so solve it on this machine
+#   https://signalcaptchas.org/registration/generate.html
+signal-cli -a +420BOTNUMBER register --captcha signal-hcaptcha...
+signal-cli -a +420BOTNUMBER verify 123456
+signal-cli -a +420BOTNUMBER updateProfile --given-name Chaishire
+signal-cli -a +420BOTNUMBER setPin 0000000000   # registration lock, see below
+```
+
+Config changes, no code changes:
+
+```toml
+[signal]
+account = "+420BOTNUMBER"
+self_chat = false                 # no sync transcripts reach a primary device
+allow_dm = []                     # no DMs at all
+mention_only = true               # answer when @mentioned, and only then
+uuid = ""                         # from `signal-cli listAccounts`, see below
+allow_groups = ["*"]              # any group it is added to
+```
+
+With phone number privacy on, Signal identifies senders by UUID and sends
+`sourceNumber: null`, so a DM thread is keyed by UUID and a number in `allow_dm`
+will never match. Use the UUID the journal prints, or `["*"]`. Group mentions are
+unaffected, because a mention carries the number as well as the UUID.
+
+`allow_groups = ["*"]` means any group the account is a member of, which is the
+right default here: somebody had to add the bot to a group deliberately, and the
+mention still has to name it. List ids instead if you want a narrower set. On a
+linked device, where the account is in every group you are, keep it to ids.
+
+With `allow_dm` empty and `mention_only` on, an @mention in a permitted group
+is the only way to reach the bot. That is the tightest sensible setting: nothing
+it answers is ambiguous, and a group it is not listed in cannot summon it at all.
+If you want a private channel, make a two-person group with yourself and the bot
+rather than opening DMs.
+
+A mention is the address, so the trigger word stops working in those groups, and
+`@Chaishire /news prague trams` is how a command is sent. Mentions arrive as a
+separate array with a U+FFFC placeholder in the body, which the bot strips before
+the model sees it. Clients vary in whether they identify the mentioned account by
+number or by UUID: if the log says a mention did not match, put the UUID from
+`signal-cli listAccounts` in `signal.uuid`.
+
+The other knob, for a bot whose number people DM directly, is
+`trigger_in_dm = false`. Prefer it over `trigger = ""`, which would also make the
+bot answer every message in every allowlisted group.
+
+Two hazards specific to a dedicated account:
+
+- **Number recycling.** Whoever is assigned that number after you can re-register
+  the Signal account. Set a registration lock PIN and keep paying for the number.
+- **The account directory is the identity.** There is no phone holding a copy any
+  more: lose `~/.local/share/signal-cli` and the account is gone, every contact
+  sees a safety number change, and you re-register from scratch. It also contains
+  the keys, so back it up somewhere as private as the laptop:
+  `systemctl --user stop signal-cli && tar -czf ~/signal-cli-$(date +%F).tar.gz -C ~/.local/share signal-cli && systemctl --user start signal-cli`
+- **Version drift.** On 6 March 2026 Signal enforced SPQR and unregistered every
+  account running signal-cli 0.14.0 or older. Signal deprecates with roughly a
+  three month window and signal-cli lags one to two months behind it, so updating
+  signal-cli is a standing quarterly chore, not a one-off install.
+
+## Known limits
+
+- One message at a time. llama-server has a single slot by default and generation
+  blocks the loop; a second question waits. Correct for personal use, wrong for a
+  busy group.
+- Typing indicators expire after about 15 seconds, so a slow answer shows as idle
+  before it lands. Fixing it properly needs a re-ping thread.
+- History lives in memory, so a restart forgets every thread.
+- Attachments, reactions, quotes and voice notes are ignored. Text only.
+- No streaming: the reply arrives whole, after the full generation.
+- Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire exits
+  and systemd starts it again five seconds later.
+
+## Tests
+
+```sh
+cargo test      # 9 tests
+cargo clippy --all-targets
+```
+
+`tests/plumbing.rs` runs the real transports against fakes: a unix-socket server
+speaking signal-cli's JSON-RPC and a TCP server speaking the OpenAI chat API. It
+asserts the Note-to-Self round trip (including that a `<think>` block is stripped
+and the reply is addressed back to your own number) and that a stranger's DM
+produces no traffic at all. Envelope parsing is covered separately, against the
+shapes signal-cli actually emits: group messages, sync transcripts from your own
+phone, receipts, typing and reaction-only envelopes.
+
+Not verified anywhere yet: a real signal-cli, a real model, real Signal delivery.
+The first real run is on the laptop.
+
+## The seam for iteration 2
+
+`llm.rs` is the only file that knows where inference happens, and it takes a URL.
+Pointing the phone's front model at a local llama-server and giving it one tool
+that calls this laptop's endpoint needs a routing decision in `bot.rs` and a second
+`[llm]` block. Nothing else moves.
+
+## Licence
+
+Mozilla Public License 2.0, in `LICENSE`. File-level copyleft: changes to these
+files stay open, and the bot can sit next to code under other terms without
+pulling them in.

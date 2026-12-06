@@ -1,0 +1,21 @@
+[Unit]
+Description=Chaishire, a Signal bot on a local model
+# After= but deliberately not Wants=: all three units are WantedBy=default.target
+# and enabled, so Wants adds nothing at boot, and its one live effect is to
+# restart a server you stopped on purpose every time this one respawns.
+After=signal-cli.service llama-server.service
+
+[Service]
+Type=simple
+# Not for the binary's own sake: it is read so a mismatch between
+# SIGNAL_ACCOUNT here and signal.account in the toml fails loudly at startup
+# instead of producing a bot that silently recognises no mention of itself.
+EnvironmentFile=%h/.config/chaishire/env
+ExecStart=%h/.local/bin/chaishire --config %h/.config/chaishire/chaishire.toml
+# The socket may not exist yet on a cold boot; exiting and being restarted is
+# the whole reconnect strategy.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

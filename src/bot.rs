@@ -1,0 +1,468 @@
+use crate::clock;
+use crate::commands;
+use crate::config::Config;
+use crate::llm::{Llm, Turn};
+use crate::rpc::Rpc;
+use crate::search::Search;
+use crate::signal::{Api, Incoming, Thread, parse_envelope};
+use crate::store::Store;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+
+pub struct Bot<'a> {
+    cfg: &'a Config,
+    rpc: Rpc,
+    history: HashMap<Thread, VecDeque<Turn>>,
+    /// Timestamps of our own sends, so their sync transcripts are not answered.
+    own_sent: VecDeque<i64>,
+    /// None when logging is off or the directory could not be opened; /summarize
+    /// then says so instead of silently summarising nothing.
+    store: Option<Store>,
+    offset_secs: i64,
+    /// Bounded: enough to debug a fresh mention_only setup, not enough to fill
+    /// the journal from a busy group.
+    declined_logged: std::cell::Cell<u32>,
+}
+
+impl<'a> Bot<'a> {
+    pub fn new(cfg: &'a Config, rpc: Rpc) -> Self {
+        let offset_secs = clock::local_offset_secs();
+        let store = if cfg.store.enabled {
+            match Store::open(&cfg.store, offset_secs) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("[chai] log off: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(s) = &store {
+            println!(
+                "[chai] logging to {} ({} day(s) on disk, {} day retention)",
+                cfg.store.dir,
+                s.days_on_disk(),
+                cfg.store.retention_days
+            );
+        }
+        Self {
+            cfg,
+            rpc,
+            history: HashMap::new(),
+            own_sent: VecDeque::new(),
+            store,
+            offset_secs,
+            declined_logged: std::cell::Cell::new(0),
+        }
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        loop {
+            self.run_once()?;
+        }
+    }
+
+    pub fn run_once(&mut self) -> Result<(), String> {
+        let msg = self.rpc.next_notification()?;
+        if msg.get("method").and_then(Value::as_str) != Some("receive") {
+            return Ok(());
+        }
+        let params = &msg["params"];
+        // manual receive-mode wraps the envelope one level deeper
+        let env = if params.get("envelope").is_some() {
+            &params["envelope"]
+        } else {
+            &params["result"]["envelope"]
+        };
+        let Some(inc) = parse_envelope(env, &self.cfg.signal.account) else {
+            return Ok(());
+        };
+        // Logged before anything else, including threads the bot stays quiet
+        // in: that is the whole point of a window /summarize can look back over.
+        if let Some(store) = self.store.as_mut()
+            && let Err(e) = store.append(&inc)
+        {
+            eprintln!("[chai] log: {e}");
+        }
+        if self.own_sent.contains(&inc.timestamp) {
+            return Ok(());
+        }
+        let Some(prompt) = self.accept(&inc) else {
+            return Ok(());
+        };
+        println!("[chai] {:?} <- {}", inc.thread, truncate(&prompt, 120));
+        self.answer(&inc, &prompt)
+    }
+
+    /// None means stay quiet. Some(text) is the prompt with the trigger stripped.
+    fn accept(&self, inc: &Incoming) -> Option<String> {
+        let s = &self.cfg.signal;
+        match &inc.thread {
+            Thread::SelfNote => {
+                if !s.self_chat {
+                    return None;
+                }
+                if s.trigger_in_self {
+                    strip_trigger(&inc.text, &s.trigger)
+                } else {
+                    Some(inc.text.clone())
+                }
+            }
+            // Our own outgoing DM to a third party: never butt in.
+            Thread::Dm(_) if inc.from_own_device => None,
+            Thread::Dm(who) => {
+                // "*" accepts a DM from anyone who knows the number: fine for a
+                // dedicated account under test, worth narrowing afterwards.
+                if !s.allow_dm.iter().any(|a| a == "*" || a == who) {
+                    self.note_declined(&format!("{who} is not in allow_dm"));
+                    return None;
+                }
+                if !s.trigger_in_dm {
+                    return Some(inc.text.clone());
+                }
+                // A DM is already addressed to the bot, so a missing trigger
+                // word here is a configuration surprise rather than normal
+                // chatter, and worth saying out loud. In groups it is normal.
+                let stripped = strip_trigger(&inc.text, &s.trigger);
+                if stripped.is_none() {
+                    self.note_declined(&format!(
+                        "a DM not starting with {:?}; prefix it, or set \
+                         trigger_in_dm = false",
+                        s.trigger
+                    ));
+                }
+                stripped
+            }
+            Thread::Group(id) => {
+                // "*" means any group this account is in. Sound on a dedicated
+                // number, where somebody had to add the bot deliberately; on a
+                // linked device it means every group you are in, which is why
+                // it is opt-in and not the default.
+                if !s.allow_groups.iter().any(|g| g == "*" || g == id) {
+                    // The id is printed because getting it wrong looks exactly
+                    // like not receiving the message at all.
+                    self.note_declined(&format!(
+                        "group {id:?} is not in allow_groups (listed: {:?}); \
+                         add that id, or [\"*\"] for any group it is added to",
+                        s.allow_groups
+                    ));
+                    return None;
+                }
+                let text = crate::signal::strip_mentions(&inc.text);
+                // An @mention is the message being addressed to the bot, so it
+                // replaces the trigger word rather than adding to it.
+                if self.mentions_us(inc) {
+                    let stripped = strip_trigger(&text, &s.trigger);
+                    return Some(stripped.unwrap_or(text));
+                }
+                if s.mention_only {
+                    self.log_declined(inc);
+                    return None;
+                }
+                strip_trigger(&text, &s.trigger)
+            }
+        }
+    }
+
+    /// Why a message that arrived got no reply. Silence is otherwise
+    /// indistinguishable from never having received it.
+    fn note_declined(&self, reason: &str) {
+        let n = self.declined_logged.get();
+        if n >= 8 {
+            return;
+        }
+        self.declined_logged.set(n + 1);
+        eprintln!("[chai] no reply: {reason}");
+        if n + 1 == 8 {
+            eprintln!("[chai] (further declined messages will not be logged)");
+        }
+    }
+
+    fn log_declined(&self, inc: &Incoming) {
+        if inc.mentions.is_empty() {
+            self.note_declined("mention_only is on and this message mentions nobody");
+        } else {
+            self.note_declined(&format!(
+                "mentions {:?} match neither account {} nor uuid {:?}; \
+                 signal-cli listAccounts prints the uuid",
+                inc.mentions, self.cfg.signal.account, self.cfg.signal.uuid
+            ));
+        }
+    }
+
+    fn mentions_us(&self, inc: &Incoming) -> bool {
+        let s = &self.cfg.signal;
+        inc.mentions.iter().any(|m| {
+            m == &s.account || (!s.uuid.is_empty() && m.eq_ignore_ascii_case(&s.uuid))
+        })
+    }
+
+    fn answer(&mut self, inc: &Incoming, prompt: &str) -> Result<(), String> {
+        if self.cfg.signal.read_receipts && !inc.from_own_device {
+            Api {
+                rpc: &mut self.rpc,
+                account: self.cfg.signal.account.clone(),
+            }
+            .read_receipt(&inc.sender, inc.timestamp);
+        }
+        if self.cfg.signal.typing_indicator {
+            Api {
+                rpc: &mut self.rpc,
+                account: self.cfg.signal.account.clone(),
+            }
+            .typing(&inc.thread, false);
+        }
+
+        if let Some((name, args)) = commands::split(prompt) {
+            let reply = self.dispatch(inc, &name, &args);
+            if self.cfg.signal.typing_indicator {
+                Api {
+                    rpc: &mut self.rpc,
+                    account: self.cfg.signal.account.clone(),
+                }
+                .typing(&inc.thread, true);
+            }
+            return self.say(&inc.thread, &reply);
+        }
+
+        let turns: Vec<Turn> = self
+            .history
+            .get(&inc.thread)
+            .map(|h| h.iter().cloned().collect())
+            .unwrap_or_default();
+        let started = std::time::Instant::now();
+        let result = Llm::new(&self.cfg.llm).chat(&turns, prompt);
+
+        if self.cfg.signal.typing_indicator {
+            Api {
+                rpc: &mut self.rpc,
+                account: self.cfg.signal.account.clone(),
+            }
+            .typing(&inc.thread, true);
+        }
+
+        match result {
+            Ok(reply) => {
+                println!(
+                    "[chai] {:?} -> {} ({:.1}s)",
+                    inc.thread,
+                    truncate(&reply, 120),
+                    started.elapsed().as_secs_f32()
+                );
+                self.remember(&inc.thread, prompt, &reply);
+                self.say(&inc.thread, &reply)
+            }
+            Err(e) => {
+                eprintln!("[chai] llm: {e}");
+                self.say(&inc.thread, &format!("(chaishire: {e})"))
+            }
+        }
+    }
+
+    /// Every command answers with text, including its own failures: a reply
+    /// that says why is worth more on a phone than silence plus a log line.
+    fn dispatch(&mut self, inc: &Incoming, name: &str, args: &str) -> String {
+        let cfg = self.cfg;
+        let llm = Llm::new(&cfg.llm);
+        let search = Search::new(&cfg.search);
+
+        match name {
+            "usage" => commands::usage(&cfg.signal.trigger),
+
+            "introduce" => commands::introduce(
+                llm.probe().ok().as_deref(),
+                &cfg.llm.url,
+                &hostname(),
+                search.enabled(),
+            ),
+
+            "joke" | "pun" => {
+                let prompt = if name == "pun" {
+                    commands::pun_prompt(args)
+                } else {
+                    commands::joke_prompt(args)
+                };
+                match llm.chat(&[], &prompt) {
+                    Ok(t) => t,
+                    Err(e) => format!("(chaishire: {e})"),
+                }
+            }
+
+            "news" if args.is_empty() => "give me a topic: /news prague trams".to_string(),
+            "news" => match search.query(args, true) {
+                Ok(hits) => commands::news_digest(args, &hits),
+                Err(e) => format!("(search: {e})"),
+            },
+
+            "fact-check" if args.is_empty() => {
+                "give me a claim: /fact-check the metro runs all night".to_string()
+            }
+            "fact-check" => match search.query(args, false) {
+                Err(e) => format!("(search: {e})"),
+                Ok(hits) if hits.is_empty() => {
+                    format!("no search results for \"{args}\", so nothing to check")
+                }
+                Ok(hits) => match llm.chat(&[], &commands::fact_prompt(args, &hits)) {
+                    Ok(t) => format!("{t}{}", commands::fact_footer(hits.len())),
+                    Err(e) => format!("(chaishire: {e})"),
+                },
+            },
+
+            "summarize" => self.summarize(inc, args),
+
+            "reset" => {
+                let n = self.history.remove(&inc.thread).map_or(0, |h| h.len());
+                format!("forgot {n} messages of context in this thread (the log is untouched)")
+            }
+
+            "status" => {
+                let turns = self.history.get(&inc.thread).map_or(0, VecDeque::len);
+                let log = match &self.store {
+                    Some(s) => format!(
+                        "{} day(s), {} day retention",
+                        s.days_on_disk(),
+                        cfg.store.retention_days
+                    ),
+                    None => "off".to_string(),
+                };
+                let backend = match llm.probe() {
+                    Ok(id) => format!("{id} at {}", cfg.llm.url),
+                    Err(e) => format!("unreachable ({e})"),
+                };
+                let searching = if search.enabled() { &cfg.search.url } else { "off" };
+                format!(
+                    "model {backend}; {turns} turns of context here; log {log}; search {searching}"
+                )
+            }
+
+            other => commands::unknown(other),
+        }
+    }
+
+    fn summarize(&mut self, inc: &Incoming, args: &str) -> String {
+        let cfg = self.cfg;
+        let Some(store) = self.store.as_ref() else {
+            return "no message log, so there is nothing to summarise: set store.enabled = true"
+                .to_string();
+        };
+        let (from, to) = match clock::parse_window(args, clock::now_ms(), self.offset_secs) {
+            Ok(w) => w,
+            Err(e) => return e,
+        };
+        let msgs = match store.window(&inc.thread, from, to) {
+            Ok(m) => m,
+            Err(e) => return format!("(log: {e})"),
+        };
+        // The log keeps commands, a transcript should not: otherwise every
+        // summary contains "/summarize today" and the summaries before it.
+        let msgs: Vec<_> = msgs
+            .into_iter()
+            .filter(|m| commands::split(&m.text).is_none())
+            .collect();
+        if msgs.len() < 2 {
+            return format!(
+                "only {} message(s) logged in that window; logging started when the bot did",
+                msgs.len()
+            );
+        }
+        let label = if args.trim().is_empty() {
+            "the last 12 hours".to_string()
+        } else {
+            args.trim().to_string()
+        };
+        let text = commands::transcript(&msgs, &cfg.names, self.offset_secs, cfg.store.summary_chars);
+        match Llm::new(&cfg.llm).chat(&[], &commands::summary_prompt(&label, &text)) {
+            Ok(t) => format!("{t}\n({} messages, {label})", msgs.len()),
+            Err(e) => format!("(chaishire: {e})"),
+        }
+    }
+
+    fn remember(&mut self, thread: &Thread, prompt: &str, reply: &str) {
+        let h = self.history.entry(thread.clone()).or_default();
+        h.push_back(Turn {
+            role: "user",
+            content: prompt.to_string(),
+        });
+        h.push_back(Turn {
+            role: "assistant",
+            content: reply.to_string(),
+        });
+        while h.len() > self.cfg.llm.history_turns * 2 {
+            h.pop_front();
+        }
+    }
+
+    fn say(&mut self, thread: &Thread, text: &str) -> Result<(), String> {
+        let ts = Api {
+            rpc: &mut self.rpc,
+            account: self.cfg.signal.account.clone(),
+        }
+        .send(thread, text)?;
+        self.own_sent.push_back(ts);
+        while self.own_sent.len() > 64 {
+            self.own_sent.pop_front();
+        }
+        Ok(())
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .unwrap_or_else(|_| "this laptop".to_string())
+}
+
+/// Case-insensitive "chai", optionally followed by : or , then the question.
+pub fn strip_trigger(text: &str, trigger: &str) -> Option<String> {
+    let t = text.trim();
+    if trigger.is_empty() {
+        return Some(t.to_string());
+    }
+    if t.len() < trigger.len() || !t[..trigger.len()].eq_ignore_ascii_case(trigger) {
+        return None;
+    }
+    let rest = t[trigger.len()..]
+        .trim_start_matches([':', ',', '!'])
+        .trim();
+    Some(rest.to_string())
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let one_line: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
+    if one_line.chars().count() <= n {
+        one_line
+    } else {
+        format!("{}...", one_line.chars().take(n).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_trigger;
+
+    #[test]
+    fn trigger_forms() {
+        assert_eq!(
+            strip_trigger("chai what now", "chai").as_deref(),
+            Some("what now")
+        );
+        assert_eq!(
+            strip_trigger("Chai: what now", "chai").as_deref(),
+            Some("what now")
+        );
+        assert_eq!(
+            strip_trigger("CHAI, what now", "chai").as_deref(),
+            Some("what now")
+        );
+        assert_eq!(
+            strip_trigger("  chai  what now ", "chai").as_deref(),
+            Some("what now")
+        );
+        assert_eq!(strip_trigger("chai", "chai").as_deref(), Some(""));
+        assert_eq!(strip_trigger("tea what now", "chai"), None);
+        assert_eq!(strip_trigger("cha", "chai"), None);
+        // empty trigger means answer everything in that thread
+        assert_eq!(strip_trigger("what now", "").as_deref(), Some("what now"));
+    }
+}

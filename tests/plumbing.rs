@@ -1,0 +1,602 @@
+//! End to end over the real transports: a fake signal-cli daemon on a unix
+//! socket and a fake OpenAI-compatible server on TCP.
+
+use chaishire::bot::Bot;
+use chaishire::config::Config;
+use chaishire::rpc::Rpc;
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
+use std::sync::mpsc;
+use std::thread;
+
+fn fake_llm(reply: &'static str) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let mut stream = stream.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            // read until end of headers, then the declared body
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap() == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+
+            let payload = if head.starts_with("GET /v1/models") {
+                r#"{"data":[{"id":"qwen3.5-4b"}]}"#.to_string()
+            } else {
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let _ = tx.send(req);
+                format!(
+                    r#"{{"choices":[{{"message":{{"role":"assistant","content":{}}}}}]}}"#,
+                    serde_json::to_string(reply).unwrap()
+                )
+            };
+            let res = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(res.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    (url, rx, handle)
+}
+
+/// Pushes one notification, then answers every request with a send timestamp.
+fn fake_signal(
+    name: &str,
+    notification: String,
+) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    let path = std::env::temp_dir().join(format!("chai-{name}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer.write_all(notification.as_bytes()).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let id = req["id"].clone();
+            tx.send(req).unwrap();
+            let res =
+                format!(r#"{{"jsonrpc":"2.0","result":{{"timestamp":1700000000999}},"id":{id}}}"#);
+            if writer.write_all(format!("{res}\n").as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    (path.to_string_lossy().into_owned(), rx, handle)
+}
+
+fn log_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("chai-{name}-log-{}", std::process::id()))
+}
+
+fn config(name: &str, socket: &str, llm_url: &str) -> Config {
+    config_extra(name, socket, llm_url, "")
+}
+
+fn config_extra(name: &str, socket: &str, llm_url: &str, extra: &str) -> Config {
+    let path = std::env::temp_dir().join(format!("chai-{name}-{}.toml", std::process::id()));
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[signal]
+account = "+420111222333"
+socket = "{socket}"
+{extra}
+
+[llm]
+url = "{llm_url}"
+system = "be brief"
+
+[store]
+dir = "{log}"
+retention_days = 2
+
+[names]
+"+420111222333" = "Jerry"
+"#,
+            log = log_dir(name).display(),
+            extra = extra
+        ),
+    )
+    .unwrap();
+    Config::load(&path).unwrap()
+}
+
+#[test]
+fn note_to_self_round_trip() {
+    let (llm_url, asked, _llm) =
+        fake_llm("<think>trains, hm</think>Every 20 minutes until 23:40.");
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {
+            "account": "+420111222333",
+            "envelope": {
+                "source": "+420111222333",
+                "sourceNumber": "+420111222333",
+                "sourceDevice": 1,
+                "timestamp": 1700000000000i64,
+                "syncMessage": {
+                    "sentMessage": {
+                        "destination": "+420111222333",
+                        "destinationNumber": "+420111222333",
+                        "timestamp": 1700000000000i64,
+                        "message": "what time do the trains run",
+                        "expiresInSeconds": 0,
+                        "viewOnce": false
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let (socket, requests, _signal) = fake_signal("self", notification);
+    let cfg = config("self", &socket, &llm_url);
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let mut methods = Vec::new();
+    let mut sent = None;
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        methods.push(req["method"].as_str().unwrap().to_string());
+        if req["method"] == "send" {
+            sent = Some(req["params"].clone());
+            break;
+        }
+    }
+    assert!(
+        methods.contains(&"sendTyping".to_string()),
+        "no typing indicator: {methods:?}"
+    );
+    let req = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("model was never asked");
+    assert_eq!(req["stream"], false);
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], false);
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs.last().unwrap()["content"], "what time do the trains run");
+
+    let sent = sent.expect("bot never sent a reply");
+    assert_eq!(
+        sent["recipient"][0], "+420111222333",
+        "Note to Self goes back to our own number"
+    );
+    assert_eq!(
+        sent["message"], "Every 20 minutes until 23:40.",
+        "thinking trace must be stripped"
+    );
+}
+
+#[test]
+fn ignores_unauthorised_dm() {
+    let (llm_url, _asked, _llm) = fake_llm("should never be asked");
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000001000i64,
+            "dataMessage": {"timestamp": 1700000001000i64, "message": "chai hello?"}
+        }}
+    })
+    .to_string();
+    let (socket, requests, _signal) = fake_signal("dm", notification);
+    let cfg = config("dm", &socket, &llm_url);
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(
+        requests
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "a stranger's DM must not reach the model or produce traffic"
+    );
+}
+
+/// One envelope shaped like a Note to Self message carrying `text`.
+fn self_note(text: &str, ts: i64) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420111222333",
+            "timestamp": ts,
+            "syncMessage": {"sentMessage": {
+                "destinationNumber": "+420111222333",
+                "timestamp": ts,
+                "message": text
+            }}
+        }}
+    })
+    .to_string()
+}
+
+fn reply_to(name: &str, text: &str, llm_reply: &'static str) -> (String, mpsc::Receiver<Value>) {
+    let (llm_url, asked, _llm) = fake_llm(llm_reply);
+    let (socket, requests, _signal) = fake_signal(name, self_note(text, 1700000002000));
+    let cfg = config(name, &socket, &llm_url);
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    let mut out = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            out = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(log_dir(name));
+    (out, asked)
+}
+
+#[test]
+fn usage_answers_without_the_model() {
+    let (reply, asked) = reply_to("usage", "/usage", "the model must not be asked");
+    for cmd in ["/usage", "/introduce", "/joke", "/news", "/fact-check", "/summarize"] {
+        assert!(reply.contains(cmd), "{cmd} missing from /usage: {reply}");
+    }
+    assert!(
+        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "/usage is a local answer and must not cost a generation"
+    );
+}
+
+#[test]
+fn unknown_command_says_so() {
+    let (reply, _) = reply_to("unknown", "/weather", "unused");
+    assert!(reply.contains("/usage"), "{reply}");
+    assert!(reply.contains("weather"), "{reply}");
+}
+
+#[test]
+fn search_commands_explain_themselves_when_disabled() {
+    // search.url is empty in the test config, which is also the shipped default.
+    let (reply, _) = reply_to("nosearch", "/news prague trams", "unused");
+    assert!(reply.contains("search.url"), "{reply}");
+    let (reply, _) = reply_to("notopic", "/news", "unused");
+    assert!(reply.contains("topic"), "{reply}");
+}
+
+#[test]
+fn summarize_feeds_the_log_to_the_model() {
+    use chaishire::clock::now_ms;
+    use chaishire::signal::{Incoming, Thread};
+    use chaishire::store::Store;
+
+    let (llm_url, asked, _llm) = fake_llm("You agreed to meet at six.");
+    let (socket, requests, _signal) =
+        fake_signal("summ", self_note("/summarize today", 1700000002000));
+    let cfg = config("summ", &socket, &llm_url);
+
+    // Seed the log as if the bot had been listening all day.
+    {
+        let mut store = Store::open(&cfg.store, 0).unwrap();
+        for (i, text) in ["the parts arrived", "meet at six then"].iter().enumerate() {
+            store
+                .append(&Incoming {
+                    thread: Thread::SelfNote,
+                    sender: "+420111222333".into(),
+                    text: (*text).into(),
+                    timestamp: now_ms() - 3_600_000 + i as i64 * 1000,
+                    sender_name: None,
+                    from_own_device: true,
+                    mentions: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let req = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("model was never handed a transcript");
+    let prompt = req["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prompt.contains("the parts arrived"), "{prompt}");
+    assert!(prompt.contains("meet at six then"), "{prompt}");
+    assert!(prompt.contains("Jerry"), "names from config should replace numbers: {prompt}");
+    assert!(!prompt.contains("+420111222333"), "no raw numbers in a transcript: {prompt}");
+
+    let mut reply = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            reply = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(reply.contains("You agreed to meet at six."), "{reply}");
+    assert!(reply.contains("2 messages"), "{reply}");
+    assert!(!prompt.contains("/summarize"), "the command itself is not part of the transcript");
+    let _ = std::fs::remove_dir_all(log_dir("summ"));
+}
+
+/// Its own number: every DM is addressed to the bot, so no trigger word.
+#[test]
+fn dm_without_a_trigger_when_configured() {
+    let (llm_url, asked, _llm) = fake_llm("After midnight, only the night trams.");
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000003000i64,
+            "dataMessage": {"timestamp": 1700000003000i64, "message": "do the trams run late?"}
+        }}
+    })
+    .to_string();
+    let (socket, requests, _signal) = fake_signal("ownnum", notification);
+    let cfg = config_extra(
+        "ownnum",
+        &socket,
+        &llm_url,
+        "allow_dm = [\"+420999888777\"]\ntrigger_in_dm = false\nself_chat = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let req = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("an allowlisted DM should reach the model with no trigger word");
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.last().unwrap()["content"], "do the trams run late?");
+
+    let mut sent = None;
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            sent = Some(req["params"].clone());
+            break;
+        }
+    }
+    assert_eq!(sent.expect("no reply")["recipient"][0], "+420999888777");
+    let _ = std::fs::remove_dir_all(log_dir("ownnum"));
+}
+
+/// Dropping the trigger must not drop the allowlist with it.
+#[test]
+fn trigger_free_dms_are_still_allowlisted() {
+    let (llm_url, asked, _llm) = fake_llm("never asked");
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420111000111",
+            "timestamp": 1700000004000i64,
+            "dataMessage": {"timestamp": 1700000004000i64, "message": "hello?"}
+        }}
+    })
+    .to_string();
+    let (socket, requests, _signal) = fake_signal("stranger", notification);
+    let cfg = config_extra(
+        "stranger",
+        &socket,
+        &llm_url,
+        "allow_dm = [\"+420999888777\"]\ntrigger_in_dm = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(
+        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "an unlisted number must not reach the model even with no trigger"
+    );
+    assert!(
+        requests.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "and must produce no traffic at all"
+    );
+    let _ = std::fs::remove_dir_all(log_dir("stranger"));
+}
+
+/// mention_only: being named is the whole address, and the trigger word stops
+/// working in that group.
+#[test]
+fn group_answers_only_when_mentioned() {
+    let group = "Z3JvdXA=";
+    let mention = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000005000i64,
+            "dataMessage": {
+                "timestamp": 1700000005000i64,
+                "message": "\u{FFFC} do the trams run late?",
+                "groupInfo": {"groupId": group},
+                "mentions": [{"number": "+420111222333", "uuid": "abc-123",
+                              "start": 0, "length": 1}]
+            }
+        }}
+    })
+    .to_string();
+    let extra = format!(
+        "allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false"
+    );
+
+    let (llm_url, asked, _llm) = fake_llm("Only the night trams after midnight.");
+    let (socket, requests, _signal) = fake_signal("mention", mention);
+    let cfg = config_extra("mention", &socket, &llm_url, &extra);
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let req = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a mention of this account should reach the model");
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.last().unwrap()["content"], "do the trams run late?",
+        "the mention placeholder must not reach the model"
+    );
+    let mut sent = None;
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            sent = Some(req["params"].clone());
+            break;
+        }
+    }
+    assert_eq!(sent.expect("no reply")["groupId"], group);
+    let _ = std::fs::remove_dir_all(log_dir("mention"));
+
+    // Same group, trigger word, nobody mentioned: silence.
+    let triggered = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000006000i64,
+            "dataMessage": {
+                "timestamp": 1700000006000i64,
+                "message": "chai do the trams run late?",
+                "groupInfo": {"groupId": group}
+            }
+        }}
+    })
+    .to_string();
+    let (llm_url, asked, _llm) = fake_llm("never asked");
+    let (socket, requests, _signal) = fake_signal("nomention", triggered);
+    let cfg = config_extra("nomention", &socket, &llm_url, &extra);
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(
+        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "with mention_only the trigger word must not work"
+    );
+    assert!(
+        requests.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "and the bot must stay silent"
+    );
+    let _ = std::fs::remove_dir_all(log_dir("nomention"));
+}
+
+/// A mention of somebody else in an allowlisted group is not an address.
+#[test]
+fn a_mention_of_someone_else_is_ignored() {
+    let group = "Z3JvdXA=";
+    let other = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000007000i64,
+            "dataMessage": {
+                "timestamp": 1700000007000i64,
+                "message": "\u{FFFC} are you coming?",
+                "groupInfo": {"groupId": group},
+                "mentions": [{"number": "+420555444333", "start": 0, "length": 1}]
+            }
+        }}
+    })
+    .to_string();
+    let (llm_url, asked, _llm) = fake_llm("never asked");
+    let (socket, requests, _signal) = fake_signal("other", other);
+    let cfg = config_extra(
+        "other",
+        &socket,
+        &llm_url,
+        &format!("allow_groups = [\"{group}\"]\nmention_only = true"),
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(
+        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "somebody else being mentioned is not the bot being addressed"
+    );
+    assert!(requests.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    let _ = std::fs::remove_dir_all(log_dir("other"));
+}
+
+/// allow_groups = ["*"]: added to the group is the authorisation.
+#[test]
+fn star_allows_any_group_it_is_added_to() {
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000008000i64,
+            "dataMessage": {
+                "timestamp": 1700000008000i64,
+                "message": "\u{FFFC} ping",
+                "groupInfo": {"groupId": "bmV2ZXJsaXN0ZWQ="},
+                "mentions": [{"number": "+420111222333", "start": 0, "length": 1}]
+            }
+        }}
+    })
+    .to_string();
+    let (llm_url, asked, _llm) = fake_llm("pong");
+    let (socket, requests, _signal) = fake_signal("star", notification);
+    let cfg = config_extra(
+        "star",
+        &socket,
+        &llm_url,
+        "allow_groups = [\"*\"]\nmention_only = true\nself_chat = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let req = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a mention in any group should reach the model with allow_groups = [*]");
+    assert_eq!(req["messages"].as_array().unwrap().last().unwrap()["content"], "ping");
+    let mut sent = None;
+    while let Ok(r) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if r["method"] == "send" {
+            sent = Some(r["params"].clone());
+            break;
+        }
+    }
+    assert_eq!(sent.expect("no reply")["groupId"], "bmV2ZXJsaXN0ZWQ=");
+    let _ = std::fs::remove_dir_all(log_dir("star"));
+}
+
+/// An empty list still means no groups, so a linked device stays quiet.
+#[test]
+fn empty_allow_groups_still_means_none() {
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000009000i64,
+            "dataMessage": {
+                "timestamp": 1700000009000i64,
+                "message": "\u{FFFC} ping",
+                "groupInfo": {"groupId": "bmV2ZXJsaXN0ZWQ="},
+                "mentions": [{"number": "+420111222333", "start": 0, "length": 1}]
+            }
+        }}
+    })
+    .to_string();
+    let (llm_url, asked, _llm) = fake_llm("never asked");
+    let (socket, requests, _signal) = fake_signal("noneg", notification);
+    let cfg = config_extra("noneg", &socket, &llm_url, "mention_only = true");
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(asked.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    assert!(requests.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    let _ = std::fs::remove_dir_all(log_dir("noneg"));
+}

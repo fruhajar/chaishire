@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Chaishire laptop setup helper. Run the steps in order:
+#   ./setup.sh check    what is missing
+#   ./setup.sh link     link signal-cli to your Signal account as a device
+#   ./setup.sh groups   list group ids for chaishire.toml
+#   ./setup.sh install  build, place config and enable the three user services
+#   ./setup.sh stop     stop all three, in dependency order
+#   ./setup.sh start    start all three again
+#   ./setup.sh units    reinstall the unit files after editing them
+#   ./setup.sh model    show CHAI_MODEL, or set it and reload the backend
+#   ./setup.sh account  set the Signal number in both places that hold it
+set -euo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/chaishire"
+UNIT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(dirname "$HERE")"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+ok()   { printf '  ok   %s\n' "$1"; }
+miss() { printf '  MISS %s\n' "$1"; }
+
+account() {
+    if [[ -f "$CONF_DIR/env" ]]; then
+        # shellcheck disable=SC1091
+        source "$CONF_DIR/env"
+    fi
+    if [[ -z "${SIGNAL_ACCOUNT:-}" ]]; then
+        read -rp "Your Signal number in E.164 (+420...): " SIGNAL_ACCOUNT
+    fi
+    echo "$SIGNAL_ACCOUNT"
+}
+
+cmd_check() {
+    echo "prerequisites:"
+    have signal-cli   && ok "signal-cli $(signal-cli --version 2>/dev/null || true)" || miss "signal-cli (needs JRE 25+, or use the GraalVM native build)"
+    have java         && ok "java $(java -version 2>&1 | head -1)" || miss "java 25+ (not needed for the native signal-cli build)"
+    have llama-server && ok "llama-server" || miss "llama-server (llama.cpp)"
+    have cargo        && ok "cargo $(cargo --version)" || miss "cargo (rustup)"
+    have qrencode     && ok "qrencode" || miss "qrencode (only needed to scan the link QR)"
+    echo "cores: $(nproc) logical, $( (lscpu | awk -F: '/^Core\(s\) per socket/{print $2}') 2>/dev/null | tr -d ' ' ) physical"
+    echo "ram:   $(free -h | awk '/^Mem:/{print $2" total, "$7" available"}')"
+    local env_acct toml_acct
+    env_acct="$(sed -n 's/^SIGNAL_ACCOUNT=//p' "$CONF_DIR/env" 2>/dev/null | head -1)"
+    toml_acct="$(sed -n 's/^account *= *"\?\([^"]*\)"\?/\1/p' "$CONF_DIR/chaishire.toml" 2>/dev/null | head -1)"
+    if [[ -n "$env_acct" && -n "$toml_acct" && "$env_acct" != "$toml_acct" ]]; then
+        miss "account mismatch: env $env_acct vs toml $toml_acct (./setup.sh account $env_acct)"
+    elif [[ -n "$env_acct" ]]; then
+        ok "account $env_acct in env and toml"
+    fi
+}
+
+cmd_link() {
+    echo "A 'sgnl://linkdevice?...' URI will appear below."
+    echo "On your phone: Signal > Settings > Linked devices > + and scan it."
+    echo "Leave this running until it says the link finished."
+    signal-cli link -n "chaishire" | while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if [[ "$line" == sgnl://* ]] && have qrencode; then
+            qrencode -t UTF8 "$line"
+        fi
+    done
+}
+
+cmd_groups() {
+    local sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/signal-cli/socket"
+    if [[ -S "$sock" ]]; then
+        # The daemon holds the account lock, so a second signal-cli would just
+        # print "Config file is in use by another instance" and wait forever.
+        python3 "$HERE/rpc.py" "$sock" listGroups
+    else
+        signal-cli -a "$(account)" -o json listGroups | python3 "$HERE/rpc.py" --stdin
+    fi
+}
+
+cmd_install() {
+    local acct; acct="$(account)"
+    mkdir -p "$CONF_DIR" "$UNIT_DIR" "$HOME/.local/bin"
+
+    cargo build --release --manifest-path "$REPO/Cargo.toml"
+    install -m755 "$REPO/target/release/chaishire" "$HOME/.local/bin/chaishire"
+
+    if [[ ! -f "$CONF_DIR/chaishire.toml" ]]; then
+        sed "s|^account = .*|account = \"$acct\"|" "$REPO/chaishire.example.toml" > "$CONF_DIR/chaishire.toml"
+        echo "wrote $CONF_DIR/chaishire.toml"
+    else
+        echo "kept existing $CONF_DIR/chaishire.toml"
+    fi
+
+    # account() is called in a command substitution, so whatever it sources
+    # stays in that subshell: read the current model back out of the file, or
+    # reinstalling silently reverts a model you switched to on purpose.
+    local model="${CHAI_MODEL:-}"
+    if [[ -z "$model" && -f "$CONF_DIR/env" ]]; then
+        model="$(sed -n 's/^CHAI_MODEL=//p' "$CONF_DIR/env" | head -1)"
+    fi
+    model="${model:-unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M}"
+    cat > "$CONF_DIR/env" <<EOF
+SIGNAL_ACCOUNT=$acct
+CHAI_MODEL=$model
+EOF
+    echo "model: $model"
+    install -m644 "$HERE"/*.service "$UNIT_DIR/"
+    systemctl --user daemon-reload
+    systemctl --user enable llama-server.service signal-cli.service chaishire.service
+    # enable --now would leave already-running units alone, which is how a
+    # signal-cli daemon ends up still serving the previous SIGNAL_ACCOUNT while
+    # everything else has moved on. Restart all three in dependency order.
+    cmd_stop || true
+    cmd_start
+    echo
+    echo "Enabled. Watch it come up with:"
+    echo "  journalctl --user -fu llama-server -u signal-cli -u chaishire"
+    echo "Then message it: Note to Self on a linked device, or @mention it in"
+    echo "an allow_groups group when it has its own number."
+    echo "If the laptop should answer while the lid is shut: sudo loginctl enable-linger $USER"
+}
+
+cmd_units() {
+    mkdir -p "$UNIT_DIR"
+    install -m644 "$HERE"/*.service "$UNIT_DIR/"
+    systemctl --user daemon-reload
+    echo "reinstalled units into $UNIT_DIR and reloaded"
+}
+
+# The number lives in env (for signal-cli) and in the toml (for chaishire).
+# They must agree, so nothing sets just one of them.
+# Order matters, and getting it wrong looks like a bug: chaishire.service has
+# Wants=llama-server.service with Restart=always, so stopping llama-server while
+# the bot is running brings it straight back within RestartSec.
+SERVICES=(chaishire.service signal-cli.service llama-server.service)
+
+cmd_stop() {
+    systemctl --user stop "${SERVICES[@]}"
+    sleep 3
+    local left; left="$(pgrep -a 'llama-server|signal-cli' || true)"
+    if [[ -n "$left" ]]; then
+        echo "still running, not supervised by these units:"
+        echo "$left"
+        return 1
+    fi
+    echo "stopped: ${SERVICES[*]}"
+}
+
+cmd_start() {
+    local rev=()
+    for ((i = ${#SERVICES[@]} - 1; i >= 0; i--)); do rev+=("${SERVICES[i]}"); done
+    systemctl --user start "${rev[@]}"
+    systemctl --user --no-pager --lines=0 status "${rev[@]}" | grep -E 'Active:|●' || true
+}
+
+cmd_account() {
+    local want="${1:-}"
+    local toml="$CONF_DIR/chaishire.toml"
+    if [[ -z "$want" ]]; then
+        grep -m1 '^SIGNAL_ACCOUNT=' "$CONF_DIR/env" 2>/dev/null || echo "env: unset"
+        grep -m1 '^account' "$toml" 2>/dev/null || echo "toml: unset"
+        return 0
+    fi
+    [[ "$want" == +* ]] || { echo "need E.164, e.g. +420123456789" >&2; return 1; }
+    mkdir -p "$CONF_DIR"
+    if [[ -f "$CONF_DIR/env" ]] && grep -q '^SIGNAL_ACCOUNT=' "$CONF_DIR/env"; then
+        sed -i "s|^SIGNAL_ACCOUNT=.*|SIGNAL_ACCOUNT=$want|" "$CONF_DIR/env"
+    else
+        printf 'SIGNAL_ACCOUNT=%s\n' "$want" >> "$CONF_DIR/env"
+    fi
+    if [[ -f "$toml" ]]; then
+        sed -i "s|^account = .*|account = \"$want\"|" "$toml"
+    else
+        echo "no $toml yet; run install" >&2
+    fi
+    echo "account set to $want in env and toml"
+    # Not advice: signal-cli keeps serving the old account until it restarts,
+    # and the symptom is a socket that connects and delivers nothing.
+    cmd_stop || true
+    cmd_start
+}
+
+cmd_model() {
+    local want="${1:-}"
+    if [[ -z "$want" ]]; then
+        grep -m1 '^CHAI_MODEL=' "$CONF_DIR/env" 2>/dev/null || echo "no CHAI_MODEL set"
+        return 0
+    fi
+    [[ -f "$CONF_DIR/env" ]] || { echo "no $CONF_DIR/env, run install first" >&2; return 1; }
+    if grep -q '^CHAI_MODEL=' "$CONF_DIR/env"; then
+        sed -i "s|^CHAI_MODEL=.*|CHAI_MODEL=$want|" "$CONF_DIR/env"
+    else
+        printf 'CHAI_MODEL=%s\n' "$want" >> "$CONF_DIR/env"
+    fi
+    systemctl --user restart llama-server.service
+    # An uncached repo downloads the weights first, so allow minutes, not seconds.
+    local id
+    for _ in $(seq 1 90); do
+        id=$(curl -s --max-time 2 http://127.0.0.1:8080/v1/models |
+             sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+        if [[ -n "$id" ]]; then
+            echo "serving $id"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "llama-server did not answer in 3 minutes: journalctl --user -fu llama-server" >&2
+    return 1
+}
+
+case "${1:-check}" in
+    check)   cmd_check ;;
+    link)    cmd_link ;;
+    groups)  cmd_groups ;;
+    install) cmd_install ;;
+    stop)    cmd_stop ;;
+    start)   cmd_start ;;
+    units)   cmd_units ;;
+    model)   cmd_model "${2:-}" ;;
+    account) cmd_account "${2:-}" ;;
+    *) echo "usage: $0 {check|link|groups|install|stop|start|units|model [REPO:QUANT]|account [+E164]}" >&2; exit 2 ;;
+esac

@@ -1,0 +1,80 @@
+# Copy to ~/.config/chaishire/chaishire.toml
+
+[signal]
+# Your own number, the one the phone is registered to. Note-to-Self is detected
+# by comparing message destinations against this.
+account = "+420000000000"
+socket = "$XDG_RUNTIME_DIR/signal-cli/socket"
+
+# Note to Self is the private command channel: anything you type there goes
+# straight to the model, no trigger word needed.
+self_chat = true
+trigger_in_self = false
+
+# Everywhere else needs the trigger word first, and the thread must be listed.
+trigger = "chai"
+# false when the bot has its own number: every DM to it is already addressed to
+# it, so a trigger word only gets in the way. Leave true on a linked device,
+# where a DM thread is your conversation with a person.
+trigger_in_dm = true
+allow_dm = []                 # e.g. ["+420111222333"], or ["*"] for anyone
+# Group ids from `deploy/setup.sh groups`, or ["*"] for any group the account is
+# added to. "*" is right for a dedicated number, where being added to a group is
+# itself the decision; on a linked device it would mean every group you are in.
+allow_groups = []
+
+# Answer in groups only when the account is @mentioned, ignoring the trigger
+# word there. Being addressed becomes explicit, which is what you want once the
+# bot has its own identity rather than riding on yours.
+mention_only = false
+# Own account UUID, only needed when a client sends mentions without a number.
+# `signal-cli listAccounts` prints it. A mention that matches nothing is logged.
+uuid = ""
+
+typing_indicator = true
+read_receipts = true
+
+[llm]
+url = "http://127.0.0.1:8080"
+model = "local"
+system = """You are Chaishire, an open-weights Qwen model running locally on a \
+ThinkPad laptop, reached over Signal. Asked what you are, say exactly that: a small \
+model on this laptop, talking to no company's servers. Answer in at most three \
+sentences unless asked for more. Plain text only, no markdown, no bullet lists. \
+If you do not know, say so in one line."""
+max_tokens = 400
+history_turns = 8             # user+assistant pairs kept per thread
+timeout_secs = 180
+enable_thinking = false       # thinking traces cost 10-30s of silence on this hardware
+
+# Qwen's recommended non-thinking sampling
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+min_p = 0.0
+
+# Everything the bot sees is appended here, one JSONL file per local day, so
+# /summarize can look further back than the few turns kept in memory. This holds
+# other people's messages: the directory is 0700, the files 0600, and
+# retention_days is enforced on startup and whenever the day file rolls.
+[store]
+enabled = true
+dir = "$HOME/.local/state/chaishire/log"
+retention_days = 14
+# Chars of transcript handed to the model per /summarize, oldest dropped first.
+# Prefill is 50-150 tok/s here, so 4000 chars is 10-20s before the first word.
+summary_chars = 4000
+
+# A SearXNG instance for /news and /fact-check. Empty means both commands say
+# they are unavailable instead of inventing an answer. Plain http only: the bot
+# speaks no TLS on purpose, so anything off-box belongs in a tunnel.
+# See deploy/searxng.md; the instance needs json in search.formats.
+[search]
+url = ""                      # e.g. "http://127.0.0.1:8888"
+results = 5
+timeout_secs = 20
+
+# Numbers to names, used when a logged transcript is rendered for /summarize.
+# Unlisted senders show as the last four digits.
+[names]
+# "+420111222333" = "Jerry"

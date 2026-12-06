@@ -1,0 +1,101 @@
+use crate::config::Llm as LlmCfg;
+use crate::http::post_json;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+pub struct Llm<'a> {
+    cfg: &'a LlmCfg,
+}
+
+#[derive(Debug, Clone)]
+pub struct Turn {
+    pub role: &'static str,
+    pub content: String,
+}
+
+impl<'a> Llm<'a> {
+    pub fn new(cfg: &'a LlmCfg) -> Self {
+        Self { cfg }
+    }
+
+    /// Returns the served model id, so a misconfigured port fails at startup
+    /// rather than on the first message.
+    pub fn probe(&self) -> Result<String, String> {
+        let body = crate::http::get(
+            &format!("{}/v1/models", self.cfg.url),
+            Duration::from_secs(5),
+        )?;
+        // Lenient: the probe must not be the thing that stops a working bot.
+        let json = &body[body.find('{').unwrap_or(0)..];
+        let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        Ok(v["data"][0]["id"].as_str().unwrap_or("unknown").to_string())
+    }
+
+    pub fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
+        let mut messages = vec![json!({"role": "system", "content": self.cfg.system})];
+        for t in history {
+            messages.push(json!({"role": t.role, "content": t.content}));
+        }
+        messages.push(json!({"role": "user", "content": user}));
+
+        let mut req = json!({
+            "model": self.cfg.model,
+            "messages": messages,
+            "max_tokens": self.cfg.max_tokens,
+            "temperature": self.cfg.temperature,
+            "top_p": self.cfg.top_p,
+            "top_k": self.cfg.top_k,
+            "min_p": self.cfg.min_p,
+            "stream": false,
+        });
+        if !self.cfg.enable_thinking {
+            req["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
+
+        let body = post_json(
+            &format!("{}/v1/chat/completions", self.cfg.url),
+            &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+            Duration::from_secs(self.cfg.timeout_secs),
+        )?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
+        let text = v["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| format!("no content in reply: {}", &body[..body.len().min(300)]))?;
+        let out = strip_thinking(text);
+        if out.is_empty() {
+            return Err("model returned only a thinking trace; raise max_tokens".into());
+        }
+        Ok(out)
+    }
+}
+
+/// Models that ignore enable_thinking still emit the block inline.
+pub fn strip_thinking(text: &str) -> String {
+    let mut s = text;
+    for (open, close) in [("<think>", "</think>"), ("<reasoning>", "</reasoning>")] {
+        if let (Some(a), Some(b)) = (s.find(open), s.find(close))
+            && a < b
+        {
+            return s[b + close.len()..].trim().to_string();
+        }
+        // An unterminated block means the budget ran out mid-thought.
+        if let Some(a) = s.find(open) {
+            s = &s[..a];
+        }
+    }
+    s.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_thinking;
+
+    #[test]
+    fn thinking_blocks() {
+        assert_eq!(strip_thinking("<think>hmm</think>  answer"), "answer");
+        assert_eq!(strip_thinking("answer"), "answer");
+        // budget ran out mid-thought: nothing usable, caller turns this into an error
+        assert_eq!(strip_thinking("<think>hmm and also"), "");
+        assert_eq!(strip_thinking("a <think>b</think> c"), "c");
+    }
+}

@@ -1,0 +1,35 @@
+[Unit]
+Description=llama.cpp server for chaishire
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/chaishire/env
+# -t 4: the T15 Gen2 has 4 physical cores; 8 threads is slower, not faster.
+# --reasoning off replaced --chat-template-kwargs enable_thinking in llama.cpp;
+# the per-request field in src/llm.rs is a separate mechanism and still sent.
+# -lm mmap+mlock: mmapped weights are clean page cache, which reclaim takes
+# regardless of swappiness; without the lock an idle week costs a re-read.
+# --no-mmproj: the unsloth repo ships a vision projector llama.cpp loads by
+# default; it disables --cache-reuse and chaishire is text only.
+# --swa-full: Qwen3.5 uses sliding-window attention, and llama.cpp refuses
+# prefix reuse without the full window. Costs KV memory, saves a re-prefill
+# of the whole thread on every message.
+ExecStart=/usr/bin/env llama-server \
+    -hf ${CHAI_MODEL} \
+    --jinja \
+    --reasoning off \
+    --no-mmproj \
+    --swa-full \
+    -c 8192 \
+    -t 4 \
+    --cache-reuse 256 \
+    -lm mmap+mlock \
+    --host 127.0.0.1 --port 8080
+Restart=always
+RestartSec=10
+# Inference will peg all cores; keep the desktop usable.
+Nice=5
+
+[Install]
+WantedBy=default.target

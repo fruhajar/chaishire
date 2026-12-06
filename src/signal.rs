@@ -1,0 +1,354 @@
+use crate::rpc::Rpc;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Thread {
+    SelfNote,
+    Dm(String),
+    Group(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Incoming {
+    pub thread: Thread,
+    /// Who typed it: own account for sync transcripts, the sender otherwise.
+    pub sender: String,
+    pub text: String,
+    pub timestamp: i64,
+    /// Display name Signal attached to the sender, if any. With phone number
+    /// privacy the sender is a bare uuid, so this is all that makes a logged
+    /// transcript readable.
+    pub sender_name: Option<String>,
+    /// True when this arrived as a sync transcript from another of our devices.
+    pub from_own_device: bool,
+    /// Every identifier Signal attached to an @mention in this message: number,
+    /// uuid and name as sent, since which of them is populated varies.
+    pub mentions: Vec<String>,
+}
+
+/// Pulls the one shape we care about out of an envelope: a human typed text
+/// somewhere we can reply. Receipts, typing, reactions and empty bodies yield None.
+pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
+    let timestamp = env.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+
+    if let Some(dm) = env.get("dataMessage") {
+        let text = nonempty(dm.get("message"))?;
+        // JSON null is Some(Value::Null), not None, so or_else on get() never
+        // falls through: with phone number privacy sourceNumber is null and
+        // this silently dropped every message until 2026-12-06.
+        let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
+        let thread = match group_id(dm) {
+            Some(id) => Thread::Group(id),
+            None => Thread::Dm(sender.clone()),
+        };
+        return Some(Incoming {
+            thread,
+            sender,
+            sender_name: first_str(env, &["sourceName"]),
+            text,
+            timestamp: dm
+                .get("timestamp")
+                .and_then(Value::as_i64)
+                .unwrap_or(timestamp),
+            from_own_device: false,
+            mentions: mention_ids(dm),
+        });
+    }
+
+    // A linked device sees our own outgoing messages as sent transcripts; that is
+    // how Note-to-Self and anything typed on the phone reaches us.
+    let sent = env.get("syncMessage")?.get("sentMessage")?;
+    let text = nonempty(sent.get("message"))?;
+    let thread = match group_id(sent) {
+        Some(id) => Thread::Group(id),
+        None => {
+            let dest =
+                first_str(sent, &["destinationNumber", "destination", "destinationUuid"])
+                    .unwrap_or_default();
+            if dest == account {
+                Thread::SelfNote
+            } else {
+                Thread::Dm(dest.to_string())
+            }
+        }
+    };
+    Some(Incoming {
+        thread,
+        sender: account.to_string(),
+        sender_name: None,
+        text,
+        timestamp: sent
+            .get("timestamp")
+            .and_then(Value::as_i64)
+            .unwrap_or(timestamp),
+        from_own_device: true,
+        mentions: mention_ids(sent),
+    })
+}
+
+/// Which account each @mention points at. Clients populate different keys, so
+/// all three are collected and the caller matches whichever it knows.
+fn mention_ids(msg: &Value) -> Vec<String> {
+    let Some(rows) = msg.get("mentions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .flat_map(|m| {
+            ["number", "uuid", "name"]
+                .iter()
+                .filter_map(|k| m.get(*k).and_then(Value::as_str))
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Signal puts U+FFFC where a mention sits in the body, so the model would
+/// otherwise be asked about an object replacement character.
+pub fn strip_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        if ch == '\u{FFFC}' {
+            continue;
+        }
+        let space = ch == ' ' || ch == '\t';
+        if space && last_space {
+            continue;
+        }
+        last_space = space;
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// First key that holds a non-empty string. Skips JSON nulls, which is the
+/// whole point: Signal sends null rather than omitting a field.
+fn first_str(v: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|k| v.get(*k))
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn group_id(msg: &Value) -> Option<String> {
+    msg.get("groupInfo")?
+        .get("groupId")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn nonempty(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+pub struct Api<'a> {
+    pub rpc: &'a mut Rpc,
+    pub account: String,
+}
+
+impl Api<'_> {
+    fn target(&self, thread: &Thread) -> Value {
+        match thread {
+            Thread::Group(id) => json!({"groupId": id}),
+            Thread::SelfNote => json!({"recipient": [self.account.clone()]}),
+            Thread::Dm(who) => json!({"recipient": [who.clone()]}),
+        }
+    }
+
+    /// Returns the sent timestamp, which also identifies the sync transcript
+    /// our own other devices will see.
+    pub fn send(&mut self, thread: &Thread, text: &str) -> Result<i64, String> {
+        let mut params = self.target(thread);
+        params["message"] = Value::String(text.to_string());
+        let res = self.rpc.call("send", params)?;
+        Ok(res.get("timestamp").and_then(Value::as_i64).unwrap_or(0))
+    }
+
+    /// Best effort: signal-cli expires the indicator after ~15s, so a slow
+    /// generation will show as idle before the reply lands.
+    pub fn typing(&mut self, thread: &Thread, stop: bool) {
+        let mut params = self.target(thread);
+        if stop {
+            params["stop"] = Value::Bool(true);
+        }
+        if let Err(e) = self.rpc.call("sendTyping", params) {
+            eprintln!("[chai] typing: {e}");
+        }
+    }
+
+    pub fn read_receipt(&mut self, to: &str, timestamp: i64) {
+        let params = json!({"recipient": to, "targetTimestamp": timestamp, "type": "read"});
+        if let Err(e) = self.rpc.call("sendReceipt", params) {
+            eprintln!("[chai] receipt: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ME: &str = "+420111222333";
+
+    #[test]
+    fn group_message_from_a_stranger() {
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 1i64,
+            "dataMessage": {"message": "chai ping", "groupInfo": {"groupId": "Z3JvdXA="}}
+        });
+        let inc = parse_envelope(&env, ME).unwrap();
+        assert_eq!(inc.thread, Thread::Group("Z3JvdXA=".into()));
+        assert_eq!(inc.sender, "+420999888777");
+        assert!(!inc.from_own_device);
+    }
+
+    #[test]
+    fn own_group_message_arrives_as_a_transcript() {
+        let env = json!({
+            "sourceNumber": ME,
+            "timestamp": 2i64,
+            "syncMessage": {"sentMessage": {
+                "timestamp": 2i64, "message": "chai ping",
+                "groupInfo": {"groupId": "Z3JvdXA="}
+            }}
+        });
+        let inc = parse_envelope(&env, ME).unwrap();
+        assert_eq!(inc.thread, Thread::Group("Z3JvdXA=".into()));
+        assert!(inc.from_own_device);
+    }
+
+    #[test]
+    fn own_dm_to_someone_else_is_not_note_to_self() {
+        let env = json!({
+            "timestamp": 3i64,
+            "syncMessage": {"sentMessage": {
+                "destinationNumber": "+420999888777", "timestamp": 3i64, "message": "see you at six"
+            }}
+        });
+        let inc = parse_envelope(&env, ME).unwrap();
+        assert_eq!(inc.thread, Thread::Dm("+420999888777".into()));
+    }
+
+    /// The shape Signal actually sends once phone number privacy is on.
+    #[test]
+    fn uuid_only_sender_with_null_number() {
+        let env = json!({
+            "source": "9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f",
+            "sourceNumber": Value::Null,
+            "sourceUuid": "9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f",
+            "sourceName": "Jerry",
+            "timestamp": 10i64,
+            "dataMessage": {"timestamp": 10i64, "message": "Boom"}
+        });
+        let inc = parse_envelope(&env, ME).expect("a null sourceNumber must not drop the message");
+        assert_eq!(inc.sender, "9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f");
+        assert_eq!(inc.sender_name.as_deref(), Some("Jerry"));
+        assert_eq!(inc.thread, Thread::Dm("9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f".into()));
+    }
+
+    #[test]
+    fn note_to_self_with_a_null_destination_number() {
+        let env = json!({
+            "timestamp": 11i64,
+            "syncMessage": {"sentMessage": {
+                "destinationNumber": Value::Null,
+                "destination": ME,
+                "timestamp": 11i64,
+                "message": "note"
+            }}
+        });
+        assert_eq!(parse_envelope(&env, ME).unwrap().thread, Thread::SelfNote);
+    }
+
+    #[test]
+    fn mentions_are_collected_and_stripped() {
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 4i64,
+            "dataMessage": {
+                "message": "\u{FFFC} what time is it",
+                "groupInfo": {"groupId": "Z3JvdXA="},
+                "mentions": [{"name": ME, "number": ME, "uuid": "abc-123", "start": 0, "length": 1}]
+            }
+        });
+        let inc = parse_envelope(&env, ME).unwrap();
+        assert!(inc.mentions.contains(&ME.to_string()));
+        assert!(inc.mentions.contains(&"abc-123".to_string()));
+        assert_eq!(strip_mentions(&inc.text), "what time is it");
+
+        // no mentions key at all is the common case
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 5i64,
+            "dataMessage": {"message": "chai ping", "groupInfo": {"groupId": "Z3JvdXA="}}
+        });
+        assert!(parse_envelope(&env, ME).unwrap().mentions.is_empty());
+    }
+
+    /// Quoting a message that mentioned the bot is not addressing the bot.
+    /// signal-bot-crawly had to special-case this because it scans the envelope
+    /// as text; structured access gets it right, and this pins it down.
+    #[test]
+    fn a_mention_inside_a_quote_is_not_a_mention() {
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 12i64,
+            "dataMessage": {
+                "timestamp": 12i64,
+                "message": "what he said",
+                "groupInfo": {"groupId": "Z3JvdXA="},
+                "quote": {
+                    "id": 1i64,
+                    "text": "\u{FFFC} ping",
+                    "mentions": [{"number": ME, "start": 0, "length": 1}]
+                }
+            }
+        });
+        assert!(
+            parse_envelope(&env, ME).unwrap().mentions.is_empty(),
+            "only the reply's own mentions address the bot"
+        );
+
+        // The reply's own mention still counts, quote or no quote.
+        let env = json!({
+            "sourceNumber": "+420999888777",
+            "timestamp": 13i64,
+            "dataMessage": {
+                "timestamp": 13i64,
+                "message": "\u{FFFC} is that true?",
+                "groupInfo": {"groupId": "Z3JvdXA="},
+                "quote": {"id": 1i64, "text": "the moon is cheese", "mentions": []},
+                "mentions": [{"number": ME, "start": 0, "length": 1}]
+            }
+        });
+        assert_eq!(parse_envelope(&env, ME).unwrap().mentions, vec![ME.to_string()]);
+    }
+
+    #[test]
+    fn stripping_keeps_the_rest_intact() {
+        assert_eq!(strip_mentions("hello"), "hello");
+        assert_eq!(strip_mentions("\u{FFFC}hello"), "hello");
+        assert_eq!(strip_mentions("ask \u{FFFC} about trams"), "ask about trams");
+        assert_eq!(strip_mentions("line one\nline two"), "line one\nline two");
+    }
+
+    #[test]
+    fn nothing_to_answer() {
+        for env in [
+            json!({"receiptMessage": {"when": 1i64, "isRead": true}}),
+            json!({"typingMessage": {"action": "STARTED"}}),
+            json!({"dataMessage": {"reaction": {"emoji": "\u{1F431}"}}}),
+            json!({"dataMessage": {"message": "   "}}),
+            json!({"syncMessage": {"readMessages": []}}),
+        ] {
+            assert!(parse_envelope(&env, ME).is_none(), "should ignore {env}");
+        }
+    }
+}

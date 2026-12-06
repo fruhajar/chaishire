@@ -1,0 +1,231 @@
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug, Deserialize)]
+pub struct Config {
+    pub signal: Signal,
+    pub llm: Llm,
+    #[serde(default)]
+    pub store: Store,
+    #[serde(default)]
+    pub search: Search,
+    /// E.164 to display name, used in logged transcripts so a summary reads as
+    /// names rather than numbers.
+    #[serde(default)]
+    pub names: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Store {
+    /// Off means /summarize sees nothing: the bot keeps no messages on disk.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "default_log_dir")]
+    pub dir: String,
+    /// Day files older than this are deleted, enforced not advisory.
+    #[serde(default = "default_retention")]
+    pub retention_days: i64,
+    /// Transcript handed to the model per /summarize. Prefill runs at 50 to 150
+    /// tok/s here, so 4000 chars is already 10 to 20s before the first word.
+    #[serde(default = "default_summary_chars")]
+    pub summary_chars: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    /// A SearXNG instance, http only. Empty disables /news and /fact-check.
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_results")]
+    pub results: usize,
+    #[serde(default = "default_search_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: default_log_dir(),
+            retention_days: default_retention(),
+            summary_chars: default_summary_chars(),
+        }
+    }
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            results: default_results(),
+            timeout_secs: default_search_timeout(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Signal {
+    /// Own account, E.164. Note-to-Self is detected by comparing against this.
+    pub account: String,
+    pub socket: String,
+    /// Numbers allowed to DM the bot, or ["*"] for anyone. Empty means none.
+    #[serde(default)]
+    pub allow_dm: Vec<String>,
+    /// Group ids, or ["*"] for any group this account is a member of. Empty
+    /// means none.
+    #[serde(default)]
+    pub allow_groups: Vec<String>,
+    #[serde(default = "yes")]
+    pub self_chat: bool,
+    #[serde(default = "default_trigger")]
+    pub trigger: String,
+    #[serde(default)]
+    pub trigger_in_self: bool,
+    /// On a linked device a DM thread is a conversation with a person, so the
+    /// trigger keeps the bot out of it. On its own number every DM is addressed
+    /// to the bot, so set this false.
+    #[serde(default = "yes")]
+    pub trigger_in_dm: bool,
+    /// Own account UUID. Only needed to match @mentions that carry no number;
+    /// `signal-cli listAccounts` prints it.
+    #[serde(default)]
+    pub uuid: String,
+    /// Answer in groups only when the account is @mentioned. The trigger word
+    /// stops working there, which is the point: being addressed is explicit.
+    #[serde(default)]
+    pub mention_only: bool,
+    #[serde(default = "yes")]
+    pub typing_indicator: bool,
+    #[serde(default = "yes")]
+    pub read_receipts: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Llm {
+    #[serde(default = "default_url")]
+    pub url: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_system")]
+    pub system: String,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default = "default_top_k")]
+    pub top_k: u32,
+    #[serde(default)]
+    pub min_p: f32,
+    /// User+assistant pairs kept per thread, oldest dropped first.
+    #[serde(default = "default_history_turns")]
+    pub history_turns: usize,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    /// Qwen3.5 and friends think by default; off is what you want for chat latency.
+    #[serde(default)]
+    pub enable_thinking: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_trigger() -> String {
+    "chai".into()
+}
+fn default_url() -> String {
+    "http://127.0.0.1:8080".into()
+}
+fn default_model() -> String {
+    "local".into()
+}
+fn default_system() -> String {
+    "You are Chaishire, a brief and useful assistant reached over Signal. \
+     Answer in at most a few sentences unless asked for more. Plain text only, no markdown."
+        .into()
+}
+fn default_max_tokens() -> u32 {
+    400
+}
+fn default_temperature() -> f32 {
+    0.7
+}
+fn default_top_p() -> f32 {
+    0.8
+}
+fn default_top_k() -> u32 {
+    20
+}
+fn default_history_turns() -> usize {
+    8
+}
+fn default_timeout() -> u64 {
+    180
+}
+fn default_log_dir() -> String {
+    "$HOME/.local/state/chaishire/log".into()
+}
+fn default_retention() -> i64 {
+    14
+}
+fn default_summary_chars() -> usize {
+    4000
+}
+fn default_results() -> usize {
+    5
+}
+fn default_search_timeout() -> u64 {
+    20
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut cfg: Config =
+            toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        cfg.signal.socket = expand(&cfg.signal.socket);
+        cfg.store.dir = expand(&cfg.store.dir);
+        if !cfg.search.url.is_empty() && !cfg.search.url.starts_with("http://") {
+            return Err("search.url must be plain http://: chaishire speaks no TLS".into());
+        }
+        if !cfg.signal.account.starts_with('+') {
+            return Err("signal.account must be E.164, e.g. +420123456789".into());
+        }
+        Ok(cfg)
+    }
+}
+
+/// Only the two forms a socket path actually needs.
+fn expand(path: &str) -> String {
+    let mut out = path.to_string();
+    for var in ["XDG_RUNTIME_DIR", "HOME"] {
+        if out.contains(&format!("${var}"))
+            && let Ok(v) = std::env::var(var)
+        {
+            out = out.replace(&format!("${var}"), &v);
+        }
+    }
+    if let Some(rest) = out.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        out = format!("{home}/{rest}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn socket_paths() {
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000") };
+        assert_eq!(
+            super::expand("$XDG_RUNTIME_DIR/signal-cli/socket"),
+            "/run/user/1000/signal-cli/socket"
+        );
+        assert_eq!(super::expand("/var/lib/x.sock"), "/var/lib/x.sock");
+    }
+}
