@@ -94,6 +94,14 @@ do more than any amount of instruction. They are sent as real turns before the
 thread, never trimmed as history, and they sit in the `--cache-reuse` prefix, so
 they cost prefill once rather than per message.
 
+Mind where they go: `[[llm.examples]]` must come after every plain key in
+`[llm]`, because TOML quietly makes anything that follows a block part of *that
+example*. `max_tokens` after an example block becomes a field of the example, the
+file still parses, and the bot refuses to start with `unknown field max_tokens,
+expected user or reply`. `deploy/fix-examples.py` repairs that by hoisting the
+stolen keys back and moving the blocks to the end, and `chaishire --check` is
+what catches it in the first place.
+
 `/summarize` and `/fact-check` see neither: they use `task_system` at
 `task_temperature`, with no examples, because a verdict wants the job done rather
 than a voice imitated.
@@ -305,6 +313,12 @@ built against a different glibc is a pointless thing to debug.
 ```sh
 deploy/setup.sh check
 ```
+
+`check` also runs `chaishire --check`, which parses the config and prints what it
+means (who it answers, which model, log scope, search and vision on or off)
+without touching Signal or the backend. Run it after every config edit: a
+misplaced key is valid TOML but a startup failure, so the alternative is reading
+the journal during a crash loop.
 
 - **signal-cli** 0.14.x, which needs **JRE 25+**. Either install a JRE and the
   signal-cli tarball into `/opt`, or take the GraalVM native build from the

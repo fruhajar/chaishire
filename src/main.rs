@@ -7,12 +7,14 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut path: Option<PathBuf> = None;
     let mut once = false;
+    let mut check = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-c" | "--config" => path = args.next().map(PathBuf::from),
             "--once" => once = true,
+            "--check" => check = true,
             "-h" | "--help" => {
-                println!("chaishire [--config PATH] [--once]");
+                println!("chaishire [--config PATH] [--once] [--check]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -23,6 +25,16 @@ fn main() -> ExitCode {
     }
     let path = path.unwrap_or_else(default_config_path);
 
+    if check {
+        return match describe(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     match run(&path, once) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -30,6 +42,50 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Parse the config and say what it means, without touching Signal or the
+/// model. Four config edits in one evening became crash loops before this
+/// existed, each one needing the journal to explain itself.
+fn describe(path: &std::path::Path) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    println!("config {} parses", path.display());
+    println!("  account      {}", cfg.signal.account);
+    println!("  socket       {}", cfg.signal.socket);
+    let addressed = if cfg.signal.mention_only {
+        "on @mention".to_string()
+    } else {
+        format!("on \"{}\"", cfg.signal.trigger)
+    };
+    println!(
+        "  answers      {}{}{}",
+        addressed,
+        if cfg.signal.allow_groups.is_empty() {
+            ", no groups".to_string()
+        } else {
+            format!(", groups {:?}", cfg.signal.allow_groups)
+        },
+        if cfg.signal.allow_dm.is_empty() {
+            ", no DMs".to_string()
+        } else {
+            format!(", {} DM sender(s)", cfg.signal.allow_dm.len())
+        }
+    );
+    println!("  model        {} at {}", cfg.llm.model, cfg.llm.url);
+    println!(
+        "  prompts      system {} chars, task {} chars, {} example(s)",
+        cfg.llm.system.len(),
+        cfg.llm.task_system.len(),
+        cfg.llm.examples.len()
+    );
+    println!(
+        "  log          {:?} in {} ({} day retention)",
+        cfg.store.scope, cfg.store.dir, cfg.store.retention_days
+    );
+    let off_or = |u: &str| if u.is_empty() { "off".to_string() } else { u.to_string() };
+    println!("  search       {}", off_or(&cfg.search.url));
+    println!("  vision       {}", off_or(&cfg.vision.url));
+    Ok(())
 }
 
 fn run(path: &std::path::Path, once: bool) -> Result<(), String> {

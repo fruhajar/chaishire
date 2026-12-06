@@ -43,6 +43,11 @@ cmd_check() {
     local env_acct toml_acct
     env_acct="$(sed -n 's/^SIGNAL_ACCOUNT=//p' "$CONF_DIR/env" 2>/dev/null | head -1)"
     toml_acct="$(sed -n 's/^account *= *"\?\([^"]*\)"\?/\1/p' "$CONF_DIR/chaishire.toml" 2>/dev/null | head -1)"
+    if [[ -x "$HOME/.local/bin/chaishire" && -f "$CONF_DIR/chaishire.toml" ]]; then
+        echo "config:"
+        "$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check ||
+            miss "the config does not parse, see above"
+    fi
     if [[ -n "$env_acct" && -n "$toml_acct" && "$env_acct" != "$toml_acct" ]]; then
         miss "account mismatch: env $env_acct vs toml $toml_acct (./setup.sh account $env_acct)"
     elif [[ -n "$env_acct" ]]; then
