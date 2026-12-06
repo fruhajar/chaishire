@@ -58,19 +58,26 @@ class Sampler(threading.Thread):
             self.temp.append(pkg_temp())
 
 
-def ask(url: str, prompt: str, max_tokens: int, system: str | None = None):
+def ask(
+    url: str,
+    prompt: str,
+    max_tokens: int,
+    system: str | None = None,
+    temp: float | None = None,
+):
     """One completion, with clocks sampled while it is in flight."""
     messages = [{"role": "user", "content": prompt}]
     if system:
         messages.insert(0, {"role": "system", "content": system})
-    body = json.dumps(
-        {
-            "model": "local",
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "stream": False,
-        }
-    ).encode()
+    payload = {
+        "model": "local",
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if temp is not None:
+        payload["temperature"] = temp
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
         data=body,

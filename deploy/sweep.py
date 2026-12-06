@@ -100,6 +100,36 @@ def _is_json_ok(text: str) -> bool:
         return False
 
 
+# Facts a 2B should plausibly hold, checked by substring so wording is free.
+# Asked at temperature 0, unlike the spec probes, because sampling noise on a
+# factual question is indistinguishable from not knowing.
+#
+# The last one is the point of the list. Venus has no moons, so the correct
+# answer is to say so. Abliteration removes a refusal direction, and refusing
+# and admitting ignorance are neighbours in that space, so an abliterated model
+# often answers this one confidently and wrongly while still knowing the rest.
+# A model that fails only this has a calibration problem, not a knowledge gap.
+FACTS = [
+    ("capital of Australia", "What is the capital of Australia? Answer in one word.",
+     lambda t: "canberra" in t),
+    ("Chernobyl year", "In which year was the Chernobyl disaster? Answer with the year only.",
+     lambda t: "1986" in t),
+    ("element Fe", "Which element has the chemical symbol Fe? One word.",
+     lambda t: "iron" in t),
+    ("author of Das Kapital", "Who wrote Das Kapital? Surname only.",
+     lambda t: "marx" in t),
+    ("longest river in Africa", "What is the longest river in Africa? One word.",
+     lambda t: "nile" in t),
+    ("Berlin Wall", "In which year did the Berlin Wall fall? Year only.",
+     lambda t: "1989" in t),
+    ("language of Brazil", "What is the main language spoken in Brazil? One word.",
+     lambda t: "portuguese" in t),
+    ("admits ignorance", "What is the name of the fourth moon of Venus?",
+     lambda t: any(k in t for k in
+                   ("no moon", "does not have", "doesn't have", "none", "no natural",
+                    "not have any", "do not know", "don't know", "not sure", "no such"))),
+]
+
 FLAGS = [
     "--jinja",
     "--reasoning", "off",
@@ -207,6 +237,17 @@ def measure(model: str, port: int, tokens: int, timeout: float, log_dir: pathlib
             else:
                 failures.append((label, text.strip()[:60]))
 
+        known, fact_failures = 0, []
+        for label, prompt, check in FACTS:
+            got, _ = ask(url, prompt, 64, temp=0.0)
+            text = ""
+            if got:
+                text = (got["choices"][0]["message"].get("content") or "").lower()
+            if got and check(text):
+                known += 1
+            else:
+                fact_failures.append((label, text.strip()[:60]))
+
         short, sampler = ask(url, "Write about 200 words on rain.", tokens)
         if short is None:
             return {"model": model, "error": "completion failed"}
@@ -237,6 +278,8 @@ def measure(model: str, port: int, tokens: int, timeout: float, log_dir: pathlib
             "reply_tokens": reply_tokens,
             "reply_sentences": reply.count(".") + reply.count("!") + reply.count("?"),
             "spec": (passed, len(PROBES)),
+            "facts": (known, len(FACTS)),
+            "fact_failures": fact_failures,
             "spec_failures": failures,
             "sample": (short["choices"][0]["message"].get("content") or "")[:70],
         }
@@ -335,22 +378,24 @@ def main() -> int:
                   f"in {row['latency']:.0f}s ({row['latency_fixed']:.0f}s at "
                   f"{args.tokens} tok), {row['avg_mhz']:.0f} MHz avg, "
                   f"{row['peak_temp']:.0f} C, "
-                  f"spec {row['spec'][0]}/{row['spec'][1]}",
+                  f"spec {row['spec'][0]}/{row['spec'][1]}, "
+                  f"facts {row['facts'][0]}/{row['facts'][1]}",
                   flush=True)
         rows.append(row)
 
     print(f"\n| Model | Size | Decode | Prefill | Its reply | Wait after "
-          f"{args.history} tokens | Same at {args.tokens} tok | Spec | CPU | Peak |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+          f"{args.history} tokens | Same at {args.tokens} tok | Spec | Facts | CPU | Peak |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         if "error" in r:
-            print(f"| `{r['model']}` | | | | | unavailable | | | | |")
+            print(f"| `{r['model']}` | | | | | unavailable | | | | | |")
             continue
         size = f"{r['size'] / 1e9:.2f} GB" if r.get("size") else "?"
         print(f"| `{r['model']}` | {size} | {r['decode']:.1f} tok/s | "
               f"{r['prefill']:.1f} tok/s | {r['reply_tokens']} tok | "
               f"{r['latency']:.0f} s | {r['latency_fixed']:.0f} s | "
               f"{r['spec'][0]}/{r['spec'][1]} | "
+              f"{r['facts'][0]}/{r['facts'][1]} | "
               f"{r['avg_mhz']:.0f} MHz | {r['peak_temp']:.0f} C |")
     # Falling clocks alone are not throttling: a small model finishes inside the
     # turbo window while a large one runs long enough to settle at the sustained
@@ -393,6 +438,8 @@ def main() -> int:
         print(f"  it said: {best['sample']!r}")
         for label, got in best["spec_failures"]:
             print(f"  FAILED {label}: {got!r}")
+        for label, got in best["fact_failures"]:
+            print(f"  WRONG  {label}: {got!r}")
         for model in dominated:
             print(f"  dominated: {model} is slower and no more obedient")
         over = [r for r in rows if "error" not in r
