@@ -3,14 +3,17 @@ Description=signal-cli daemon, JSON-RPC on a unix socket
 After=network-online.target
 Wants=network-online.target
 
+# No --ignore-attachments: with it the daemon lists an attachment in the envelope
+# and never fetches it, so the bot is told about a picture whose bytes do not
+# exist. chaishire deletes every attachment it is shown instead, so nothing
+# accumulates whether or not vision is on.
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/chaishire/env
 ExecStart=/usr/bin/env signal-cli -a ${SIGNAL_ACCOUNT} daemon \
     --socket %t/signal-cli/socket \
     --receive-mode=on-start \
-    --no-receive-stdout \
-    --ignore-attachments
+    --no-receive-stdout
 Restart=always
 RestartSec=5
 

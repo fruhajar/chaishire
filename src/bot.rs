@@ -22,6 +22,9 @@ pub struct Bot<'a> {
     /// Bounded: enough to debug a fresh mention_only setup, not enough to fill
     /// the journal from a busy group.
     declined_logged: std::cell::Cell<u32>,
+    /// Own account uuid, from config or asked of the daemon. Clients mention by
+    /// uuid, so without this every mention of the bot looks like somebody else.
+    uuid: String,
 }
 
 impl<'a> Bot<'a> {
@@ -47,7 +50,7 @@ impl<'a> Bot<'a> {
                 cfg.store.retention_days
             );
         }
-        Self {
+        let mut bot = Self {
             cfg,
             rpc,
             history: HashMap::new(),
@@ -55,7 +58,34 @@ impl<'a> Bot<'a> {
             store,
             offset_secs,
             declined_logged: std::cell::Cell::new(0),
+            uuid: cfg.signal.uuid.trim().to_string(),
+        };
+        if bot.uuid.is_empty() {
+            match bot.ask_own_uuid() {
+                Some(u) => println!("[chai] account uuid {u} (from listAccounts)"),
+                None => eprintln!(
+                    "[chai] could not learn this account's uuid; set signal.uuid or \
+                     mentions by uuid will not match"
+                ),
+            }
         }
+        bot
+    }
+
+    /// signal-cli knows it, so asking beats a config knob that is wrong by
+    /// default. `uuid` on older daemons, `aci` on newer ones.
+    fn ask_own_uuid(&mut self) -> Option<String> {
+        let accounts = self.rpc.call("listAccounts", Value::Null).ok()?;
+        let found = accounts.as_array()?.iter().find(|a| {
+            a.get("number").and_then(Value::as_str) == Some(self.cfg.signal.account.as_str())
+        })?;
+        let uuid = ["uuid", "aci"]
+            .iter()
+            .filter_map(|k| found.get(*k).and_then(Value::as_str))
+            .find(|s| !s.is_empty())?
+            .to_string();
+        self.uuid = uuid.clone();
+        Some(uuid)
     }
 
     pub fn run(&mut self) -> Result<(), String> {
@@ -89,11 +119,35 @@ impl<'a> Bot<'a> {
         if self.own_sent.contains(&inc.timestamp) {
             return Ok(());
         }
-        let Some(prompt) = self.accept(&inc) else {
-            return Ok(());
+        let accepted = self.accept(&inc);
+        let result = match &accepted {
+            Some(prompt) => {
+                println!("[chai] {:?} <- {}", inc.thread, truncate(prompt, 120));
+                self.answer(&inc, prompt)
+            }
+            None => Ok(()),
         };
-        println!("[chai] {:?} <- {}", inc.thread, truncate(&prompt, 120));
-        self.answer(&inc, &prompt)
+        // Whatever happened, do not leave other people's files on the disk.
+        self.sweep_attachments(&inc);
+        result
+    }
+
+    /// signal-cli downloads every attachment and keeps it. Anything the bot was
+    /// shown is deleted once it is done with it, read or not.
+    fn sweep_attachments(&self, inc: &Incoming) {
+        if !self.cfg.vision.delete_after || inc.attachments.is_empty() {
+            return;
+        }
+        let dir = std::path::Path::new(&self.cfg.vision.attachments_dir);
+        for a in &inc.attachments {
+            let path = dir.join(&a.id);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                // Already gone: the vision path deletes what it read.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("[chai] could not delete {}: {e}", path.display()),
+            }
+        }
     }
 
     /// None means stay quiet. Some(text) is the prompt with the trigger stripped.
@@ -193,8 +247,11 @@ impl<'a> Bot<'a> {
             }
             Ok(_) => std::fs::read(&path),
             Err(e) => {
-                eprintln!("[chai] attachment {}: {e}", first.id);
-                return Some("I was sent a picture but cannot find the file.".to_string());
+                eprintln!("[chai] attachment {}: {e}", path.display());
+                return Some(format!(
+                    "I was sent a picture but the file is not there. If the daemon runs \
+                     with --ignore-attachments it never downloads one ({e})."
+                ));
             }
         };
         let bytes = match bytes {
@@ -258,15 +315,15 @@ impl<'a> Bot<'a> {
             self.note_declined(&format!(
                 "mentions {:?} match neither account {} nor uuid {:?}; \
                  signal-cli listAccounts prints the uuid",
-                inc.mentions, self.cfg.signal.account, self.cfg.signal.uuid
+                inc.mentions, self.cfg.signal.account, self.uuid
             ));
         }
     }
 
     fn mentions_us(&self, inc: &Incoming) -> bool {
-        let s = &self.cfg.signal;
+        let account = &self.cfg.signal.account;
         inc.mentions.iter().any(|m| {
-            m == &s.account || (!s.uuid.is_empty() && m.eq_ignore_ascii_case(&s.uuid))
+            m == account || (!self.uuid.is_empty() && m.eq_ignore_ascii_case(&self.uuid))
         })
     }
 

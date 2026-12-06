@@ -142,11 +142,10 @@ colour, which the probe prints in full.
 
 Two details worth knowing. An attachment id is used as a file name, so ids that
 could escape the attachments directory are dropped rather than sanitised, with a
-test for the obvious attempts. And `delete_after` removes the file once it has
-been looked at, because signal-cli keeps every attachment it receives whether or
-not anything uses it, which is other people's pictures accumulating on disk for
-no reason. That applies only to files the bot read: anything it never looked at
-is still sitting in `~/.local/share/signal-cli/attachments`.
+test for the obvious attempts. And `delete_after` removes **every** attachment the bot is shown, read or not,
+because signal-cli downloads and keeps them all. Note the unit deliberately does
+not pass `--ignore-attachments`: with it, an envelope lists a picture whose bytes
+were never fetched, so the bot is told about a file that does not exist.
 
 ### The message log
 
@@ -534,8 +533,9 @@ A mention is the address, so the trigger word stops working in those groups, and
 `@Chaishire /news prague trams` is how a command is sent. Mentions arrive as a
 separate array with a U+FFFC placeholder in the body, which the bot strips before
 the model sees it. Clients vary in whether they identify the mentioned account by
-number or by UUID: if the log says a mention did not match, put the UUID from
-`signal-cli listAccounts` in `signal.uuid`.
+number or by UUID. The bot asks the daemon for its own UUID at startup, so this
+usually needs nothing; `signal.uuid` overrides it if that lookup fails, and the
+startup line says which happened.
 
 The other knob, for a bot whose number people DM directly, is
 `trigger_in_dm = false`. Prefer it over `trigger = ""`, which would also make the

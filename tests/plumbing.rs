@@ -76,15 +76,35 @@ fn fake_signal(
             let Ok(line) = line else { break };
             let req: Value = serde_json::from_str(&line).unwrap();
             let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("").to_string();
             tx.send(req).unwrap();
-            let res =
-                format!(r#"{{"jsonrpc":"2.0","result":{{"timestamp":1700000000999}},"id":{id}}}"#);
+            // listAccounts is asked once at startup to learn the bot's own uuid
+            let result = if method == "listAccounts" {
+                r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
+                    .to_string()
+            } else {
+                r#"{"timestamp":1700000000999}"#.to_string()
+            };
+            let res = format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#);
             if writer.write_all(format!("{res}\n").as_bytes()).is_err() {
                 break;
             }
         }
     });
     (path.to_string_lossy().into_owned(), rx, handle)
+}
+
+/// Nothing the bot says to a person. The startup listAccounts is not that, so
+/// "no traffic at all" is the wrong assertion once the bot asks for its uuid.
+fn assert_no_reply(requests: &mpsc::Receiver<Value>, why: &str) {
+    let mut spoke = Vec::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_millis(400)) {
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        if matches!(method.as_str(), "send" | "sendTyping" | "sendReceipt") {
+            spoke.push(method);
+        }
+    }
+    assert!(spoke.is_empty(), "{why}: {spoke:?}");
 }
 
 fn log_dir(name: &str) -> std::path::PathBuf {
@@ -221,12 +241,7 @@ fn ignores_unauthorised_dm() {
     let cfg = config("dm", &socket, &llm_url);
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run_once().unwrap();
-    assert!(
-        requests
-            .recv_timeout(std::time::Duration::from_millis(300))
-            .is_err(),
-        "a stranger's DM must not reach the model or produce traffic"
-    );
+    assert_no_reply(&requests, "a stranger's DM must not be answered");
 }
 
 /// One envelope shaped like a Note to Self message carrying `text`.
@@ -430,10 +445,7 @@ fn trigger_free_dms_are_still_allowlisted() {
         asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
         "an unlisted number must not reach the model even with no trigger"
     );
-    assert!(
-        requests.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
-        "and must produce no traffic at all"
-    );
+    assert_no_reply(&requests, "an unlisted number must not be answered");
     let _ = std::fs::remove_dir_all(log_dir("stranger"));
 }
 
@@ -510,10 +522,7 @@ fn group_answers_only_when_mentioned() {
         asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
         "with mention_only the trigger word must not work"
     );
-    assert!(
-        requests.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
-        "and the bot must stay silent"
-    );
+    assert_no_reply(&requests, "with mention_only the trigger word must not work");
     let _ = std::fs::remove_dir_all(log_dir("nomention"));
 }
 
@@ -550,7 +559,7 @@ fn a_mention_of_someone_else_is_ignored() {
         asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
         "somebody else being mentioned is not the bot being addressed"
     );
-    assert!(requests.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    assert_no_reply(&requests, "a mention of someone else is not an address");
     let _ = std::fs::remove_dir_all(log_dir("other"));
 }
 
@@ -622,7 +631,7 @@ fn empty_allow_groups_still_means_none() {
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run_once().unwrap();
     assert!(asked.recv_timeout(std::time::Duration::from_millis(300)).is_err());
-    assert!(requests.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    assert_no_reply(&requests, "an empty allow_groups admits nothing");
     let _ = std::fs::remove_dir_all(log_dir("noneg"));
 }
 
@@ -685,4 +694,48 @@ fn long_windows_are_chunked_and_reduced() {
     }
     assert!(reply.contains("parts"), "the reply states how many parts: {reply}");
     let _ = std::fs::remove_dir_all(log_dir("chunked"));
+}
+
+/// A mention by uuid alone, with signal.uuid unset: the bot asks the daemon.
+#[test]
+fn the_account_uuid_is_learned_from_the_daemon() {
+    let group = "Z3JvdXA=";
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420999888777",
+            "timestamp": 1700000011000i64,
+            "dataMessage": {
+                "timestamp": 1700000011000i64,
+                "message": "\u{FFFC} ping",
+                "groupInfo": {"groupId": group},
+                // no number, only the uuid the fake daemon reports for us
+                "mentions": [{"uuid": "11111111-2222-3333-4444-555555555555",
+                              "start": 0, "length": 1}]
+            }
+        }}
+    })
+    .to_string();
+    let (llm_url, asked, _llm) = fake_llm("pong");
+    let (socket, requests, _signal) = fake_signal("uuid", notification);
+    let cfg = config_extra(
+        "uuid",
+        &socket,
+        &llm_url,
+        &format!("allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false"),
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    assert!(
+        asked.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+        "a uuid-only mention should match once the uuid is learned"
+    );
+    let mut methods = Vec::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_millis(800)) {
+        methods.push(req["method"].as_str().unwrap_or("").to_string());
+    }
+    assert!(methods.contains(&"listAccounts".to_string()), "{methods:?}");
+    let _ = std::fs::remove_dir_all(log_dir("uuid"));
 }
