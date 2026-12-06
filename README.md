@@ -128,6 +128,18 @@ on the same four cores, so a photo is tens of seconds, and generation blocks the
 loop while it happens. Pictures over `max_bytes` are refused with a reason
 instead of queued, because there is no image library here to downscale with.
 
+Check the backend before blaming the bot:
+
+```sh
+python3 deploy/vision-probe.py          # --url http://127.0.0.1:8090 by default
+```
+
+It generates a red square, posts it, and prints whether the answer contains
+"red". The image is built in the script rather than pasted, because a base64
+data URL on a command line gets wrapped and corrupted, which looks exactly like
+a broken backend. A server with no projector answers with an error rather than a
+colour, which the probe prints in full.
+
 Two details worth knowing. An attachment id is used as a file name, so ids that
 could escape the attachments directory are dropped rather than sanitised, with a
 test for the obvious attempts. And `delete_after` removes the file once it has
