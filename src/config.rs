@@ -185,6 +185,9 @@ pub struct Signal {
 /// model copies a shown register far more reliably than it follows a described
 /// one, and with --cache-reuse these sit in the cached prefix, so they are paid
 /// for once rather than per message.
+///
+/// Keep them topic-free: the model cannot tell an example from a real earlier
+/// turn, so a subject mentioned here comes back later in an unrelated reply.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Example {

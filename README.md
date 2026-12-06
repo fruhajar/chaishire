@@ -104,7 +104,10 @@ Two knobs, and the second one does most of the work.
 it most, the rules: three sentences, plain text, and a short in-character line
 when the message is a gesture rather than a question.
 
-`[[llm.examples]]` is the part that actually lands. A model this small copies a
+`[[llm.examples]]` is the part that actually lands, and it has one trap: the
+model cannot tell an example from a real earlier turn. An example that mentions
+a bridge will get answered about that bridge later, to a message about something
+else. Demonstrate the shape, never a subject. A model this small copies a
 register it has been shown far more reliably than one it has been told about, so
 two or three demonstrations of the shape you want (a one-line answer to
 affection, a direct answer to a real question, a flat admission of not knowing)

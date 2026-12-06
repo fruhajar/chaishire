@@ -92,6 +92,11 @@ dry_multiplier = 0.0
 # a register it has seen far better than one it has been told about, and these
 # sit in the --cache-reuse prefix, so they are paid for once rather than per
 # message. Two or three are plenty: each one is context the thread does not get.
+#
+# Keep them free of topics. A model this small cannot tell an example from a
+# real earlier turn, so an example asking about a bridge gets answered about
+# that bridge later, to an unrelated message. Demonstrate the shape, not a
+# subject.
 [[llm.examples]]
 user = "*cuddles the cat*"
 reply = "Mrrp. You may keep doing that."
