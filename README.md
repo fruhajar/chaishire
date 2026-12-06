@@ -112,10 +112,21 @@ privacy the identifier is a bare UUID.
 
 ### Search
 
-`/news` and `/fact-check` need a SearXNG instance, configured in `[search]`. See
-`deploy/searxng.md`, including the two settings without which every query comes
-back 403. Left empty, both commands say they are unavailable, which is the
-default.
+`/news` and `/fact-check` need a SearXNG instance, configured in `[search]`.
+Left empty, both commands say they are unavailable, which is the default. See
+[deploy/searxng.md](deploy/searxng.md), including the two settings without which
+every query comes back 403.
+
+For an instance behind HTTPS, including someone else's, `search-proxy.service`
+terminates TLS on loopback, because chaishire refuses a non-`http://`
+`search.url` rather than carrying a TLS stack. Put the address in
+`SEARXNG_UPSTREAM` in `~/.config/chaishire/env`, where it stays out of shell
+history and process arguments, and point `search.url` at `http://127.0.0.1:8088`.
+With no upstream set the unit exits cleanly and stays stopped.
+
+Search is the only thing here that leaves the machine, and on a third-party
+instance the operator sees the query text and your address. `/news` topics and
+`/fact-check` claims go out; ordinary messages and `/summarize` never do.
 
 ## Hardware this targets
 

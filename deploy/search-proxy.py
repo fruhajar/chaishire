@@ -12,6 +12,7 @@ something else reaches the port. Bind it to loopback regardless.
 """
 
 import argparse
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -61,10 +62,21 @@ class Proxy(BaseHTTPRequestHandler):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--listen", default="127.0.0.1:8088")
-    ap.add_argument("--upstream", required=True, help="https://searx.example")
+    ap.add_argument(
+        "--listen", default=os.environ.get("SEARCH_PROXY_LISTEN", "127.0.0.1:8088")
+    )
+    ap.add_argument(
+        "--upstream",
+        default=os.environ.get("SEARXNG_UPSTREAM", ""),
+        help="https://searx.example, or SEARXNG_UPSTREAM",
+    )
     ap.add_argument("--timeout", type=float, default=20.0)
     args = ap.parse_args()
+    if not args.upstream:
+        # Exit 0, not a failure: a unit enabled before the upstream is known
+        # should sit idle rather than restart forever.
+        print("[search-proxy] no SEARXNG_UPSTREAM set, nothing to proxy", flush=True)
+        return 0
     if not args.upstream.startswith(("http://", "https://")):
         print("upstream must start with http:// or https://")
         return 2

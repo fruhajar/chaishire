@@ -79,6 +79,7 @@ cmd_install() {
 
     cargo build --release --manifest-path "$REPO/Cargo.toml"
     install -m755 "$REPO/target/release/chaishire" "$HOME/.local/bin/chaishire"
+    install -m755 "$HERE/search-proxy.py" "$HOME/.local/bin/chaishire-search-proxy"
 
     if [[ ! -f "$CONF_DIR/chaishire.toml" ]]; then
         sed "s|^account = .*|account = \"$acct\"|" "$REPO/chaishire.example.toml" > "$CONF_DIR/chaishire.toml"
@@ -95,14 +96,22 @@ cmd_install() {
         model="$(sed -n 's/^CHAI_MODEL=//p' "$CONF_DIR/env" | head -1)"
     fi
     model="${model:-unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M}"
+    # Same reason as the model: keep a value the user set rather than resetting it.
+    local upstream="${SEARXNG_UPSTREAM:-}"
+    if [[ -z "$upstream" && -f "$CONF_DIR/env" ]]; then
+        upstream="$(sed -n 's/^SEARXNG_UPSTREAM=//p' "$CONF_DIR/env" | head -1)"
+    fi
     cat > "$CONF_DIR/env" <<EOF
 SIGNAL_ACCOUNT=$acct
 CHAI_MODEL=$model
+# The SearXNG instance /news and /fact-check search, read by search-proxy.
+SEARXNG_UPSTREAM=$upstream
 EOF
     echo "model: $model"
     install -m644 "$HERE"/*.service "$UNIT_DIR/"
     systemctl --user daemon-reload
-    systemctl --user enable llama-server.service signal-cli.service chaishire.service
+    systemctl --user enable llama-server.service signal-cli.service chaishire.service \
+        search-proxy.service
     # enable --now would leave already-running units alone, which is how a
     # signal-cli daemon ends up still serving the previous SIGNAL_ACCOUNT while
     # everything else has moved on. Restart all three in dependency order.
@@ -128,7 +137,7 @@ cmd_units() {
 # Order matters, and getting it wrong looks like a bug: chaishire.service has
 # Wants=llama-server.service with Restart=always, so stopping llama-server while
 # the bot is running brings it straight back within RestartSec.
-SERVICES=(chaishire.service signal-cli.service llama-server.service)
+SERVICES=(chaishire.service signal-cli.service llama-server.service search-proxy.service)
 
 cmd_stop() {
     systemctl --user stop "${SERVICES[@]}"

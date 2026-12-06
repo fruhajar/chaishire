@@ -1,0 +1,18 @@
+[Unit]
+Description=Loopback TLS front for the SearXNG instance chaishire searches
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# SEARXNG_UPSTREAM lives here rather than on a command line, so the instance
+# address stays out of shell history and process arguments.
+EnvironmentFile=%h/.config/chaishire/env
+ExecStart=%h/.local/bin/chaishire-search-proxy
+# on-failure, not always: with no upstream configured the proxy exits 0 and
+# should stay stopped instead of looping.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
