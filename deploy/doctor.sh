@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Everything someone needs to diagnose this bot, in one paste.
+#
+# Prints no message contents and no search upstream: the first is other people's
+# conversations, the second is somebody's infrastructure.
+#
+#   ./deploy/doctor.sh
+set -uo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/chaishire"
+SOCKET="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/signal-cli/socket"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Not named `head`: that would shadow the command this script uses.
+section() { printf '\n== %s ==\n' "$1"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+section "versions"
+git -C "$(dirname "$HERE")" log --oneline -1 2>/dev/null || echo "not a git checkout"
+grep -m1 '^version' "$(dirname "$HERE")/Cargo.toml" 2>/dev/null
+for c in llama-server signal-cli python3 cargo; do
+    have "$c" && echo "$c: $("$c" --version 2>&1 | head -1)" || echo "$c: MISSING"
+done
+
+section "units"
+systemctl --user --no-pager --plain --lines=0 \
+    list-units 'chaishire*' 'llama*' 'signal-cli*' 'search-proxy*' 2>/dev/null |
+    grep -E 'service' || echo "no units"
+
+section "config"
+if [[ -x "$HOME/.local/bin/chaishire" ]]; then
+    "$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check
+else
+    echo "binary not installed"
+fi
+echo "sections: $(grep -c '^\[' "$CONF_DIR/chaishire.toml" 2>/dev/null) in $(grep -c '' "$CONF_DIR/chaishire.toml" 2>/dev/null) lines"
+grep -n '^\[' "$CONF_DIR/chaishire.toml" 2>/dev/null | tr '\n' ' '; echo
+
+section "env"
+if [[ -f "$CONF_DIR/env" ]]; then
+    # the search upstream is somebody else's address, so only its presence
+    sed -e 's|^\(SEARXNG_UPSTREAM=\).*|\1<set>|' -e 's|^\(SEARXNG_UPSTREAM=\)$|\1<empty>|' \
+        "$CONF_DIR/env"
+else
+    echo "no env file"
+fi
+
+section "backends"
+for port in 8080 8090 8088; do
+    code="$(curl -s -m 4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/health" 2>/dev/null)"
+    [[ "$code" == "000" || -z "$code" ]] && code="no answer"
+    ids="$(curl -s -m 4 "http://127.0.0.1:$port/v1/models" 2>/dev/null |
+        python3 -c 'import json,sys
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit("")
+rows = d.get("data") or d.get("models") or []
+print(", ".join(str(r.get("id") or r.get("name")) for r in rows[:4]), end="")
+print(f" (+{len(rows)-4} more)" if len(rows) > 4 else "", end="")' 2>/dev/null)"
+    printf '%s: health %s%s\n' "$port" "${code:-no answer}" "${ids:+, serving $ids}"
+done
+echo "multimodal in llama-vision's last start:"
+journalctl --user -u llama-vision --no-pager 2>/dev/null |
+    grep -i 'multimodal\|mmproj' | tail -2 || echo "  nothing logged"
+
+section "signal daemon"
+echo "socket: $([[ -S "$SOCKET" ]] && echo present || echo MISSING) $SOCKET"
+if [[ -S "$SOCKET" && -f "$HERE/rpc.py" ]]; then
+    timeout 10 python3 "$HERE/rpc.py" "$SOCKET" listGroups 2>&1 | tail -4
+fi
+# grep -v on this script's own name: a pattern that matches the command line
+# running it finds itself, which is confusing in a diagnostic.
+ps -eo pid,etime,cmd 2>/dev/null | grep -E 'llama-server|signal-cli' |
+    grep -vE 'grep|doctor\.sh' | cut -c1-100 || echo "no processes"
+
+section "storage"
+log_dir="$(sed -n 's/^dir = "\(.*\)"/\1/p' "$CONF_DIR/chaishire.toml" 2>/dev/null | head -1)"
+log_dir="${log_dir/\$HOME/$HOME}"
+echo "log dir: ${log_dir:-unset}"
+[[ -d "$log_dir" ]] && echo "  $(ls "$log_dir" | wc -l) day file(s), $(du -sh "$log_dir" 2>/dev/null | cut -f1)"
+att="$HOME/.local/share/signal-cli/attachments"
+echo "attachments: $([[ -d "$att" ]] && echo "$(ls "$att" 2>/dev/null | wc -l) file(s), $(du -sh "$att" 2>/dev/null | cut -f1)" || echo "no directory")"
+echo "free: $(df -h "$HOME" | awk 'NR==2{print $4" of "$2}'), mem: $(free -h | awk '/^Mem:/{print $7" available"}')"
+
+section "recent trouble"
+journalctl --user -u chaishire --since '2 hours ago' --no-pager 2>/dev/null |
+    grep -iE 'no reply|vision:|search:|llm:|error|could not|refus' | tail -12 ||
+    echo "nothing in the last two hours"
+
+section "load"
+uptime

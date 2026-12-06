@@ -597,7 +597,18 @@ Two hazards specific to a dedicated account:
 
 ## When it stays silent
 
-In order, because each step rules out a layer:
+Start with everything at once, which is usually enough to see the cause:
+
+```sh
+./deploy/doctor.sh
+```
+
+It prints versions, unit states, the parsed config, which backends answer and
+what they serve, whether the vision server logged a projector, the socket and
+group list, disk and memory, and the last couple of hours of declines and
+errors. It deliberately prints no message contents and not the search upstream.
+
+Otherwise, in order, because each step rules out a layer:
 
 1. **Is anything arriving?** `ls ~/.local/state/chaishire/log/`. A group message
    is appended before any accept decision, so a file there means messages reach
