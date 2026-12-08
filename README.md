@@ -3,8 +3,7 @@
 A Signal bot backed by a local model. The Cheshire Cat: everpresent, occasionally
 useless, grins a lot.
 
-A companion to [signal-bot-crawly](https://github.com/fruhajar/signal-bot-crawly),
-by the same author, built for the opposite end of the hardware. Crawly is the
+A companion to built for the opposite end of the hardware. Crawly is the
 full assistant: a 20B behind Open WebUI with an agent loop, tools and image
 generation. Chaishire is the helper: one small model on four laptop cores,
 answering when named and going quiet again, where the design problem is what
