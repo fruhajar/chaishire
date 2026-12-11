@@ -738,12 +738,18 @@ Verified against the real thing as of 2026-12-06: signal-cli delivery, a real
 model, real Signal messages in a group and a DM. What is still unverified is
 SearXNG, so `/news` and `/fact-check` have never run against a live instance.
 
-## The seam for iteration 2
+## Where it goes next
 
-`llm.rs` is the only file that knows where inference happens, and it takes a URL.
-Pointing the phone's front model at a local llama-server and giving it one tool
-that calls this laptop's endpoint needs a routing decision in `bot.rs` and a second
-`[llm]` block. Nothing else moves.
+[docs/roadmap.md](docs/roadmap.md) holds the plan: finishing the monitoring loop,
+settling the vision model with numbers, personas compacted out of the group logs,
+sharing modules with signal-bot-crawly, and a coding harness with the local model
+as its front and figorch as the gate. It opens with the five things a change is
+not allowed to break.
+
+The seam for iteration 2 is still open: `llm.rs` is the only file that knows where
+inference happens, and it takes a URL. Pointing the phone's front model at a local
+llama-server and giving it one tool that calls this laptop's endpoint needs a
+routing decision in `bot.rs` and a second `[llm]` block. Nothing else moves.
 
 ## Licence
 
