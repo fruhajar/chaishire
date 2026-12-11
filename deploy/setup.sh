@@ -8,6 +8,7 @@
 #   ./setup.sh start    start all three again
 #   ./setup.sh units    reinstall the unit files after editing them
 #   ./setup.sh model    show CHAI_MODEL, or set it and reload the backend
+#   ./setup.sh vision   same for the picture server, with an optional projector
 #   ./setup.sh account  set the Signal number in both places that hold it
 #   ./setup.sh update   fetch, discard local build churn, reinstall
 set -euo pipefail
@@ -134,6 +135,11 @@ EOF
     systemctl --user daemon-reload
     systemctl --user enable llama-server.service signal-cli.service chaishire.service \
         search-proxy.service
+    if [[ -n "$vision" ]]; then
+        systemctl --user enable llama-vision.service
+    else
+        systemctl --user disable llama-vision.service >/dev/null 2>&1 || true
+    fi
     # enable --now would leave already-running units alone, which is how a
     # signal-cli daemon ends up still serving the previous SIGNAL_ACCOUNT while
     # everything else has moved on. Restart all three in dependency order.
@@ -190,6 +196,13 @@ cmd_units() {
 # Wants=llama-server.service with Restart=always, so stopping llama-server while
 # the bot is running brings it straight back within RestartSec.
 SERVICES=(chaishire.service signal-cli.service llama-server.service search-proxy.service)
+# Vision is optional, and an empty CHAI_VISION_MODEL makes its unit exit, which
+# Restart=always turns into a crash loop. So it joins the set only once it has a
+# model. Leaving it out is also why stop used to report the picture server as an
+# unsupervised stray.
+if grep -qs '^CHAI_VISION_MODEL=..*' "$CONF_DIR/env"; then
+    SERVICES+=(llama-vision.service)
+fi
 
 cmd_stop() {
     systemctl --user stop "${SERVICES[@]}"
@@ -237,23 +250,22 @@ cmd_account() {
     cmd_start
 }
 
-cmd_model() {
-    local want="${1:-}"
-    if [[ -z "$want" ]]; then
-        grep -m1 '^CHAI_MODEL=' "$CONF_DIR/env" 2>/dev/null || echo "no CHAI_MODEL set"
-        return 0
-    fi
-    [[ -f "$CONF_DIR/env" ]] || { echo "no $CONF_DIR/env, run install first" >&2; return 1; }
-    if grep -q '^CHAI_MODEL=' "$CONF_DIR/env"; then
-        sed -i "s|^CHAI_MODEL=.*|CHAI_MODEL=$want|" "$CONF_DIR/env"
+# Rewrites one key in place rather than appending, because a second
+# KEY= line further down wins and the first one is what everything greps for.
+set_env() {
+    local key="$1" val="$2"
+    if grep -q "^$key=" "$CONF_DIR/env"; then
+        sed -i "s|^$key=.*|$key=$val|" "$CONF_DIR/env"
     else
-        printf 'CHAI_MODEL=%s\n' "$want" >> "$CONF_DIR/env"
+        printf '%s=%s\n' "$key" "$val" >> "$CONF_DIR/env"
     fi
-    systemctl --user restart llama-server.service
-    # An uncached repo downloads the weights first, so allow minutes, not seconds.
-    local id
+}
+
+# An uncached repo downloads the weights first, so allow minutes, not seconds.
+wait_model() {
+    local port="$1" id
     for _ in $(seq 1 90); do
-        id=$(curl -s --max-time 2 http://127.0.0.1:8080/v1/models |
+        id=$(curl -s --max-time 2 "http://127.0.0.1:$port/v1/models" |
              sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
         if [[ -n "$id" ]]; then
             echo "serving $id"
@@ -261,8 +273,44 @@ cmd_model() {
         fi
         sleep 2
     done
-    echo "llama-server did not answer in 3 minutes: journalctl --user -fu llama-server" >&2
+    echo "nothing on $port after 3 minutes: journalctl --user -fu llama-server -u llama-vision" >&2
     return 1
+}
+
+cmd_model() {
+    local want="${1:-}"
+    if [[ -z "$want" ]]; then
+        grep -m1 '^CHAI_MODEL=' "$CONF_DIR/env" 2>/dev/null || echo "no CHAI_MODEL set"
+        return 0
+    fi
+    [[ -f "$CONF_DIR/env" ]] || { echo "no $CONF_DIR/env, run install first" >&2; return 1; }
+    set_env CHAI_MODEL "$want"
+    systemctl --user restart llama-server.service
+    wait_model 8080
+}
+
+# The projector is a second argument because a repo that ships its own needs
+# none, and a stale path silently overrides the one in the repo. "-" clears it.
+cmd_vision() {
+    local want="${1:-}" proj="${2-}"
+    if [[ -z "$want" ]]; then
+        grep -m1 '^CHAI_VISION_MODEL=' "$CONF_DIR/env" 2>/dev/null || echo "no CHAI_VISION_MODEL set"
+        grep -m1 '^CHAI_VISION_MMPROJ=' "$CONF_DIR/env" 2>/dev/null || true
+        return 0
+    fi
+    [[ -f "$CONF_DIR/env" ]] || { echo "no $CONF_DIR/env, run install first" >&2; return 1; }
+    [[ "$proj" == "-" ]] && proj=""
+    if [[ -n "$proj" && ! -f "$proj" ]]; then
+        echo "no projector file at $proj" >&2
+        return 1
+    fi
+    set_env CHAI_VISION_MODEL "$want"
+    # Only when the caller said something about it, so swapping the model alone
+    # keeps the pairing that was already working.
+    [[ $# -ge 2 ]] && set_env CHAI_VISION_MMPROJ "$proj"
+    systemctl --user enable llama-vision.service >/dev/null 2>&1 || true
+    systemctl --user restart llama-vision.service
+    wait_model 8090
 }
 
 case "${1:-check}" in
@@ -275,6 +323,7 @@ case "${1:-check}" in
     units)   cmd_units ;;
     update)  cmd_update ;;
     model)   cmd_model "${2:-}" ;;
+    vision)  shift || true; cmd_vision "$@" ;;
     account) cmd_account "${2:-}" ;;
-    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|model [REPO:QUANT]|account [+E164]}" >&2; exit 2 ;;
+    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|model [REPO:QUANT]|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
 esac

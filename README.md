@@ -154,6 +154,11 @@ passes it through, and the projector should still map into an abliterated model
 since that edit does not change the architecture. Unverified, so check the
 descriptions stay sane rather than assuming.
 
+Swap either part with `deploy/setup.sh vision REPO:QUANT [MMPROJ]`, which writes
+the env file and restarts only the picture server. With no arguments it prints
+what is set. A second argument of `-` clears the projector, which is what a repo
+that ships its own needs; leaving it off keeps the pairing already in place.
+
 Expect it to be slow. Image tokens dominate the context and the projector runs
 on the same four cores, so a photo is tens of seconds, and generation blocks the
 loop while it happens. Pictures over `max_bytes` are refused with a reason
