@@ -163,3 +163,16 @@ attachments_dir = "$HOME/.local/share/signal-cli/attachments"
 # signal-cli keeps every attachment it receives; this deletes the ones the bot
 # actually looked at.
 delete_after = true
+
+[metrics]
+# Prometheus text format on /metrics, and /healthz for a liveness probe.
+# Empty, the default, opens no port at all. Counters only: message counts,
+# command counts, token counts and backend decode rate. No message text, no
+# sender ids and no group names reach this endpoint, which is why it can be
+# scraped by another machine at all.
+#
+# 127.0.0.1:9099 is reachable only through an ssh tunnel. A tailscale address
+# (tailscale ip -4) exposes it to that tailnet and nothing else, which is the
+# setup worth having. 0.0.0.0 publishes it to the whole wifi, so only behind a
+# firewall rule you wrote on purpose.
+listen = ""

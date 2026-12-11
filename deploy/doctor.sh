@@ -90,6 +90,22 @@ att="$HOME/.local/share/signal-cli/attachments"
 echo "attachments: $([[ -d "$att" ]] && echo "$(ls "$att" 2>/dev/null | wc -l) file(s), $(du -sh "$att" 2>/dev/null | cut -f1)" || echo "no directory")"
 echo "free: $(df -h "$HOME" | awk 'NR==2{print $4" of "$2}'), mem: $(free -h | awk '/^Mem:/{print $7" available"}')"
 
+section "metrics"
+# The listen address comes from the parsed config for the same reason as the log
+# directory: [metrics] is optional and absent means off, not missing.
+listen="$("$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check 2>/dev/null |
+    sed -n 's/^  metrics  *//p' | head -1)"
+echo "chaishire: ${listen:-unknown}"
+if [[ -n "$listen" && "$listen" != "off" ]]; then
+    curl -s --max-time 3 "http://$listen/metrics" |
+        grep -E '^chai_(llm_tokens_total|llm_tokens_per_second|messages_total|queue|cpu)' ||
+        echo "  endpoint not answering"
+fi
+for port in 8080 8090; do
+    n=$(curl -s --max-time 3 "http://127.0.0.1:$port/metrics" | grep -c '^llama' || true)
+    echo "llama $port: ${n:-0} series$([[ "${n:-0}" == 0 ]] && echo " (needs --metrics)")"
+done
+
 section "recent trouble"
 journalctl --user -u chaishire --since '2 hours ago' --no-pager 2>/dev/null |
     grep -iE 'no reply|vision:|search:|llm:|error|could not|refus' | tail -12 ||

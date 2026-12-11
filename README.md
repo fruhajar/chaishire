@@ -689,12 +689,36 @@ deleted in Signal from one they did not.
   seconds to create it and losing that race used to mean minutes of crash
   looping.
 
+## Monitoring
+
+Off by default. One line in the config opens a Prometheus endpoint carrying token
+counts, decode rate, queue depth, which accept rule is declining what, and three
+cheap host gauges:
+
+```toml
+[metrics]
+listen = "127.0.0.1:9099"
+```
+
+Label values are `&'static str` in the source, which is the privacy boundary and
+not a convention: message text, sender ids and group names are never static
+strings, so none of them can reach a counter. `docs/monitoring.md` has the metric
+list, the three choices of listen address, the scrape config and the queries.
+
 ## Tests
 
 ```sh
-cargo test      # 49 tests
+cargo test      # 74 tests
 cargo clippy --all-targets
+cargo fmt --all --check
 ```
+
+`.github/workflows/ci.yml` runs those three on every push and pull request, plus
+`chaishire --check` against the shipped `chaishire.example.toml`, `shellcheck` and
+`bash -n` over `deploy/*.sh` and a byte-compile of `deploy/*.py`. The config check
+is there because four config edits in one evening became crash loops, and the
+shipped example was itself broken once; parsing it in CI is the cheapest test in
+the repo.
 
 `tests/plumbing.rs` runs the real transports against fakes: a unix-socket server
 speaking signal-cli's JSON-RPC and a TCP server speaking the OpenAI chat API. It

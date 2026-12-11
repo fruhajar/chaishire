@@ -1,10 +1,12 @@
 use crate::config::{Example, Llm as LlmCfg, Vision as VisionCfg};
 use crate::http::post_json;
+use crate::metrics::Metrics;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Llm<'a> {
     cfg: &'a LlmCfg,
+    metrics: Option<&'a Metrics>,
 }
 
 #[derive(Debug, Clone)]
@@ -15,7 +17,12 @@ pub struct Turn {
 
 impl<'a> Llm<'a> {
     pub fn new(cfg: &'a LlmCfg) -> Self {
-        Self { cfg }
+        Self { cfg, metrics: None }
+    }
+
+    pub fn with_metrics(mut self, metrics: &'a Metrics) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Returns the served model id, so a misconfigured port fails at startup
@@ -41,11 +48,19 @@ impl<'a> Llm<'a> {
             &[],
             user,
             Some(self.cfg.task_temperature),
+            "task",
         )
     }
 
     pub fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
-        self.complete(&self.cfg.system, &self.cfg.examples, history, user, None)
+        self.complete(
+            &self.cfg.system,
+            &self.cfg.examples,
+            history,
+            user,
+            None,
+            "chat",
+        )
     }
 
     fn complete(
@@ -55,6 +70,7 @@ impl<'a> Llm<'a> {
         history: &[Turn],
         user: &str,
         temperature: Option<f32>,
+        kind: &'static str,
     ) -> Result<String, String> {
         let messages = messages(system, examples, history, user);
 
@@ -83,12 +99,15 @@ impl<'a> Llm<'a> {
             req["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
 
+        let began = Instant::now();
         let body = post_json(
             &format!("{}/v1/chat/completions", self.cfg.url),
             &serde_json::to_string(&req).map_err(|e| e.to_string())?,
             Duration::from_secs(self.cfg.timeout_secs),
-        )?;
+        )
+        .inspect_err(|_| count_failure(self.metrics, kind))?;
         let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
+        record(self.metrics, kind, &v, began.elapsed().as_secs_f64());
         let text = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| format!("no content in reply: {}", &body[..body.len().min(300)]))?;
@@ -100,15 +119,41 @@ impl<'a> Llm<'a> {
     }
 }
 
+/// Token counts come from the backend rather than being guessed here: llama.cpp
+/// reports what it actually prefilled, which is the number that explains a slow
+/// reply. `timings` is llama.cpp's own addition to the OpenAI shape, so a
+/// different backend simply leaves the rate gauge alone.
+fn record(metrics: Option<&Metrics>, kind: &'static str, v: &Value, secs: f64) {
+    let Some(m) = metrics else { return };
+    m.incr("chai_llm_requests_total", &[("kind", kind)]);
+    m.add("chai_llm_seconds_total", &[("kind", kind)], secs);
+    for (field, direction) in [
+        ("prompt_tokens", "prompt"),
+        ("completion_tokens", "completion"),
+    ] {
+        if let Some(n) = v["usage"][field].as_f64() {
+            m.add(
+                "chai_llm_tokens_total",
+                &[("kind", kind), ("direction", direction)],
+                n,
+            );
+        }
+    }
+    if let Some(tps) = v["timings"]["predicted_per_second"].as_f64() {
+        m.set("chai_llm_tokens_per_second", &[("kind", kind)], tps);
+    }
+}
+
+fn count_failure(metrics: Option<&Metrics>, kind: &'static str) {
+    if let Some(m) = metrics {
+        m.incr("chai_errors_total", &[("stage", kind)]);
+    }
+}
+
 /// System prompt, then the demonstrations, then the thread, then the question.
 /// Examples go before history so the oldest thing the model sees is the register
 /// it should copy, and so trimming history never drops them.
-pub fn messages(
-    system: &str,
-    examples: &[Example],
-    history: &[Turn],
-    user: &str,
-) -> Vec<Value> {
+pub fn messages(system: &str, examples: &[Example], history: &[Turn], user: &str) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     for e in examples {
         out.push(json!({"role": "user", "content": e.user}));
@@ -143,11 +188,17 @@ pub fn strip_thinking(text: &str) -> String {
 /// the config comment.
 pub struct Vision<'a> {
     cfg: &'a VisionCfg,
+    metrics: Option<&'a Metrics>,
 }
 
 impl<'a> Vision<'a> {
     pub fn new(cfg: &'a VisionCfg) -> Self {
-        Self { cfg }
+        Self { cfg, metrics: None }
+    }
+
+    pub fn with_metrics(mut self, metrics: &'a Metrics) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn enabled(&self) -> bool {
@@ -163,7 +214,11 @@ impl<'a> Vision<'a> {
         )?;
         let v: Value = serde_json::from_str(body.trim()).map_err(|e| e.to_string())?;
         // Newer builds answer with both shapes; take whichever is there.
-        for id in [&v["data"][0]["id"], &v["models"][0]["name"], &v["models"][0]["model"]] {
+        for id in [
+            &v["data"][0]["id"],
+            &v["models"][0]["name"],
+            &v["models"][0]["model"],
+        ] {
             if let Some(s) = id.as_str().filter(|s| !s.is_empty()) {
                 return Ok(s.to_string());
             }
@@ -199,12 +254,15 @@ impl<'a> Vision<'a> {
             "temperature": 0.2,
             "stream": false,
         });
+        let began = Instant::now();
         let body = post_json(
             &format!("{}/v1/chat/completions", self.cfg.url.trim_end_matches('/')),
             &serde_json::to_string(&req).map_err(|e| e.to_string())?,
             Duration::from_secs(self.cfg.timeout_secs),
-        )?;
+        )
+        .inspect_err(|_| count_failure(self.metrics, "vision"))?;
         let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
+        record(self.metrics, "vision", &v, began.elapsed().as_secs_f64());
         let out = strip_thinking(
             v["choices"][0]["message"]["content"]
                 .as_str()
@@ -224,14 +282,34 @@ mod tests {
     #[test]
     fn examples_come_before_history_as_real_turns() {
         let ex = [
-            Example { user: "*cuddles*".into(), reply: "Mrrp. Warm.".into() },
-            Example { user: "what is 2+2".into(), reply: "Four.".into() },
+            Example {
+                user: "*cuddles*".into(),
+                reply: "Mrrp. Warm.".into(),
+            },
+            Example {
+                user: "what is 2+2".into(),
+                reply: "Four.".into(),
+            },
         ];
-        let history = [Turn { role: "user", content: "earlier".into() }];
+        let history = [Turn {
+            role: "user",
+            content: "earlier".into(),
+        }];
         let m = messages("be a cat", &ex, &history, "now");
 
         let roles: Vec<&str> = m.iter().map(|v| v["role"].as_str().unwrap()).collect();
-        assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "user", "user"]);
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+                "user"
+            ]
+        );
         assert_eq!(m[1]["content"], "*cuddles*");
         assert_eq!(m[2]["content"], "Mrrp. Warm.");
         // history after the demonstrations, the live question last

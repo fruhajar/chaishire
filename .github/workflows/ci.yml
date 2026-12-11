@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-version in Cargo.toml is the floor, and let-chains need it. The
+      # runner's stable is newer; pinning here would only hide a real break.
+      - name: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        # Denied here rather than in RUSTFLAGS, which would also fail on a
+        # dependency's warnings and make an upstream release break this repo.
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --all-targets
+
+      # Four config edits became crash loops before --check existed, and the
+      # shipped example was itself broken once. Parsing it here is the cheapest
+      # test in the repo: a stray key under the wrong section fails the build.
+      - name: the shipped example config parses
+        run: |
+          cargo build
+          ./target/debug/chaishire --check --config chaishire.example.toml
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The laptop runs these, and a syntax error in one is found at 2 a.m.
+      # otherwise. No execution: they talk to signal-cli and a model.
+      - name: shell syntax
+        run: |
+          for f in deploy/*.sh; do bash -n "$f"; done
+
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning deploy/*.sh
+
+      - name: python syntax
+        run: python3 -m compileall -q deploy

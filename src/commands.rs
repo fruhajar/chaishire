@@ -16,11 +16,31 @@ pub struct Spec {
 /// Single source of truth: /usage is generated from this, so a command cannot
 /// be added without documenting itself.
 pub const COMMANDS: &[Spec] = &[
-    Spec { name: "usage", args: "", help: "this list" },
-    Spec { name: "introduce", args: "", help: "name, model and host" },
-    Spec { name: "joke", args: "[topic]", help: "one joke, local model" },
-    Spec { name: "pun", args: "[topic]", help: "one pun, local model" },
-    Spec { name: "news", args: "<topic>", help: "recent headlines, from search" },
+    Spec {
+        name: "usage",
+        args: "",
+        help: "this list",
+    },
+    Spec {
+        name: "introduce",
+        args: "",
+        help: "name, model and host",
+    },
+    Spec {
+        name: "joke",
+        args: "[topic]",
+        help: "one joke, local model",
+    },
+    Spec {
+        name: "pun",
+        args: "[topic]",
+        help: "one pun, local model",
+    },
+    Spec {
+        name: "news",
+        args: "<topic>",
+        help: "recent headlines, from search",
+    },
     Spec {
         name: "fact-check",
         args: "<claim>",
@@ -36,12 +56,30 @@ pub const COMMANDS: &[Spec] = &[
         args: "[minutes]",
         help: "answer this thread without being named, for a while",
     },
-    Spec { name: "shut", args: "", help: "stop staying, go back to being summoned" },
-    Spec { name: "reset", args: "", help: "forget this thread's memory" },
-    Spec { name: "status", args: "", help: "backend, model and log health" },
+    Spec {
+        name: "shut",
+        args: "",
+        help: "stop staying, go back to being summoned",
+    },
+    Spec {
+        name: "reset",
+        args: "",
+        help: "forget this thread's memory",
+    },
+    Spec {
+        name: "status",
+        args: "",
+        help: "backend, model and log health",
+    },
 ];
 
 /// "/news prague trams" into ("news", "prague trams"). Accepts ! as well, so
+/// The static name from COMMANDS, for anything that must not be handed a
+/// string from a message. None for a word that is not a command.
+pub fn canonical(name: &str) -> Option<&'static str> {
+    COMMANDS.iter().find(|s| s.name == name).map(|s| s.name)
+}
+
 /// the older !help and !reset keep working, and maps a few aliases.
 pub fn split(text: &str) -> Option<(String, String)> {
     let t = text.trim();
@@ -244,9 +282,7 @@ pub fn joke_prompt(topic: &str) -> String {
     if topic.is_empty() {
         "Tell one short joke. Just the joke, no preamble, no explanation.".to_string()
     } else {
-        format!(
-            "Tell one short joke about {topic}. Just the joke, no preamble, no explanation."
-        )
+        format!("Tell one short joke about {topic}. Just the joke, no preamble, no explanation.")
     }
 }
 
@@ -257,7 +293,11 @@ pub fn stay_minutes(args: &str, default: i64, max: i64) -> i64 {
     let asked = args
         .split_whitespace()
         .next()
-        .and_then(|w| w.trim_end_matches(|c: char| c.is_alphabetic()).parse::<i64>().ok())
+        .and_then(|w| {
+            w.trim_end_matches(|c: char| c.is_alphabetic())
+                .parse::<i64>()
+                .ok()
+        })
         .filter(|m| *m > 0)
         .unwrap_or(default);
     asked.min(max).max(1)
@@ -338,12 +378,24 @@ mod tests {
 
     #[test]
     fn splitting() {
-        assert_eq!(split("/news prague trams").unwrap(), ("news".into(), "prague trams".into()));
+        assert_eq!(
+            split("/news prague trams").unwrap(),
+            ("news".into(), "prague trams".into())
+        );
         assert_eq!(split("  /JOKE  ").unwrap(), ("joke".into(), "".into()));
         assert_eq!(split("!help").unwrap(), ("usage".into(), "".into()));
-        assert_eq!(split("/summarise 6h").unwrap(), ("summarize".into(), "6h".into()));
-        assert_eq!(split("/fact_check the sky is green").unwrap().0, "fact-check");
-        assert_eq!(split("/nonsense x").unwrap(), ("nonsense".into(), "x".into()));
+        assert_eq!(
+            split("/summarise 6h").unwrap(),
+            ("summarize".into(), "6h".into())
+        );
+        assert_eq!(
+            split("/fact_check the sky is green").unwrap().0,
+            "fact-check"
+        );
+        assert_eq!(
+            split("/nonsense x").unwrap(),
+            ("nonsense".into(), "x".into())
+        );
         // not a command: ordinary chat must stay ordinary chat
         assert!(split("what is 2+2").is_none());
         assert!(split("3/4 of it").is_none());
@@ -359,7 +411,11 @@ mod tests {
         assert_eq!(stay_minutes("0", 10, 30), 10, "zero reads as unspecified");
         assert_eq!(stay_minutes("-5", 10, 30), 10);
         assert_eq!(stay_minutes("a while", 10, 30), 10);
-        assert_eq!(stay_minutes("", 10, 0), 1, "a zero ceiling is handled by the caller");
+        assert_eq!(
+            stay_minutes("", 10, 0),
+            1,
+            "a zero ceiling is handled by the caller"
+        );
         assert_eq!(split("/listen 5").unwrap(), ("stay".into(), "5".into()));
         assert_eq!(split("/hush").unwrap().0, "shut");
     }
@@ -371,7 +427,10 @@ mod tests {
         assert!(p.contains("two things") || p.contains("sound alike"));
         assert_ne!(p, joke_prompt("cats"));
         assert!(!pun_prompt("").contains("about"));
-        assert_eq!(split("/wordplay trams").unwrap(), ("pun".into(), "trams".into()));
+        assert_eq!(
+            split("/wordplay trams").unwrap(),
+            ("pun".into(), "trams".into())
+        );
         assert_eq!(split("/pun").unwrap(), ("pun".into(), "".into()));
     }
 
@@ -379,7 +438,11 @@ mod tests {
     fn usage_lists_every_command() {
         let u = usage("chai");
         for c in COMMANDS {
-            assert!(u.contains(&format!("/{}", c.name)), "{} missing from /usage", c.name);
+            assert!(
+                u.contains(&format!("/{}", c.name)),
+                "{} missing from /usage",
+                c.name
+            );
         }
         assert!(usage("").starts_with("chaishire commands:"));
     }
@@ -393,7 +456,10 @@ mod tests {
         assert_eq!(display_name("abc", None, &names), "abc");
         // config beats what Signal sent, which beats the bare identifier
         assert_eq!(display_name("+420111222333", Some("J."), &names), "Jerry");
-        assert_eq!(display_name("9f1c2d3e-4a5b", Some("Jerry"), &names), "Jerry");
+        assert_eq!(
+            display_name("9f1c2d3e-4a5b", Some("Jerry"), &names),
+            "Jerry"
+        );
         assert_eq!(display_name("9f1c2d3e-4a5b", Some("  "), &names), "…4a5b");
     }
 
@@ -472,17 +538,29 @@ mod tests {
         assert!(reduce.contains("Part 1: first half"));
         assert!(reduce.contains("Part 2: second half"));
         assert!(reduce.contains("Keep the order"));
-        assert!(!reduce.contains("---"), "the reduce pass sees summaries, not transcript");
+        assert!(
+            !reduce.contains("---"),
+            "the reduce pass sees summaries, not transcript"
+        );
     }
 
     #[test]
     fn news_is_verbatim() {
-        let hits = [hit("Trams delayed", Some("2026-12-04T08:00:00")), hit("New line opens", None)];
+        let hits = [
+            hit("Trams delayed", Some("2026-12-04T08:00:00")),
+            hit("New line opens", None),
+        ];
         let d = news_digest("prague trams", &hits);
-        assert!(d.contains("1. Trams delayed (duckduckgo, 2026-12-04)"), "{d}");
+        assert!(
+            d.contains("1. Trams delayed (duckduckgo, 2026-12-04)"),
+            "{d}"
+        );
         assert!(d.contains("2. New line opens (duckduckgo)"), "{d}");
         assert!(d.contains("http://example/Trams delayed"));
-        assert_eq!(news_digest("nothing", &[]), "nothing came back for \"nothing\"");
+        assert_eq!(
+            news_digest("nothing", &[]),
+            "nothing came back for \"nothing\""
+        );
     }
 
     #[test]
@@ -501,7 +579,12 @@ mod tests {
 
     #[test]
     fn introduce_states_what_it_runs() {
-        let s = introduce(Some("qwen3.5-0.8b"), "http://127.0.0.1:8080", "laptop", false);
+        let s = introduce(
+            Some("qwen3.5-0.8b"),
+            "http://127.0.0.1:8080",
+            "laptop",
+            false,
+        );
         assert!(s.contains("qwen3.5-0.8b") && s.contains("laptop"));
         assert!(s.contains("nothing at all"));
         assert!(introduce(None, "u", "h", true).contains("backend not answering"));
@@ -586,7 +669,13 @@ mod ping_tests {
     fn resolves_known_names_only() {
         let (text, pings) = resolve_pings("@Jerry look at this", &names(), 2);
         assert_eq!(text, "\u{FFFC} look at this");
-        assert_eq!(pings, vec![Ping { id: "uuid-jerry".into(), start: 0 }]);
+        assert_eq!(
+            pings,
+            vec![Ping {
+                id: "uuid-jerry".into(),
+                start: 0
+            }]
+        );
 
         // a stranger's name is left as plain text, not turned into a ping
         let (text, pings) = resolve_pings("@Mallory hello", &names(), 2);
@@ -609,7 +698,11 @@ mod ping_tests {
     #[test]
     fn the_cap_holds() {
         let (text, pings) = resolve_pings("@Jerry @Alice @Jerry", &names(), 1);
-        assert_eq!(pings.len(), 1, "a cap is the whole defence against ping spam");
+        assert_eq!(
+            pings.len(),
+            1,
+            "a cap is the whole defence against ping spam"
+        );
         assert!(text.contains("@Alice"), "the rest stays literal: {text}");
         assert_eq!(resolve_pings("@Jerry", &names(), 0).1.len(), 0);
     }

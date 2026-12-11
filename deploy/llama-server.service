@@ -19,6 +19,7 @@ ExecStart=/usr/bin/env llama-server \
     -hf ${CHAI_MODEL} \
     --jinja \
     --reasoning off \
+    --metrics \
     --no-mmproj \
     --swa-full \
     -c 8192 \

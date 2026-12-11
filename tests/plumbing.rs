@@ -41,8 +41,14 @@ fn fake_llm(reply: &'static str) -> (String, mpsc::Receiver<Value>, thread::Join
             } else {
                 let req: Value = serde_json::from_slice(&body).unwrap();
                 let _ = tx.send(req);
+                // usage and timings are llama.cpp's own shape, and the
+                // numbers are fabricated: nothing here came off a real server.
                 format!(
-                    r#"{{"choices":[{{"message":{{"role":"assistant","content":{}}}}}]}}"#,
+                    concat!(
+                        r#"{{"choices":[{{"message":{{"role":"assistant","content":{}}}}}],"#,
+                        r#""usage":{{"prompt_tokens":41,"completion_tokens":9}},"#,
+                        r#""timings":{{"predicted_per_second":12.5}}}}"#
+                    ),
                     serde_json::to_string(reply).unwrap()
                 )
             };
@@ -180,8 +186,7 @@ scope = "all"
 
 #[test]
 fn note_to_self_round_trip() {
-    let (llm_url, asked, _llm) =
-        fake_llm("<think>trains, hm</think>Every 20 minutes until 23:40.");
+    let (llm_url, asked, _llm) = fake_llm("<think>trains, hm</think>Every 20 minutes until 23:40.");
     let notification = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "receive",
@@ -233,13 +238,21 @@ fn note_to_self_round_trip() {
     // Repetition control must reach llama.cpp: its own default is none, and a
     // small model loops without it.
     // f32 1.1 widens to 1.1000000238..., so compare with a tolerance
-    let penalty = req["repeat_penalty"].as_f64().expect("repeat_penalty missing");
+    let penalty = req["repeat_penalty"]
+        .as_f64()
+        .expect("repeat_penalty missing");
     assert!((penalty - 1.1).abs() < 1e-6, "{penalty}");
     assert_eq!(req["repeat_last_n"], 256);
-    assert!(req.get("dry_multiplier").is_none(), "DRY stays off unless configured");
+    assert!(
+        req.get("dry_multiplier").is_none(),
+        "DRY stays off unless configured"
+    );
     let msgs = req["messages"].as_array().unwrap();
     assert_eq!(msgs[0]["role"], "system");
-    assert_eq!(msgs.last().unwrap()["content"], "what time do the trains run");
+    assert_eq!(
+        msgs.last().unwrap()["content"],
+        "what time do the trains run"
+    );
 
     let sent = sent.expect("bot never sent a reply");
     assert_eq!(
@@ -308,13 +321,80 @@ fn reply_to(name: &str, text: &str, llm_reply: &'static str) -> (String, mpsc::R
 }
 
 #[test]
+fn metrics_count_a_round_trip_and_its_tokens() {
+    let (llm_url, _asked, _llm) = fake_llm("Four.");
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {
+            "account": "+420111222333",
+            "envelope": {
+                "source": "+420111222333",
+                "sourceNumber": "+420111222333",
+                "sourceDevice": 1,
+                "timestamp": 1700000000000i64,
+                "syncMessage": {
+                    "sentMessage": {
+                        "destination": "+420111222333",
+                        "destinationNumber": "+420111222333",
+                        "timestamp": 1700000000000i64,
+                        "message": "what is 2+2",
+                        "expiresInSeconds": 0,
+                        "viewOnce": false
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    // Not "self": the socket path is derived from this name, and sharing it with
+    // note_to_self_round_trip makes whichever test runs second fail.
+    let (socket, _requests, _signal) = fake_signal("metrics", notification);
+    let cfg = config("metrics", &socket, &llm_url);
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+
+    let out = bot.metrics().render();
+    for line in [
+        "chai_messages_total{outcome=\"accepted\"} 1\n",
+        "chai_replies_total{path=\"chat\"} 1\n",
+        "chai_llm_requests_total{kind=\"chat\"} 1\n",
+        // from the backend's usage object, so a wrong number here means the
+        // bot is counting its own guesses instead
+        "chai_llm_tokens_total{kind=\"chat\",direction=\"prompt\"} 41\n",
+        "chai_llm_tokens_total{kind=\"chat\",direction=\"completion\"} 9\n",
+        "chai_llm_tokens_per_second{kind=\"chat\"} 12.5\n",
+    ] {
+        assert!(out.contains(line), "missing {line:?} in:\n{out}");
+    }
+    // nothing that identifies anybody, which is the point of static labels
+    for leak in ["+420111222333", "2+2", "Four."] {
+        assert!(
+            !out.contains(leak),
+            "{leak:?} reached the metrics endpoint:\n{out}"
+        );
+    }
+}
+
+#[test]
 fn usage_answers_without_the_model() {
     let (reply, asked) = reply_to("usage", "/usage", "the model must not be asked");
-    for cmd in ["/usage", "/introduce", "/joke", "/news", "/fact-check", "/summarize"] {
+    for cmd in [
+        "/usage",
+        "/introduce",
+        "/joke",
+        "/news",
+        "/fact-check",
+        "/summarize",
+    ] {
         assert!(reply.contains(cmd), "{cmd} missing from /usage: {reply}");
     }
     assert!(
-        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
         "/usage is a local answer and must not cost a generation"
     );
 }
@@ -376,20 +456,31 @@ fn summarize_feeds_the_log_to_the_model() {
     let req = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("model was never handed a transcript");
-    let system = req["messages"].as_array().unwrap()[0]["content"].as_str().unwrap();
+    let system = req["messages"].as_array().unwrap()[0]["content"]
+        .as_str()
+        .unwrap();
     assert!(
         system.contains("careful, literal"),
         "a summary must use the task prompt, not the persona: {system}"
     );
-    assert_eq!(req["temperature"].as_f64().map(|t| (t * 100.0).round()), Some(20.0));
+    assert_eq!(
+        req["temperature"].as_f64().map(|t| (t * 100.0).round()),
+        Some(20.0)
+    );
     let prompt = req["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(prompt.contains("the parts arrived"), "{prompt}");
     assert!(prompt.contains("meet at six then"), "{prompt}");
-    assert!(prompt.contains("Jerry"), "names from config should replace numbers: {prompt}");
-    assert!(!prompt.contains("+420111222333"), "no raw numbers in a transcript: {prompt}");
+    assert!(
+        prompt.contains("Jerry"),
+        "names from config should replace numbers: {prompt}"
+    );
+    assert!(
+        !prompt.contains("+420111222333"),
+        "no raw numbers in a transcript: {prompt}"
+    );
 
     let mut reply = String::new();
     while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
@@ -400,8 +491,14 @@ fn summarize_feeds_the_log_to_the_model() {
     }
     assert!(reply.contains("You agreed to meet at six."), "{reply}");
     assert!(reply.contains("2 messages"), "{reply}");
-    assert!(reply.contains("6h"), "the window label comes back with the summary: {reply}");
-    assert!(!prompt.contains("/summarize"), "the command itself is not part of the transcript");
+    assert!(
+        reply.contains("6h"),
+        "the window label comes back with the summary: {reply}"
+    );
+    assert!(
+        !prompt.contains("/summarize"),
+        "the command itself is not part of the transcript"
+    );
     let _ = std::fs::remove_dir_all(log_dir("summ"));
 }
 
@@ -470,7 +567,9 @@ fn trigger_free_dms_are_still_allowlisted() {
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run_once().unwrap();
     assert!(
-        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
         "an unlisted number must not reach the model even with no trigger"
     );
     assert_no_reply(&requests, "an unlisted number must not be answered");
@@ -498,9 +597,7 @@ fn group_answers_only_when_mentioned() {
         }}
     })
     .to_string();
-    let extra = format!(
-        "allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false"
-    );
+    let extra = format!("allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false");
 
     let (llm_url, asked, _llm) = fake_llm("Only the night trams after midnight.");
     let (socket, requests, _signal) = fake_signal("mention", mention);
@@ -513,7 +610,8 @@ fn group_answers_only_when_mentioned() {
         .expect("a mention of this account should reach the model");
     let msgs = req["messages"].as_array().unwrap();
     assert_eq!(
-        msgs.last().unwrap()["content"], "do the trams run late?",
+        msgs.last().unwrap()["content"],
+        "do the trams run late?",
         "the mention placeholder must not reach the model"
     );
     let mut sent = None;
@@ -547,10 +645,15 @@ fn group_answers_only_when_mentioned() {
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run_once().unwrap();
     assert!(
-        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
         "with mention_only the trigger word must not work"
     );
-    assert_no_reply(&requests, "with mention_only the trigger word must not work");
+    assert_no_reply(
+        &requests,
+        "with mention_only the trigger word must not work",
+    );
     let _ = std::fs::remove_dir_all(log_dir("nomention"));
 }
 
@@ -584,7 +687,9 @@ fn a_mention_of_someone_else_is_ignored() {
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run_once().unwrap();
     assert!(
-        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
         "somebody else being mentioned is not the bot being addressed"
     );
     assert_no_reply(&requests, "a mention of someone else is not an address");
@@ -623,7 +728,10 @@ fn star_allows_any_group_it_is_added_to() {
     let req = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("a mention in any group should reach the model with allow_groups = [*]");
-    assert_eq!(req["messages"].as_array().unwrap().last().unwrap()["content"], "ping");
+    assert_eq!(
+        req["messages"].as_array().unwrap().last().unwrap()["content"],
+        "ping"
+    );
     let mut sent = None;
     while let Ok(r) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
         if r["method"] == "send" {
@@ -658,7 +766,11 @@ fn empty_allow_groups_still_means_none() {
     let cfg = config_extra("noneg", &socket, &llm_url, "mention_only = true");
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run_once().unwrap();
-    assert!(asked.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    assert!(
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err()
+    );
     assert_no_reply(&requests, "an empty allow_groups admits nothing");
     let _ = std::fs::remove_dir_all(log_dir("noneg"));
 }
@@ -707,11 +819,21 @@ fn long_windows_are_chunked_and_reduced() {
                 .to_string(),
         );
     }
-    assert!(prompts.len() >= 3, "expected parts plus a reduce, got {}", prompts.len());
+    assert!(
+        prompts.len() >= 3,
+        "expected parts plus a reduce, got {}",
+        prompts.len()
+    );
     assert!(prompts[0].contains("part 1 of"), "{}", prompts[0]);
     let last = prompts.last().unwrap();
-    assert!(last.contains("Part 1: a part summary"), "the reduce pass sees the parts: {last}");
-    assert!(!last.contains("message 0"), "the reduce pass must not re-read the transcript");
+    assert!(
+        last.contains("Part 1: a part summary"),
+        "the reduce pass sees the parts: {last}"
+    );
+    assert!(
+        !last.contains("message 0"),
+        "the reduce pass must not re-read the transcript"
+    );
 
     let mut reply = String::new();
     while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
@@ -720,7 +842,10 @@ fn long_windows_are_chunked_and_reduced() {
             break;
         }
     }
-    assert!(reply.contains("parts"), "the reply states how many parts: {reply}");
+    assert!(
+        reply.contains("parts"),
+        "the reply states how many parts: {reply}"
+    );
     let _ = std::fs::remove_dir_all(log_dir("chunked"));
 }
 
@@ -757,7 +882,9 @@ fn the_account_uuid_is_learned_from_the_daemon() {
     Bot::new(&cfg, rpc).run_once().unwrap();
 
     assert!(
-        asked.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+        asked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok(),
         "a uuid-only mention should match once the uuid is learned"
     );
     let mut methods = Vec::new();
@@ -809,8 +936,12 @@ fn staying_answers_without_being_named() {
     let (llm_url, asked, _llm) = fake_llm("I am here.");
     let (socket, requests, _signal) = fake_signal_seq(
         "stay",
-        vec![mention, msg("what about the trams?", 1700000021000), msg("/shut", 1700000022000),
-             msg("still there?", 1700000023000)],
+        vec![
+            mention,
+            msg("what about the trams?", 1700000021000),
+            msg("/shut", 1700000022000),
+            msg("still there?", 1700000023000),
+        ],
     );
     let cfg = config_extra(
         "stay",
@@ -830,11 +961,21 @@ fn staying_answers_without_being_named() {
             replies.push(req["params"]["message"].as_str().unwrap_or("").to_string());
         }
     }
-    assert!(replies.len() >= 3, "stay, the plain question, and shut: {replies:?}");
+    assert!(
+        replies.len() >= 3,
+        "stay, the plain question, and shut: {replies:?}"
+    );
     assert!(replies[0].contains("5 minutes"), "{:?}", replies[0]);
-    assert!(replies[1].contains("I am here."), "a plain message must be answered: {replies:?}");
+    assert!(
+        replies[1].contains("I am here."),
+        "a plain message must be answered: {replies:?}"
+    );
     assert!(replies[2].contains("summoned"), "{:?}", replies[2]);
-    assert_eq!(replies.len(), 3, "after /shut the last message is ignored: {replies:?}");
+    assert_eq!(
+        replies.len(),
+        3,
+        "after /shut the last message is ignored: {replies:?}"
+    );
 
     // and the plain question actually reached the model
     let mut prompts = Vec::new();
@@ -846,8 +987,14 @@ fn staying_answers_without_being_named() {
                 .to_string(),
         );
     }
-    assert!(prompts.contains(&"what about the trams?".to_string()), "{prompts:?}");
-    assert!(!prompts.contains(&"still there?".to_string()), "{prompts:?}");
+    assert!(
+        prompts.contains(&"what about the trams?".to_string()),
+        "{prompts:?}"
+    );
+    assert!(
+        !prompts.contains(&"still there?".to_string()),
+        "{prompts:?}"
+    );
     let _ = std::fs::remove_dir_all(log_dir("stay"));
 }
 
@@ -882,9 +1029,14 @@ fn a_caption_less_voice_note_is_declined_not_sent() {
             break;
         }
     }
-    assert!(reply.contains("audio/aac"), "it should say what it got: {reply}");
     assert!(
-        asked.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        reply.contains("audio/aac"),
+        "it should say what it got: {reply}"
+    );
+    assert!(
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
         "an empty prompt must never reach the model"
     );
     let _ = std::fs::remove_dir_all(log_dir("voice"));
@@ -905,7 +1057,10 @@ fn the_queue_answers_everything_it_receives() {
     // run returns once the daemon closes the socket, which it does after the
     // third reply.
     let err = Bot::new(&cfg, rpc).run().unwrap_err();
-    assert!(err.contains("closed the socket") || err.contains("read"), "{err}");
+    assert!(
+        err.contains("closed the socket") || err.contains("read"),
+        "{err}"
+    );
 
     let mut replies = 0;
     while let Ok(req) = requests.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -915,7 +1070,10 @@ fn the_queue_answers_everything_it_receives() {
     }
     assert_eq!(replies, 3, "every queued message gets an answer");
     let mut calls = 0;
-    while asked.recv_timeout(std::time::Duration::from_millis(300)).is_ok() {
+    while asked
+        .recv_timeout(std::time::Duration::from_millis(300))
+        .is_ok()
+    {
         calls += 1;
     }
     assert_eq!(calls, 3, "one model call each, none dropped or doubled");

@@ -12,6 +12,8 @@ pub struct Config {
     pub search: Search,
     #[serde(default)]
     pub vision: Vision,
+    #[serde(default)]
+    pub metrics: Metrics,
     /// E.164 to display name, used in logged transcripts so a summary reads as
     /// names rather than numbers.
     #[serde(default)]
@@ -56,6 +58,16 @@ pub struct Store {
     /// a two-minute silence, so it is a hard cap and the reply says when it bit.
     #[serde(default = "default_max_chunks")]
     pub max_chunks: usize,
+}
+
+/// Where the Prometheus endpoint listens. Empty means no port is opened at all,
+/// which is the default: a scrape target on a laptop that travels is a decision,
+/// not a convenience.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Metrics {
+    #[serde(default)]
+    pub listen: String,
 }
 
 #[derive(Debug, Deserialize)]

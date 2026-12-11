@@ -1,0 +1,127 @@
+# Watching it from another machine
+
+Chaishire runs on a four-core laptop whose job is to answer slowly. The useful
+questions about it are not "is the process up", which systemd already answers,
+but "how many tokens did a day of chatter cost", "is the queue filling", "how
+far has decode speed drifted since the model swap" and "how much of what arrives
+is being declined, and by which rule". The bot answers those itself, in
+Prometheus text format, on a port it does not open unless told to.
+
+## Turning it on
+
+```toml
+[metrics]
+listen = "127.0.0.1:9099"
+```
+
+Then `chaishire --check` prints the address back, and startup logs
+`metrics on http://127.0.0.1:9099/metrics`. `/healthz` answers `ok` for a
+liveness probe. Nothing else is served, and anything that is not a GET of those
+two paths gets a 404 or a 405.
+
+Three choices of address, in increasing order of exposure:
+
+| `listen` | Who can reach it |
+|---|---|
+| `127.0.0.1:9099` | the laptop only, so a scraper needs `ssh -L 9099:127.0.0.1:9099 wonderland` |
+| `100.x.y.z:9099` | that tailnet only, from `tailscale ip -4` on the laptop |
+| `0.0.0.0:9099` | every device on whatever wifi it has joined |
+
+The tailnet address is the one worth having. It survives changing networks, it
+needs no tunnel to stay up, and it is not reachable from a cafe's wifi the way
+the third row is. The cost is that the address changes if the machine leaves the
+tailnet, which turns the endpoint into a startup error rather than a silent
+downgrade, which is the right failure.
+
+## What it exposes, and what it cannot
+
+| Metric | Answers |
+|---|---|
+| `chai_messages_total{outcome}` | how much traffic arrives, and how much of it is answered |
+| `chai_declined_total{rule}` | which accept rule is doing the declining |
+| `chai_commands_total{command}` | which commands people actually use |
+| `chai_replies_total{path}` | chat, command or picture |
+| `chai_llm_tokens_total{kind,direction}` | token usage, split prompt and completion, chat and task and vision |
+| `chai_llm_seconds_total{kind}` | time spent waiting on the model |
+| `chai_llm_tokens_per_second{kind}` | the decode rate the backend reported last |
+| `chai_llm_requests_total{kind}` | denominator for the two above |
+| `chai_errors_total{stage}` | failures, by which backend failed |
+| `chai_queue_waiting`, `chai_queue_dropped_total` | whether one slow reply is costing other people theirs |
+| `chai_staying_threads` | threads currently answering without being named |
+| `chai_load1`, `chai_resident_bytes`, `chai_cpu_celsius` | the cheap host numbers |
+| `chai_build_info{version}` | which build produced the rest |
+
+Label values are `&'static str` in the source, and that is the privacy boundary
+rather than a convention: message text, sender ids and group names are never
+static strings, so none of them can reach a counter. A command label comes from
+the `COMMANDS` table and not from what somebody typed, so a stray `/frobnicate`
+counts as `unknown` instead of creating a series. Nothing here says who sent
+anything, and that is what makes the endpoint safe to scrape onto a machine that
+keeps it for a year.
+
+Token counts come from the backend's own `usage` object, so they are what was
+actually prefilled and decoded rather than an estimate. `chai_llm_seconds_total`
+is wall time around the HTTP call, which includes queueing inside llama.cpp.
+
+For host detail beyond those three gauges, run node_exporter. It is better at it
+and this is not trying to compete.
+
+## The backend's own numbers
+
+Both llama units now pass `--metrics`, so llama.cpp serves its own endpoint with
+prompt and generated token totals, KV cache usage and per-slot state:
+
+```
+curl -s http://127.0.0.1:8080/metrics | grep -v '^#'
+curl -s http://127.0.0.1:8090/metrics | grep -v '^#'
+```
+
+Those stay bound to localhost, because exposing them means exposing the model's
+completion endpoint next to them. Scrape them through the tunnel, or read them
+from `deploy/doctor.sh`, and treat the bot's own counters as the ones to graph.
+
+## Scraping from the workstation
+
+```yaml
+scrape_configs:
+  - job_name: chaishire
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["wonderland:9099"]
+        labels: { host: wonderland }
+```
+
+A 30 second interval is plenty: the thing being measured answers a message every
+few minutes at best, and a laptop has better uses for its cores.
+
+Queries that answer the questions at the top:
+
+```promql
+# tokens per day, prompt and completion split
+sum by (direction) (increase(chai_llm_tokens_total[24h]))
+
+# average seconds per reply, by kind, over the last hour
+rate(chai_llm_seconds_total[1h]) / rate(chai_llm_requests_total[1h])
+
+# decode rate as reported, which drops when two models share four cores
+chai_llm_tokens_per_second
+
+# how much arriving traffic is answered
+sum(rate(chai_messages_total{outcome="accepted"}[1h]))
+  / sum(rate(chai_messages_total[1h]))
+
+# the queue is the thing to alert on: dropped messages are lost questions
+increase(chai_queue_dropped_total[1h]) > 0
+```
+
+## Without Prometheus
+
+The endpoint is plain text and the counters are cumulative, so two curls and a
+subtraction answer most of it:
+
+```
+curl -s http://wonderland:9099/metrics | grep -E 'chai_llm_tokens_total|chai_cpu'
+```
+
+That is also the quickest check that the feature is on at all, and it is what
+`deploy/doctor.sh` now reports.

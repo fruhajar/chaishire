@@ -2,6 +2,7 @@ use crate::clock;
 use crate::commands;
 use crate::config::Config;
 use crate::llm::{Llm, Turn, Vision};
+use crate::metrics::Metrics;
 use crate::rpc::Rpc;
 use crate::search::Search;
 use crate::signal::{Api, Attachment, Incoming, Thread, parse_envelope};
@@ -40,6 +41,8 @@ pub struct Bot<'a> {
     /// Own account uuid, from config or asked of the daemon. Clients mention by
     /// uuid, so without this every mention of the bot looks like somebody else.
     uuid: String,
+    /// Shared with the exporter thread, which reads it while the worker writes.
+    metrics: Arc<Metrics>,
 }
 
 impl<'a> Bot<'a> {
@@ -74,9 +77,9 @@ impl<'a> Bot<'a> {
             offset_secs,
             declined_logged: std::cell::Cell::new(0),
             staying: HashMap::new(),
-            vision_model: Some(cfg.vision.model.clone())
-                .filter(|m| !m.trim().is_empty()),
+            vision_model: Some(cfg.vision.model.clone()).filter(|m| !m.trim().is_empty()),
             uuid: cfg.signal.uuid.trim().to_string(),
+            metrics: Arc::new(Metrics::new()),
         };
         if bot.uuid.is_empty() {
             match bot.ask_own_uuid() {
@@ -88,6 +91,11 @@ impl<'a> Bot<'a> {
             }
         }
         bot
+    }
+
+    /// Cloned for the exporter thread in main.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// signal-cli knows it, so asking beats a config knob that is wrong by
@@ -123,7 +131,10 @@ impl<'a> Bot<'a> {
                         self.uuid = uuid.clone();
                         return Some(uuid);
                     }
-                    eprintln!("[chai] {method} gave no uuid: {}", truncate(&v.to_string(), 160));
+                    eprintln!(
+                        "[chai] {method} gave no uuid: {}",
+                        truncate(&v.to_string(), 160)
+                    );
                 }
                 Err(e) => eprintln!("[chai] {method}: {e}"),
             }
@@ -145,6 +156,9 @@ impl<'a> Bot<'a> {
         let (tx, rx) = mpsc::channel::<Incoming>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let worker_waiting = Arc::clone(&waiting);
+        // Cloned before the scope takes self: the reader loop counts what it
+        // queues and drops, the worker counts what it finishes.
+        let metrics = Arc::clone(&self.metrics);
 
         // `move`, so the sender is dropped when this closure returns: left
         // borrowed, the worker's recv() never ends and the scope waits forever
@@ -152,7 +166,8 @@ impl<'a> Bot<'a> {
         std::thread::scope(move |scope| {
             scope.spawn(move || {
                 while let Ok(inc) = rx.recv() {
-                    worker_waiting.fetch_sub(1, Ordering::SeqCst);
+                    let left = worker_waiting.fetch_sub(1, Ordering::SeqCst) - 1;
+                    self.metrics.set("chai_queue_waiting", &[], left as f64);
                     if let Err(e) = self.handle(inc) {
                         eprintln!("[chai] {e}");
                     }
@@ -178,9 +193,11 @@ impl<'a> Bot<'a> {
                         "[chai] busy: dropped a message in {:?}, {QUEUE_DEPTH} already waiting",
                         inc.thread
                     );
+                    metrics.incr("chai_queue_dropped_total", &[]);
                     continue;
                 }
-                waiting.fetch_add(1, Ordering::SeqCst);
+                let queued = waiting.fetch_add(1, Ordering::SeqCst) + 1;
+                metrics.set("chai_queue_waiting", &[], queued as f64);
                 if tx.send(inc).is_err() {
                     return Err("the worker stopped".into());
                 }
@@ -210,6 +227,19 @@ impl<'a> Bot<'a> {
             return Ok(());
         }
         let accepted = self.accept(&inc);
+        self.metrics.incr(
+            "chai_messages_total",
+            &[(
+                "outcome",
+                if accepted.is_some() {
+                    "accepted"
+                } else {
+                    "declined"
+                },
+            )],
+        );
+        self.metrics
+            .set("chai_staying_threads", &[], self.staying.len() as f64);
         let result = match &accepted {
             Some(prompt) => {
                 println!("[chai] {:?} <- {}", inc.thread, truncate(prompt, 120));
@@ -276,7 +306,7 @@ impl<'a> Bot<'a> {
                 // No wildcard on purpose: a DM is whoever has the number, and
                 // one-to-one messages are the ones worth not getting wrong.
                 if !s.allow_dm.iter().any(|a| a == who) {
-                    self.note_declined(&format!("{who} is not in allow_dm"));
+                    self.note_declined("allow_dm", &format!("{who} is not in allow_dm"));
                     return None;
                 }
                 if !s.trigger_in_dm {
@@ -287,11 +317,14 @@ impl<'a> Bot<'a> {
                 // chatter, and worth saying out loud. In groups it is normal.
                 let stripped = strip_trigger(&inc.text, &s.trigger);
                 if stripped.is_none() {
-                    self.note_declined(&format!(
-                        "a DM not starting with {:?}; prefix it, or set \
-                         trigger_in_dm = false",
-                        s.trigger
-                    ));
+                    self.note_declined(
+                        "no_trigger",
+                        &format!(
+                            "a DM not starting with {:?}; prefix it, or set \
+                             trigger_in_dm = false",
+                            s.trigger
+                        ),
+                    );
                 }
                 stripped
             }
@@ -303,11 +336,14 @@ impl<'a> Bot<'a> {
                 if !s.allow_groups.iter().any(|g| g == "*" || g == id) {
                     // The id is printed because getting it wrong looks exactly
                     // like not receiving the message at all.
-                    self.note_declined(&format!(
-                        "group {id:?} is not in allow_groups (listed: {:?}); \
-                         add that id, or [\"*\"] for any group it is added to",
-                        s.allow_groups
-                    ));
+                    self.note_declined(
+                        "allow_groups",
+                        &format!(
+                            "group {id:?} is not in allow_groups (listed: {:?}); \
+                             add that id, or [\"*\"] for any group it is added to",
+                            s.allow_groups
+                        ),
+                    );
                     return None;
                 }
                 let text = crate::signal::strip_mentions(&inc.text);
@@ -329,12 +365,12 @@ impl<'a> Bot<'a> {
     /// None when there is nothing to look at, or vision is off.
     fn look_at_pictures(&mut self, inc: &Incoming, caption: &str) -> Option<String> {
         let cfg = self.cfg;
-        let images: Vec<&Attachment> =
-            inc.attachments.iter().filter(|a| a.is_image()).collect();
+        let images: Vec<&Attachment> = inc.attachments.iter().filter(|a| a.is_image()).collect();
         if images.is_empty() {
             return None;
         }
-        let vision = Vision::new(&cfg.vision);
+        let metrics = Arc::clone(&self.metrics);
+        let vision = Vision::new(&cfg.vision).with_metrics(&metrics);
         if !vision.enabled() {
             // Said once per message rather than silently ignored: a picture that
             // vanishes into nothing looks like a broken bot.
@@ -404,7 +440,10 @@ impl<'a> Bot<'a> {
                     started.elapsed().as_secs_f32()
                 );
                 if images.len() > 1 {
-                    format!("{text}\n(I looked at the first of {} pictures)", images.len())
+                    format!(
+                        "{text}\n(I looked at the first of {} pictures)",
+                        images.len()
+                    )
                 } else {
                     text
                 }
@@ -415,7 +454,10 @@ impl<'a> Bot<'a> {
 
     /// Why a message that arrived got no reply. Silence is otherwise
     /// indistinguishable from never having received it.
-    fn note_declined(&self, reason: &str) {
+    /// `rule` is the counter label and so must stay a literal: a formatted
+    /// reason carries numbers and group ids, which have no business in metrics.
+    fn note_declined(&self, rule: &'static str, reason: &str) {
+        self.metrics.incr("chai_declined_total", &[("rule", rule)]);
         let n = self.declined_logged.get();
         if n >= 8 {
             return;
@@ -429,21 +471,27 @@ impl<'a> Bot<'a> {
 
     fn log_declined(&self, inc: &Incoming) {
         if inc.mentions.is_empty() {
-            self.note_declined("mention_only is on and this message mentions nobody");
+            self.note_declined(
+                "mention_only",
+                "mention_only is on and this message mentions nobody",
+            );
         } else {
-            self.note_declined(&format!(
-                "mentions {:?} match neither account {} nor uuid {:?}; \
-                 signal-cli listAccounts prints the uuid",
-                inc.mentions, self.cfg.signal.account, self.uuid
-            ));
+            self.note_declined(
+                "mention_other",
+                &format!(
+                    "mentions {:?} match neither account {} nor uuid {:?}; \
+                     signal-cli listAccounts prints the uuid",
+                    inc.mentions, self.cfg.signal.account, self.uuid
+                ),
+            );
         }
     }
 
     fn mentions_us(&self, inc: &Incoming) -> bool {
         let account = &self.cfg.signal.account;
-        inc.mentions.iter().any(|m| {
-            m == account || (!self.uuid.is_empty() && m.eq_ignore_ascii_case(&self.uuid))
-        })
+        inc.mentions
+            .iter()
+            .any(|m| m == account || (!self.uuid.is_empty() && m.eq_ignore_ascii_case(&self.uuid)))
     }
 
     fn answer(&mut self, inc: &Incoming, prompt: &str) -> Result<(), String> {
@@ -472,6 +520,8 @@ impl<'a> Bot<'a> {
                 }
                 .typing(&inc.thread, true);
             }
+            self.metrics
+                .incr("chai_replies_total", &[("path", "picture")]);
             return self.say(&inc.thread, &reply);
         }
 
@@ -496,6 +546,8 @@ impl<'a> Bot<'a> {
 
         if let Some((name, args)) = commands::split(prompt) {
             let reply = self.dispatch(inc, &name, &args);
+            self.metrics
+                .incr("chai_replies_total", &[("path", "command")]);
             if self.cfg.signal.typing_indicator {
                 Api {
                     rpc: &mut self.rpc.lock().expect("rpc lock"),
@@ -512,7 +564,10 @@ impl<'a> Bot<'a> {
             .map(|h| h.iter().cloned().collect())
             .unwrap_or_default();
         let started = std::time::Instant::now();
-        let result = Llm::new(&self.cfg.llm).chat(&turns, prompt);
+        let metrics = Arc::clone(&self.metrics);
+        let result = Llm::new(&self.cfg.llm)
+            .with_metrics(&metrics)
+            .chat(&turns, prompt);
 
         if self.cfg.signal.typing_indicator {
             Api {
@@ -531,6 +586,7 @@ impl<'a> Bot<'a> {
                     started.elapsed().as_secs_f32()
                 );
                 self.remember(&inc.thread, prompt, &reply);
+                self.metrics.incr("chai_replies_total", &[("path", "chat")]);
                 self.say(&inc.thread, &reply)
             }
             Err(e) => {
@@ -544,7 +600,14 @@ impl<'a> Bot<'a> {
     /// that says why is worth more on a phone than silence plus a log line.
     fn dispatch(&mut self, inc: &Incoming, name: &str, args: &str) -> String {
         let cfg = self.cfg;
-        let llm = Llm::new(&cfg.llm);
+        // The label comes from COMMANDS rather than from `name`, so a typo in a
+        // message cannot invent a new time series.
+        self.metrics.incr(
+            "chai_commands_total",
+            &[("command", commands::canonical(name).unwrap_or("unknown"))],
+        );
+        let metrics = Arc::clone(&self.metrics);
+        let llm = Llm::new(&cfg.llm).with_metrics(&metrics);
         let search = Search::new(&cfg.search);
 
         match name {
@@ -594,15 +657,11 @@ impl<'a> Bot<'a> {
             "stay" => {
                 let max = cfg.signal.stay_max_minutes;
                 if max <= 0 {
-                    return "staying is disabled here (signal.stay_max_minutes is 0)"
-                        .to_string();
+                    return "staying is disabled here (signal.stay_max_minutes is 0)".to_string();
                 }
-                let minutes =
-                    commands::stay_minutes(args, cfg.signal.stay_minutes, max);
-                self.staying.insert(
-                    inc.thread.clone(),
-                    clock::now_ms() + minutes * 60_000,
-                );
+                let minutes = commands::stay_minutes(args, cfg.signal.stay_minutes, max);
+                self.staying
+                    .insert(inc.thread.clone(), clock::now_ms() + minutes * 60_000);
                 println!("[chai] {:?} staying for {minutes} min", inc.thread);
                 format!(
                     "Listening here for {minutes} minutes, no need to name me. /shut when \
@@ -640,7 +699,11 @@ impl<'a> Bot<'a> {
                     Ok(id) => format!("{id} at {}", cfg.llm.url),
                     Err(e) => format!("unreachable ({e})"),
                 };
-                let searching = if search.enabled() { &cfg.search.url } else { "off" };
+                let searching = if search.enabled() {
+                    &cfg.search.url
+                } else {
+                    "off"
+                };
                 let listening = match self.staying_until(&inc.thread) {
                     Some(left) => format!("; staying {} more min", left / 60_000 + 1),
                     None => String::new(),

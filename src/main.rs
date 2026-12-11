@@ -1,4 +1,4 @@
-use chaishire::{bot, config, llm, rpc};
+use chaishire::{bot, config, llm, metrics, rpc};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -82,7 +82,14 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
         "  log          {:?} in {} ({} day retention)",
         cfg.store.scope, cfg.store.dir, cfg.store.retention_days
     );
-    let off_or = |u: &str| if u.is_empty() { "off".to_string() } else { u.to_string() };
+    let off_or = |u: &str| {
+        if u.is_empty() {
+            "off".to_string()
+        } else {
+            u.to_string()
+        }
+    };
+    println!("  metrics      {}", off_or(cfg.metrics.listen.trim()));
     println!("  search       {}", off_or(&cfg.search.url));
     println!(
         "  vision       {}{}",
@@ -125,6 +132,15 @@ fn run(path: &std::path::Path, once: bool) -> Result<(), String> {
     let rpc = connect_waiting(&cfg.signal.socket)?;
     println!("[chai] listening as {}", cfg.signal.account);
     let mut bot = bot::Bot::new(&cfg, rpc);
+    // After the bot exists, so the counters the exporter serves are the ones it
+    // will write to, and before the loop starts, so a bad listen address fails
+    // here rather than silently serving nothing.
+    if !cfg.metrics.listen.trim().is_empty() {
+        match metrics::serve(bot.metrics(), cfg.metrics.listen.trim()) {
+            Ok(addr) => println!("[chai] metrics on http://{addr}/metrics"),
+            Err(e) => eprintln!("[chai] {e}"),
+        }
+    }
     if once { bot.run_once() } else { bot.run() }
 }
 

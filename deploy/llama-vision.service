@@ -26,7 +26,7 @@ EnvironmentFile=%h/.config/chaishire/env
 ExecStart=/usr/bin/env sh -c 'test -n "$CHAI_VISION_MODEL" || { echo "CHAI_VISION_MODEL is empty; see deploy/setup.sh install"; exit 1; }; \
     exec llama-server -hf "$CHAI_VISION_MODEL" \
         ${CHAI_VISION_MMPROJ:+--mmproj "$CHAI_VISION_MMPROJ"} \
-        --jinja --reasoning off -c 4096 -t 4 -lm mmap \
+        --jinja --reasoning off --metrics -c 4096 -t 4 -lm mmap \
         --host 127.0.0.1 --port 8090'
 Restart=always
 RestartSec=5
