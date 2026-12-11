@@ -193,8 +193,7 @@ fn day_stem(path: &Path) -> Option<String> {
     let shaped = b.len() == 10
         && b[4] == b'-'
         && b[7] == b'-'
-        && b
-            .iter()
+        && b.iter()
             .enumerate()
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
     shaped.then(|| stem.to_string())
@@ -241,11 +240,20 @@ mod tests {
         let mut s = Store::open(&cfg(&dir), 0).unwrap();
         let base = days_from_civil(2026, 12, 5) * 86_400_000;
         let g = Thread::Group("Z3JvdXA=".into());
-        s.append(&inc(g.clone(), base + 1000, "+4201", "first")).unwrap();
-        s.append(&inc(g.clone(), base + 2000, "+4202", "second")).unwrap();
-        s.append(&inc(Thread::SelfNote, base + 3000, "+4201", "elsewhere")).unwrap();
+        s.append(&inc(g.clone(), base + 1000, "+4201", "first"))
+            .unwrap();
+        s.append(&inc(g.clone(), base + 2000, "+4202", "second"))
+            .unwrap();
+        s.append(&inc(Thread::SelfNote, base + 3000, "+4201", "elsewhere"))
+            .unwrap();
         // next day, same thread
-        s.append(&inc(g.clone(), base + 86_400_000 + 500, "+4201", "tomorrow")).unwrap();
+        s.append(&inc(
+            g.clone(),
+            base + 86_400_000 + 500,
+            "+4201",
+            "tomorrow",
+        ))
+        .unwrap();
 
         let all = s.window(&g, base, base + 2 * 86_400_000).unwrap();
         assert_eq!(
@@ -254,7 +262,12 @@ mod tests {
         );
         let narrow = s.window(&g, base, base + 1500).unwrap();
         assert_eq!(narrow.len(), 1);
-        assert_eq!(s.window(&Thread::SelfNote, base, base + 86_400_000).unwrap().len(), 1);
+        assert_eq!(
+            s.window(&Thread::SelfNote, base, base + 86_400_000)
+                .unwrap()
+                .len(),
+            1
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -265,8 +278,15 @@ mod tests {
         c.retention_days = 2;
         let mut s = Store::open(&c, 0).unwrap();
         let now = crate::clock::now_ms();
-        s.append(&inc(Thread::SelfNote, now, "+4201", "today")).unwrap();
-        s.append(&inc(Thread::SelfNote, now - 10 * 86_400_000, "+4201", "old")).unwrap();
+        s.append(&inc(Thread::SelfNote, now, "+4201", "today"))
+            .unwrap();
+        s.append(&inc(
+            Thread::SelfNote,
+            now - 10 * 86_400_000,
+            "+4201",
+            "old",
+        ))
+        .unwrap();
         fs::write(dir.join("notes.txt"), "keep me").unwrap();
         assert_eq!(s.prune().unwrap(), 1);
         assert_eq!(s.days_on_disk(), 1);
@@ -289,15 +309,28 @@ mod tests {
         assert!(!s.logs(&Thread::SelfNote));
         assert!(!s.logs(&Thread::Dm("+420999888777".into())));
 
-        s.append(&inc(group.clone(), now, "+4201", "in the group")).unwrap();
-        s.append(&inc(Thread::SelfNote, now, "+4201", "a private note")).unwrap();
-        s.append(&inc(Thread::Dm("+4209".into()), now, "+4209", "a private message"))
+        s.append(&inc(group.clone(), now, "+4201", "in the group"))
             .unwrap();
+        s.append(&inc(Thread::SelfNote, now, "+4201", "a private note"))
+            .unwrap();
+        s.append(&inc(
+            Thread::Dm("+4209".into()),
+            now,
+            "+4209",
+            "a private message",
+        ))
+        .unwrap();
 
         let day = fs::read_to_string(dir.join(format!("{}.jsonl", local_date(now, 0)))).unwrap();
         assert!(day.contains("in the group"));
-        assert!(!day.contains("a private note"), "self chat must not reach disk");
-        assert!(!day.contains("a private message"), "DMs must not reach disk");
+        assert!(
+            !day.contains("a private note"),
+            "self chat must not reach disk"
+        );
+        assert!(
+            !day.contains("a private message"),
+            "DMs must not reach disk"
+        );
         assert_eq!(s.window(&group, now - 1000, now + 1000).unwrap().len(), 1);
 
         c.scope = crate::config::LogScope::None;
@@ -310,11 +343,20 @@ mod tests {
     fn files_are_private() {
         let dir = tmpdir("perms");
         let mut s = Store::open(&cfg(&dir), 0).unwrap();
-        s.append(&inc(Thread::SelfNote, crate::clock::now_ms(), "+4201", "hi")).unwrap();
+        s.append(&inc(
+            Thread::SelfNote,
+            crate::clock::now_ms(),
+            "+4201",
+            "hi",
+        ))
+        .unwrap();
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "log dir should not be readable by others");
         let file = fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
-        assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -323,11 +365,20 @@ mod tests {
         let dir = tmpdir("torn");
         let mut s = Store::open(&cfg(&dir), 0).unwrap();
         let now = crate::clock::now_ms();
-        s.append(&inc(Thread::SelfNote, now, "+4201", "good")).unwrap();
+        s.append(&inc(Thread::SelfNote, now, "+4201", "good"))
+            .unwrap();
         let day = local_date(now, 0);
-        let mut f = OpenOptions::new().append(true).open(dir.join(format!("{day}.jsonl"))).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join(format!("{day}.jsonl")))
+            .unwrap();
         f.write_all(b"{\"ts\": 1, \"thr").unwrap();
-        assert_eq!(s.window(&Thread::SelfNote, now - 1000, now + 1000).unwrap().len(), 1);
+        assert_eq!(
+            s.window(&Thread::SelfNote, now - 1000, now + 1000)
+                .unwrap()
+                .len(),
+            1
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

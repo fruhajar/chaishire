@@ -140,7 +140,6 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::read_chunked;
@@ -181,7 +180,10 @@ mod tests {
     #[test]
     fn size_lines_as_servers_actually_write_them() {
         // uppercase hex, and a chunk extension after a semicolon
-        assert_eq!(decode(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(), "0123456789");
+        assert_eq!(
+            decode(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(),
+            "0123456789"
+        );
         assert_eq!(
             decode(b"5;name=value\r\nhello\r\n0\r\n\r\n").unwrap(),
             "hello"
@@ -191,7 +193,10 @@ mod tests {
     #[test]
     fn malformed_framing_is_an_error_not_a_panic() {
         assert!(decode(b"zz\r\nhello\r\n0\r\n\r\n").is_err(), "bad hex size");
-        assert!(decode(b"5\r\nhi\r\n").is_err(), "chunk shorter than its size");
+        assert!(
+            decode(b"5\r\nhi\r\n").is_err(),
+            "chunk shorter than its size"
+        );
         assert!(decode(b"").is_err(), "no size line at all");
     }
 }

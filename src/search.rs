@@ -40,7 +40,11 @@ impl<'a> Search<'a> {
             "{}/search?q={}&format=json&language=en{}",
             self.cfg.url.trim_end_matches('/'),
             urlencode(q),
-            if news { "&categories=news&time_range=week" } else { "" }
+            if news {
+                "&categories=news&time_range=week"
+            } else {
+                ""
+            }
         );
         let body = http::get(&url, Duration::from_secs(self.cfg.timeout_secs)).map_err(|e| {
             if e.contains("403") {
@@ -65,7 +69,13 @@ pub fn parse(body: &str) -> Result<Vec<Hit>, String> {
     Ok(rows
         .iter()
         .map(|r| {
-            let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let s = |k: &str| {
+                r.get(k)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
             Hit {
                 title: s("title"),
                 url: s("url"),
@@ -117,7 +127,11 @@ mod tests {
             {"title":"","url":"http://b","content":"","engine":"e"},
             {"title":"T2","url":"http://c","content":"snip two","engine":"brave"}]}"#;
         let hits = parse(body).unwrap();
-        assert_eq!(hits.len(), 2, "rows with neither title nor snippet are noise");
+        assert_eq!(
+            hits.len(),
+            2,
+            "rows with neither title nor snippet are noise"
+        );
         assert_eq!(hits[0].title, "T1");
         assert_eq!(hits[0].published.as_deref(), Some("2026-12-04T10:00:00"));
         assert_eq!(hits[1].published, None);

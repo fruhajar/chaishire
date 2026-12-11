@@ -89,9 +89,11 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     let thread = match group_id(sent) {
         Some(id) => Thread::Group(id),
         None => {
-            let dest =
-                first_str(sent, &["destinationNumber", "destination", "destinationUuid"])
-                    .unwrap_or_default();
+            let dest = first_str(
+                sent,
+                &["destinationNumber", "destination", "destinationUuid"],
+            )
+            .unwrap_or_default();
             if dest == account {
                 Thread::SelfNote
             } else {
@@ -318,7 +320,10 @@ mod tests {
         let inc = parse_envelope(&env, ME).expect("a null sourceNumber must not drop the message");
         assert_eq!(inc.sender, "9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f");
         assert_eq!(inc.sender_name.as_deref(), Some("Jerry"));
-        assert_eq!(inc.thread, Thread::Dm("9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f".into()));
+        assert_eq!(
+            inc.thread,
+            Thread::Dm("9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f".into())
+        );
     }
 
     #[test]
@@ -396,14 +401,20 @@ mod tests {
                 "mentions": [{"number": ME, "start": 0, "length": 1}]
             }
         });
-        assert_eq!(parse_envelope(&env, ME).unwrap().mentions, vec![ME.to_string()]);
+        assert_eq!(
+            parse_envelope(&env, ME).unwrap().mentions,
+            vec![ME.to_string()]
+        );
     }
 
     #[test]
     fn stripping_keeps_the_rest_intact() {
         assert_eq!(strip_mentions("hello"), "hello");
         assert_eq!(strip_mentions("\u{FFFC}hello"), "hello");
-        assert_eq!(strip_mentions("ask \u{FFFC} about trams"), "ask about trams");
+        assert_eq!(
+            strip_mentions("ask \u{FFFC} about trams"),
+            "ask about trams"
+        );
         assert_eq!(strip_mentions("line one\nline two"), "line one\nline two");
     }
 
@@ -432,7 +443,14 @@ mod tests {
     /// attachments directory is dropped rather than cleaned up.
     #[test]
     fn hostile_attachment_ids_are_dropped() {
-        for id in ["../../etc/passwd", "/etc/passwd", ".hidden", "", "a/b", "x\u{0}y"] {
+        for id in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            ".hidden",
+            "",
+            "a/b",
+            "x\u{0}y",
+        ] {
             let env = json!({
                 "sourceNumber": "+420999888777",
                 "timestamp": 21i64,

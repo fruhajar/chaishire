@@ -146,7 +146,9 @@ pub fn parse_window(spec: &str, now_ms: i64, offset_secs: i64) -> Result<(i64, i
 }
 
 fn bad(s: &str) -> String {
-    format!("cannot read \"{s}\" as a time window; try 6h, 2d, today, yesterday or 2026-12-01..2026-12-03")
+    format!(
+        "cannot read \"{s}\" as a time window; try 6h, 2d, today, yesterday or 2026-12-01..2026-12-03"
+    )
 }
 
 /// Local days the window touches, oldest first, as log file stems.

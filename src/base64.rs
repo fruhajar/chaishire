@@ -50,7 +50,10 @@ mod tests {
         assert_eq!(encode(&[0xFF, 0xD8, 0xFF, 0xE0]), "/9j/4A==");
         let big: Vec<u8> = (0..=255u8).collect();
         assert_eq!(encode(&big).len(), 256_usize.div_ceil(3) * 4);
-        assert!(encode(&big).chars().all(|c| c.is_ascii_alphanumeric()
-            || matches!(c, '+' | '/' | '=')));
+        assert!(
+            encode(&big)
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        );
     }
 }
