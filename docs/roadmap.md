@@ -147,49 +147,92 @@ The shape, in order:
 **Done when** crawly builds with `chaishire-core` as a path dependency and at
 least the summariser runs there unmodified.
 
-## E. A coding harness with the local model as its front
+## E. A coding harness, with figorch driving a local model
 
-The largest, and last for a reason. The idea: a message to the bot starts real
-work on a repository, with figorch gating it.
+Not Claude behind a Signal front. figorch's value is the gate, and a gate does
+not care which model it is gating: a milestone has a goal, a lease of paths and
+an acceptance command that fails today, and either the command passes afterwards
+or the milestone did not land. That is model-independent, which is what makes a
+dedicated coding model on the ThinkPad a real option rather than a downgrade.
 
-What the 2B model is for, and what it is not. It is the front: it turns a
-sentence typed on a phone into the shape figorch demands, which means a goal, a
-lease of paths, and above all an acceptance command that fails today. Its most
-useful behaviour is refusing, because figorch's own runbook says a milestone
-without an acceptance command is not a milestone, and a 2B model is perfectly
-capable of noticing that one is missing. It does not write code, it does not
-choose what to run, and its output is never executed. It fills fields that
-`figorch plan-check` then validates.
+**The extension figorch needs, and it is small.** Today it shells out to a coding
+CLI. The minimal second backend is a patch protocol rather than a tool loop:
 
-Where things run. Not on the laptop: four cores cannot host a coding agent, and
-the repositories live on the workstation. So the laptop is the front end and the
-workstation is the executor, which makes track A's tailnet a hard dependency
-rather than a convenience.
+1. figorch sends the brief plus the contents of the leased paths, nothing else.
+2. The model returns a unified diff. No tool calls, no file system access, no
+   shell. A weak model cannot misuse a protocol it does not have.
+3. figorch applies the diff inside the lease, refusing any hunk that touches a
+   path the lease does not name.
+4. It runs the acceptance command. On failure, the compiler output goes back as
+   the next message, up to a fixed number of attempts, then it reports the
+   failure with the last error.
 
-The boundary, written before any of it:
+That loop is why Rust is the right language to try it on. `cargo build` and
+`cargo test` are a verifier, not a smoke test, so the harness can check rather
+than trust, and a model that would be too weak to trust is still useful when
+every attempt is checked. There is no dedicated Rust coding model worth adopting,
+and the search for one is a distraction: the Rust specialisation comes from
+putting the type checker in the loop, not from the weights.
+
+**What fits the ThinkPad.** 31 GB of memory, four cores, and decode bound by
+memory bandwidth, so the arithmetic picks the model shape before any benchmark
+does. A dense 24B at Q4 reads something like 14 GB per token and lands around two
+tokens a second. A 3B-active MoE at Q4 reads under 2 GB and lands five or six
+times higher while keeping most of a 30B's knowledge, at roughly 18 GB resident.
+So the Qwen3-Coder 30B-A3B shape, not the Devstral 24B shape, however well the
+dense one reviews. This is the same reasoning that picked Kimi-VL for pictures,
+and it will keep being the answer on this hardware.
+
+**Prefill is the real limit, and the lease already solves it.** Decode is a few
+hundred tokens of diff. Reading a 500-line Rust file is six to eight thousand
+tokens of prefill, which on four cores is minutes before the model has said
+anything. So the first milestones must be genuinely small: one file, a cheap
+acceptance command, a lease of one or two paths. figorch's lease is not only a
+safety boundary here, it is the context budget, and the number to measure first
+is prefill tokens per attempt.
+
+**Starting small, in order:**
+
+1. The patch backend in figorch, driven by hand against a local llama-server. No
+   Signal, no front model. Done when one real milestone in a small repository
+   lands and its `cargo test` passes without anyone editing the diff.
+2. The coder model chosen by measurement: prefill tokens per attempt, attempts to
+   pass, wall clock per milestone. `bench.py` already measures the two halves.
+3. Only then the Signal front: `/code` in a DM, the 2B restating the brief, the
+   confirmation step, the result arriving unprompted.
+
+**The topology, later.** A minimal front model on the phone or another client for
+triage and lease drafting, a thinking or coding model on the ThinkPad, and the
+option of a rented box when a milestone is too big for four cores. Renting
+changes the economics in one specific way worth noticing: the Signal bot is
+always on and therefore belongs on hardware you own, while a coding model is
+bursty, minutes at a time, so it is the one piece that rents by the hour without
+waste. Keep the two separable from the start, which the patch protocol does for
+free since it is an HTTP endpoint either way.
+
+**The boundary, unchanged and written before any of it:**
 
 - Owner only, from a DM, never from a group mention and never while `/stay` is
   active. Prompt injection is already a known open risk, and this is the surface
   where it stops being an embarrassment and becomes an incident.
 - Two steps, always. The bot restates the lease and the acceptance command, and
   nothing starts until the reply is an explicit confirmation.
-- A repository allowlist in the config. Not a path the message supplies.
+- A repository allowlist in the config, not a path the message supplies.
+- Diffs apply inside the lease or not at all.
 - Branch only. The bot never pushes, never merges, never opens a pull request.
-- A kill switch that works from the phone, and a run that dies on its own after a
-  wall-clock cap.
+- A kill switch that works from the phone, and a wall-clock cap per milestone.
 
-What it needs that does not exist yet:
+**What chaishire itself still lacks for stage 3:**
 
 - **Outbound messages nobody asked for.** Every reply today answers something. A
   milestone finishing twenty minutes later has to arrive unprompted, which also
   finally justifies wiring `resolve_pings` to actually send mentions.
-- **Work that outlives the queue.** One worker and a depth of eight is right for
+- **Work that outlives the queue.** One worker at depth eight is right for
   replies and wrong for a job that runs for half an hour. A coding job belongs in
-  a separate slot with its own state, so a running build cannot swallow the
-  cat.
+  its own slot, so a running build cannot swallow the cat.
 
-**Done when** a milestone can be started from a DM and its acceptance result
-comes back unprompted, with nothing the front model wrote having been executed.
+Most of this lands in figorch rather than here. Chaishire's share is the front,
+the confirmation, and the notification path.
 
 ## Carried over, small, each cheap
 
@@ -204,12 +247,19 @@ comes back unprompted, with nothing the front model wrote having been executed.
 
 ## Order, and why
 
-A and B first because they are nearly done and A is a dependency of E. Then the
-small carried-over items, which remove surprises. Then C, because it is the most
-interesting and the privacy decision in front of it is the one thing on this page
-that cannot be undone by reverting a commit. Then D, which is mostly mechanical
-once C has shown what belongs in a shared core. E last, and only once the tailnet
-and the outbound-message path exist.
+A and B first because they are nearly done. Then the small carried-over items,
+which remove surprises.
+
+E stage 1 can start whenever, and does not wait for the tailnet: a patch backend
+in figorch driving a local llama-server is a figorch change, testable by hand on
+one machine, and it is the cheapest way to find out whether a 3B-active coder is
+useful under a gate. Only stage 3 needs the Signal front, and only the rented or
+multi-device topology needs the tailnet.
+
+C after that, because it is the most interesting and the privacy decision in
+front of it is the one thing on this page that cannot be undone by reverting a
+commit. Then D, which is mostly mechanical once C has shown what belongs in a
+shared core.
 
 If crawly interop becomes the priority instead, D can move ahead of C: the cost
 is that the persona module is then written twice, once here and once in the core

@@ -742,8 +742,8 @@ SearXNG, so `/news` and `/fact-check` have never run against a live instance.
 
 [docs/roadmap.md](docs/roadmap.md) holds the plan: finishing the monitoring loop,
 settling the vision model with numbers, personas compacted out of the group logs,
-sharing modules with signal-bot-crawly, and a coding harness with the local model
-as its front and figorch as the gate. It opens with the five things a change is
+sharing modules with signal-bot-crawly, and figorch driving a dedicated local
+coding model with cargo as the oracle. It opens with the five things a change is
 not allowed to break.
 
 The seam for iteration 2 is still open: `llm.rs` is the only file that knows where
