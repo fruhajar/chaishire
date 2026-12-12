@@ -246,6 +246,12 @@ fn note_to_self_round_trip() {
         methods.contains(&"sendTyping".to_string()),
         "no typing indicator: {methods:?}"
     );
+    // Quoted replies are a group manners thing: in a one-to-one chat there is
+    // nothing to disambiguate and the quoted strip is noise.
+    assert!(
+        sent.as_ref().is_some_and(|p| p["quoteTimestamp"].is_null()),
+        "a note to self should not be quoted: {sent:?}"
+    );
     let req = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("model was never asked");
@@ -642,7 +648,16 @@ fn group_answers_only_when_mentioned() {
             break;
         }
     }
-    assert_eq!(sent.expect("no reply")["groupId"], group);
+    let sent = sent.expect("no reply");
+    assert_eq!(sent["groupId"], group);
+    // the answer hangs off the message that asked, so a busy group keeps them
+    // together: this is the default
+    assert_eq!(sent["quoteTimestamp"], 1700000005000i64);
+    assert_eq!(sent["quoteAuthor"], "+420999888777");
+    assert_eq!(
+        sent["quoteMessage"], "\u{FFFC} do the trams run late?",
+        "the strip shows what they wrote, placeholder and all"
+    );
     let _ = std::fs::remove_dir_all(log_dir("mention"));
 
     // Same group, trigger word, nobody mentioned: silence.

@@ -40,6 +40,11 @@ stay_max_minutes = 30
 # `signal-cli listAccounts` prints it. A mention that matches nothing is logged.
 uuid = ""
 
+# Answer in a group as a reply to the message that asked, so the question and
+# the answer stay attached when several people are talking. Groups only: in a
+# one-to-one chat there is nothing to disambiguate. If the daemon refuses the
+# quote the reply still goes out unquoted, with a line in the journal.
+quote_replies = true
 typing_indicator = true
 read_receipts = true
 

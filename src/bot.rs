@@ -9,7 +9,7 @@ use crate::metrics::Metrics;
 use crate::persona;
 use crate::rpc::Rpc;
 use crate::search::Search;
-use crate::signal::{Api, Attachment, Incoming, Thread, parse_envelope};
+use crate::signal::{Api, Attachment, Incoming, Quote, Thread, parse_envelope};
 use crate::store::Store;
 use crate::summarize;
 use serde_json::{Value, json};
@@ -797,7 +797,7 @@ impl<'a> Bot<'a> {
             let (reply, installed) = self.install_character(inc);
             self.metrics
                 .incr("chai_replies_total", &[("path", "character")]);
-            self.say(&inc.thread, &reply)?;
+            self.say_to(inc, &reply)?;
             if installed && std::env::var_os("INVOCATION_ID").is_some() {
                 // Under systemd, Restart=always is the reload: the assembled
                 // system turn is built at startup on purpose, so the honest way
@@ -820,7 +820,7 @@ impl<'a> Bot<'a> {
             }
             self.metrics
                 .incr("chai_replies_total", &[("path", "picture")]);
-            return self.say(&inc.thread, &reply);
+            return self.say_to(inc, &reply);
         }
 
         // A voice note or a document with no caption: there is no prompt to
@@ -836,8 +836,8 @@ impl<'a> Bot<'a> {
             } else {
                 kinds.join(", ")
             };
-            return self.say(
-                &inc.thread,
+            return self.say_to(
+                inc,
                 &format!("I only look at pictures, and that was {what}."),
             );
         }
@@ -853,7 +853,7 @@ impl<'a> Bot<'a> {
                 }
                 .typing(&inc.thread, true);
             }
-            return self.say(&inc.thread, &reply);
+            return self.say_to(inc, &reply);
         }
 
         let turns: Vec<Turn> = self
@@ -887,11 +887,11 @@ impl<'a> Bot<'a> {
                 );
                 self.remember(&inc.thread, prompt, &reply);
                 self.metrics.incr("chai_replies_total", &[("path", "chat")]);
-                self.say(&inc.thread, &reply)
+                self.say_to(inc, &reply)
             }
             Err(e) => {
                 eprintln!("[chai] llm: {e}");
-                self.say(&inc.thread, &format!("(chaishire: {e})"))
+                self.say_to(inc, &format!("(chaishire: {e})"))
             }
         }
     }
@@ -1558,6 +1558,44 @@ impl<'a> Bot<'a> {
         });
         while h.len() > self.cfg.llm.history_turns * 2 {
             h.pop_front();
+        }
+    }
+
+    /// An answer to one particular message: quoted in a group so the two stay
+    /// together, plain everywhere else. A daemon that will not take the quote
+    /// must not cost the reply, so that falls back and says so once.
+    fn say_to(&mut self, inc: &Incoming, text: &str) -> Result<(), String> {
+        let quoting = self.cfg.signal.quote_replies
+            && matches!(inc.thread, Thread::Group(_))
+            && inc.timestamp > 0
+            && !inc.sender.trim().is_empty();
+        if !quoting {
+            return self.say(&inc.thread, text);
+        }
+        let quote = Quote {
+            timestamp: inc.timestamp,
+            author: &inc.sender,
+            // What the quoted strip shows. Long pastes are cut: the preview is
+            // a line in a client, not the message again.
+            text: &truncate(&inc.text, 300),
+        };
+        let sent = Api {
+            rpc: &mut self.rpc.lock().expect("rpc lock"),
+            account: self.cfg.signal.account.clone(),
+        }
+        .reply(&inc.thread, text, &quote);
+        match sent {
+            Ok(ts) => {
+                self.own_sent.push_back(ts);
+                while self.own_sent.len() > 64 {
+                    self.own_sent.pop_front();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("[chai] quoted reply refused ({e}); sending it plainly");
+                self.say(&inc.thread, text)
+            }
         }
     }
 

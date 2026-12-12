@@ -139,6 +139,12 @@ pub struct Signal {
     /// and 0 disables /stay entirely.
     #[serde(default = "default_stay_max_minutes")]
     pub stay_max_minutes: i64,
+    /// Answer in a group as a reply to the message that asked, so the question
+    /// and the answer stay attached. Groups only: in a one-to-one chat there is
+    /// nothing to disambiguate and the quoted strip is noise. If the daemon
+    /// refuses the quote the reply still goes out, unquoted, with a log line.
+    #[serde(default = "yes")]
+    pub quote_replies: bool,
     #[serde(default = "yes")]
     pub typing_indicator: bool,
     #[serde(default = "yes")]

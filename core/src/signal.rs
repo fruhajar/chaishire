@@ -216,6 +216,13 @@ fn nonempty(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// The message a reply hangs off: its timestamp, who wrote it, and what it said.
+pub struct Quote<'a> {
+    pub timestamp: i64,
+    pub author: &'a str,
+    pub text: &'a str,
+}
+
 pub struct Api<'a> {
     pub rpc: &'a mut Rpc,
     pub account: String,
@@ -261,6 +268,20 @@ impl Api<'_> {
     pub fn send(&mut self, thread: &Thread, text: &str) -> Result<i64, String> {
         let mut params = self.target(thread);
         params["message"] = Value::String(text.to_string());
+        let res = self.rpc.call("send", params)?;
+        Ok(res.get("timestamp").and_then(Value::as_i64).unwrap_or(0))
+    }
+
+    /// The same, as a reply hanging off the message being answered, so a busy
+    /// group keeps the question and the answer together. `quote.text` is what
+    /// clients show in the quoted strip, which is why the original text goes
+    /// back out with it.
+    pub fn reply(&mut self, thread: &Thread, text: &str, quote: &Quote<'_>) -> Result<i64, String> {
+        let mut params = self.target(thread);
+        params["message"] = Value::String(text.to_string());
+        params["quoteTimestamp"] = Value::from(quote.timestamp);
+        params["quoteAuthor"] = Value::String(quote.author.to_string());
+        params["quoteMessage"] = Value::String(quote.text.to_string());
         let res = self.rpc.call("send", params)?;
         Ok(res.get("timestamp").and_then(Value::as_i64).unwrap_or(0))
     }

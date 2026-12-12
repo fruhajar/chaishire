@@ -377,7 +377,9 @@ the replies. Until that is done this is machinery with no evidence behind it.
 - `/fact-check` on a quoted message rather than only on typed text. Needs the
   quote parsed out of the envelope, which `signal.rs` does not read yet.
 - Mention sending wired up, pending the `mention` versus `mentions` wire-format
-  probe.
+  probe. Separate from quoted replies, which landed at 0.16.0 and are on by
+  default: a quote attaches the answer to the question, a mention notifies the
+  person, and only the second one needs that probe.
 - The logging re-evaluation already flagged: retention is the only bound on how
   far back a new group member can summarise, the log doubles as the corpus any
   injection would mine, and deleted messages persist in it. The analysis

@@ -48,6 +48,9 @@ encryption.
 - Logs what it sees so `/summarize` can look back further than the few turns it
   keeps in memory.
 - Sends a read receipt and a typing indicator so you know it picked the message up.
+- **Answers in a group as a reply to the message that asked**, so the question and
+  the answer stay attached when several people are talking. `quote_replies = false`
+  turns it off, and a one-to-one chat is never quoted.
 - **Every message it declines says why** in the journal. Silence with no reason
   printed means the message never arrived, which is a different problem.
 
