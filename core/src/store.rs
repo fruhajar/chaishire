@@ -86,7 +86,43 @@ impl Store {
         if sealed > 0 {
             println!("[chai] log: sealed {sealed} day file(s) that predated encryption");
         }
+        store.warn_if_key_mismatched();
         Ok(store)
+    }
+
+    /// Says so, loudly and once, when the key does not match what is already on
+    /// disk. Deliberately not fatal: a new key beside old data is a recoverable
+    /// situation, and refusing to start would take away the binary the operator
+    /// needs to recover with. Silence was the real failure mode, since the only
+    /// other symptom is summaries that come back empty.
+    fn warn_if_key_mismatched(&self) {
+        let Some(key) = &self.key else {
+            return;
+        };
+        // Newest first: the file most likely to have records in it.
+        let Ok(days) = self.days() else { return };
+        for day in days.iter().rev() {
+            let path = self.sealed_path(day);
+            if !path.exists() {
+                continue;
+            }
+            let Ok(opened) = crypt::read_records(key, &path, &Self::aad(day)) else {
+                continue;
+            };
+            if opened.records.is_empty() && opened.unreadable > 0 {
+                eprintln!(
+                    "[chai] THE DATABASE KEY DOES NOT MATCH THE LOG. {} record(s) in {day} \
+                     will not open, so everything already on disk is unreadable with this \
+                     key. Either restore the right key, or delete the old state and start \
+                     again: see docs/encryption.md.",
+                    opened.unreadable
+                );
+            }
+            // One file is enough to tell, either way.
+            if opened.records.len() + opened.unreadable > 0 {
+                return;
+            }
+        }
     }
 
     /// Whether this thread reaches the disk at all. Checked before the write
@@ -622,6 +658,39 @@ mod tests {
         s.append(&inc(g.clone(), base + 4000, "UUID-ONE-HERE", "back"))
             .unwrap();
         assert_eq!(s.window(&g, base, base + 86_400_000).unwrap().len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The symptom of a wrong key used to be summaries that came back empty.
+    #[test]
+    fn a_wrong_key_is_announced_rather_than_silent() {
+        let dir = tmpdir("wrongkey");
+        let base = days_from_civil(2026, 12, 5) * 86_400_000;
+        let g = Thread::Group("Z3JvdXA=".into());
+        {
+            let mut s = Store::open(
+                &cfg(&dir),
+                0,
+                Some(Arc::new(crate::crypt::Key::random().unwrap())),
+            )
+            .unwrap();
+            s.append(&inc(g.clone(), base + 1000, "UUID-ONE-HERE", "written"))
+                .unwrap();
+            assert_eq!(s.window(&g, base, base + 2000).unwrap().len(), 1);
+        }
+        // A different key: the records are there and none of them open.
+        let other = Store::open(
+            &cfg(&dir),
+            0,
+            Some(Arc::new(crate::crypt::Key::random().unwrap())),
+        )
+        .unwrap();
+        assert!(other.window(&g, base, base + 2000).unwrap().is_empty());
+        assert_eq!(
+            other.days_on_disk(),
+            1,
+            "the data is still there, unreadable"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

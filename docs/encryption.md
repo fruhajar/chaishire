@@ -127,12 +127,46 @@ goes missing in between.
 Nothing migrates personas or corpus files, because they did not exist before
 encryption did.
 
+## Getting the key back out of the TPM
+
+If the only copy is the sealed credential, it is still recoverable **on that
+machine, while its boot state is unchanged**. Two things to try, in order:
+
+```sh
+ls -l ~/.local/state/chaishire/db.key                 # still there? back up the hex now
+systemd-creds decrypt --name=chai-db-key ~/.config/chaishire/chai-db-key.cred -
+```
+
+The second prints the hex key on stdout. Put it somewhere off the machine, which
+is the backup that sealing was supposed to be paired with. It needs the same user
+and TPM access, which is exactly what the service already has, so if the bot
+starts the decrypt works.
+
 ## Losing the key
 
 The log, the analysis database and every persona become unreadable, including by
-you. There is no recovery path and there is deliberately no second copy on the
-machine. `rm -rf ~/.local/state/chaishire` and start again, or restore the key
-from wherever you backed it up.
+you. There is no recovery path and deliberately no second copy on the machine.
+
+The bot says so rather than behaving oddly: a start that finds sealed records it
+cannot open prints `THE DATABASE KEY DOES NOT MATCH THE LOG` with the day and the
+count, because the only other symptom is summaries that come back empty.
+
+Starting again is cheap as long as nothing has accumulated yet:
+
+```sh
+systemctl --user stop chaishire
+rm -rf ~/.local/state/chaishire/log ~/.local/state/chaishire/corpus ~/.local/state/chaishire/personas
+rm -f  ~/.local/state/chaishire/db.key ~/.config/chaishire/chai-db-key.cred
+chaishire --keygen
+# back the hex up off the machine, then seal it again if you want to
+systemctl --user start chaishire
+```
+
+What that costs: the message log, so `/summarize` loses whatever window it had;
+the analysis database, which is empty unless personas were on; and any personas,
+which is nothing until the first build. What survives: the exclusion list that
+`/forget me` writes, which is deliberately plain text, and the character card,
+which is not sealed because signal-cli has to read it.
 
 ## Checking it
 
