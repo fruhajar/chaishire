@@ -201,6 +201,29 @@ is prefill tokens per attempt.
 3. Only then the Signal front: `/code` in a DM, the 2B restating the brief, the
    confirmation step, the result arriving unprompted.
 
+**Where it hooks into figorch, from a read of `harness/src/run.rs` on 2026-12-12.**
+Deferred while figorch is itself being upgraded, so this is a survey and not a
+plan to apply blind; re-read that file before acting on any of it.
+
+- Reusable as-is: the project profile, the brief, the artifacts directory and
+  `events.jsonl`, and most of the gate sequence. Preflight `g0_brief_valid`,
+  `g0_caveat`, `g1_checker_present`, `g1_baseline_in` and the baseline
+  `run_acceptance` all apply to a local model unchanged, as do post-run
+  `g6_scope` and the final acceptance.
+- Not reusable: the prompt renderer, which is built around CLI tool permissions;
+  the `stream.jsonl` parsing, the compaction detection and the transcript cost
+  rollup, all of which are Claude-CLI artifacts. A local run has no dollar cost
+  and no compaction, so those become token counts from the backend's own `usage`.
+- Not applicable: `g1_check_reachable` and `g2_fan_out`. Allowed tools and worker
+  fan-out are meaningless when the protocol is a diff and there is one model.
+- Settings belong in `doctrine.json` under their own section, because the runbook
+  is explicit that rules live in that file and never in a prompt.
+- The patch protocol is the right shape for that repository's own rules rather
+  than a convenience: `AGENTS.md` says nothing may be enforced by prompt if the
+  supervisor can enforce it, and leases and retry limits are supervisor-side by
+  design. A diff applied only inside the lease, with a fixed attempt count and
+  the acceptance command as the judge, is that rule taken literally.
+
 **The topology, later.** A minimal front model on the phone or another client for
 triage and lease drafting, a thinking or coding model on the ThinkPad, and the
 option of a rented box when a milestone is too big for four cores. Renting
