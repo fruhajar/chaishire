@@ -49,9 +49,11 @@ appearance when two prompts describe it.
 | Vision | `vision.url` is set and the vision unit serves the abliterated 2B with no paired projector, so this is the pairing question running live and unobserved. Send it a picture |
 | End-to-end picture test through Signal, six cases | waiting on the above |
 | Prompt token count for a real photo, to decide `-c 4096` | the one number never measured |
-| Personas | off. Nothing is collected, nothing is built, and `/persona` says so |
+| Personas | **on** as of tonight, with `across_groups = true`, so collection is running in every group the account is in |
+| Telling the rooms | done out of band, by hand. Announcing it from the bot on first collection was written, tried and **dropped by decision**: a code path that posts unsolicited into every group, for something already handled. The notice still goes out on the first `/persona refresh` in a room |
 | `in_replies = true` measured on a real group | the number that decides whether a persona is affordable per message |
-| `across_groups = true` | shipped and untried; the notice changes with it |
+| `across_groups = true` | on. One identity per person across rooms |
+| `in_replies` | still false, so personas are built and never used. That is the next switch, and the one worth watching the per-request token line for |
 
 ## A. Finish the monitoring loop
 
