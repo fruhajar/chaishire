@@ -149,8 +149,21 @@ fn config(name: &str, socket: &str, llm_url: &str) -> Config {
     config_extra(name, socket, llm_url, "")
 }
 
+/// Every plumbing test runs with a database key, so the sealed path is what
+/// gets covered rather than the plaintext fallback.
+fn test_key(name: &str) -> Option<std::sync::Arc<chaishire::crypt::Key>> {
+    let path = log_dir(name).join("db.key");
+    chaishire::crypt::write_key_file(&path).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    Some(std::sync::Arc::new(
+        chaishire::crypt::Key::from_hex(&raw).unwrap(),
+    ))
+}
+
 fn config_extra(name: &str, socket: &str, llm_url: &str, extra: &str) -> Config {
     let path = std::env::temp_dir().join(format!("chai-{name}-{}.toml", std::process::id()));
+    // Before the config is loaded, because the bot expects to find it.
+    let _ = test_key(name);
     std::fs::write(
         &path,
         format!(
@@ -163,6 +176,9 @@ socket = "{socket}"
 [llm]
 url = "{llm_url}"
 system = "be brief"
+
+[crypt]
+key_file = "{log}/db.key"
 
 [store]
 dir = "{log}"
@@ -391,6 +407,11 @@ fn usage_answers_without_the_model() {
     ] {
         assert!(reply.contains(cmd), "{cmd} missing from /usage: {reply}");
     }
+    // Being able to ask a bot to forget you is assumed, not advertised.
+    assert!(
+        !reply.contains("/forget"),
+        "/forget should not be listed: {reply}"
+    );
     assert!(
         asked
             .recv_timeout(std::time::Duration::from_millis(300))
@@ -433,7 +454,7 @@ fn summarize_feeds_the_log_to_the_model() {
 
     // Seed the log as if the bot had been listening all day.
     {
-        let mut store = Store::open(&cfg.store, 0).unwrap();
+        let mut store = Store::open(&cfg.store, 0, test_key("summ")).unwrap();
         for (i, text) in ["the parts arrived", "meet at six then"].iter().enumerate() {
             store
                 .append(&Incoming {
@@ -788,7 +809,7 @@ fn long_windows_are_chunked_and_reduced() {
     let cfg = config_extra("chunked", &socket, &llm_url, "");
 
     {
-        let mut store = Store::open(&cfg.store, 0).unwrap();
+        let mut store = Store::open(&cfg.store, 0, test_key("chunked")).unwrap();
         // ~2.4 KB of transcript against a 1200 char budget: at least two parts
         for i in 0..40 {
             store
@@ -1094,7 +1115,7 @@ fn forget_me_scrubs_the_log_and_stops_collecting() {
     let seeded = now_ms() - 3_600_000;
 
     {
-        let mut store = Store::open(&cfg.store, 0).unwrap();
+        let mut store = Store::open(&cfg.store, 0, test_key("forget")).unwrap();
         for (i, text) in ["the parts arrived", "meet at six then"].iter().enumerate() {
             store
                 .append(&Incoming {
@@ -1133,10 +1154,19 @@ fn forget_me_scrubs_the_log_and_stops_collecting() {
     );
 
     let dir = log_dir("forget");
-    let day = dir.join(format!("{}.jsonl", local_date(seeded, 0)));
-    let left = std::fs::read_to_string(&day).unwrap_or_default();
-    for gone in ["the parts arrived", "meet at six then", "/forget me"] {
-        assert!(!left.contains(gone), "{gone:?} survived the scrub: {left}");
+    // The day file is sealed, so this reads it back through the store rather
+    // than grepping it, and then greps the bytes to prove they were sealed.
+    let left = Store::open(&cfg.store, 0, test_key("forget"))
+        .unwrap()
+        .window(&Thread::SelfNote, seeded - 86_400_000, now_ms() + 1000)
+        .unwrap();
+    assert!(left.is_empty(), "{left:?} survived the scrub");
+    let raw = std::fs::read(dir.join(format!("{}.chai", local_date(seeded, 0)))).unwrap();
+    for gone in ["the parts arrived", "+420111222333"] {
+        assert!(
+            !raw.windows(gone.len()).any(|w| w == gone.as_bytes()),
+            "{gone:?} is on disk in the clear"
+        );
     }
     // and the exclusion is on disk, so a restart keeps honouring it
     let forgotten = std::fs::read_to_string(dir.join("forgotten")).unwrap();

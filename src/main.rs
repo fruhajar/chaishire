@@ -1,4 +1,4 @@
-use chaishire::{bot, config, llm, metrics, rpc};
+use chaishire::{bot, config, crypt, llm, metrics, persona, rpc};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,13 +8,20 @@ fn main() -> ExitCode {
     let mut path: Option<PathBuf> = None;
     let mut once = false;
     let mut check = false;
+    let mut keygen = false;
+    let mut export: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-c" | "--config" => path = args.next().map(PathBuf::from),
             "--once" => once = true,
             "--check" => check = true,
+            "--keygen" => keygen = true,
+            "--export-cards" => export = args.next().map(PathBuf::from),
             "-h" | "--help" => {
-                println!("chaishire [--config PATH] [--once] [--check]");
+                println!(
+                    "chaishire [--config PATH] [--once] [--check] [--keygen] \
+                     [--export-cards DIR]"
+                );
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -24,6 +31,26 @@ fn main() -> ExitCode {
         }
     }
     let path = path.unwrap_or_else(default_config_path);
+
+    if keygen {
+        return match make_key(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(dir) = export {
+        return match export_cards(&path, &dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if check {
         return match describe(&path) {
@@ -90,6 +117,18 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
         }
     };
     println!(
+        "  database     {}",
+        match crypt::load(&cfg.crypt) {
+            Ok(Some(_)) => format!("sealed, key from {}", key_source(&cfg.crypt)),
+            Ok(None) if cfg.crypt.required => format!(
+                "NO KEY and crypt.required: start refused. chaishire --keygen writes {}",
+                cfg.crypt.key_file
+            ),
+            Ok(None) => "NOT ENCRYPTED (crypt.required = false)".to_string(),
+            Err(e) => format!("key unusable: {e}"),
+        }
+    );
+    println!(
         "  personas     {}",
         if !cfg.persona.enabled {
             "off".to_string()
@@ -106,6 +145,17 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
                     "not used"
                 }
             )
+        }
+    );
+    println!(
+        "  corpus       {}",
+        if cfg.persona.enabled {
+            format!(
+                "{} ({} day retention)",
+                cfg.persona.corpus_dir, cfg.persona.corpus_retention_days
+            )
+        } else {
+            "off".to_string()
         }
     );
     println!("  metrics      {}", off_or(cfg.metrics.listen.trim()));
@@ -125,8 +175,87 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The database key, once, before anything can write a message down. A bot that
+/// starts without one and logs in the clear is the failure this prevents, which
+/// is why it is a refusal and not a warning.
+fn make_key(path: &std::path::Path) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    let key_path = std::path::Path::new(&cfg.crypt.key_file);
+    if crypt::write_key_file(key_path)? {
+        println!("[chai] wrote a new database key to {}", key_path.display());
+        println!(
+            "[chai] back it up somewhere else: without it the log, the analysis database \
+             and every persona are unreadable, including by you"
+        );
+    } else {
+        println!(
+            "[chai] {} already exists, leaving it alone",
+            key_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Cards out of the vault and into a directory, in the clear, because that is
+/// what an export is. Deliberately a command somebody has to run rather than a
+/// file left lying around next to the sealed ones.
+fn export_cards(path: &std::path::Path, dir: &std::path::Path) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    let key = crypt::load(&cfg.crypt)?.ok_or("no database key, so there is nothing to read")?;
+    let vault = persona::Vault::open(
+        std::path::Path::new(&cfg.persona.dir),
+        std::sync::Arc::new(key),
+    )?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut done = 0;
+    for p in vault.all()? {
+        let Some(card) = vault.card_json(&p.group, &p.subject)? else {
+            continue;
+        };
+        // Named after the person, since that is the only thing on a card, and
+        // sanitised because a display name comes from a message.
+        let name: String = p
+            .display
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        let out = dir.join(format!("{}-{}.json", name.trim_matches('-'), p.revisions));
+        std::fs::write(&out, format!("{card:#}\n"))
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("[chai] {}", out.display());
+        done += 1;
+    }
+    println!(
+        "[chai] exported {done} card(s) in the clear into {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Which of the three the key came from, so a surprise is visible in --check
+/// rather than at the first message.
+fn key_source(cfg: &config::Crypt) -> String {
+    if std::env::var("CREDENTIALS_DIRECTORY")
+        .is_ok_and(|d| std::path::Path::new(&d).join(&cfg.credential).exists())
+    {
+        return format!("the systemd credential {}", cfg.credential);
+    }
+    if std::env::var(&cfg.env).is_ok_and(|v| !v.trim().is_empty()) {
+        return format!("${}", cfg.env);
+    }
+    cfg.key_file.clone()
+}
+
 fn run(path: &std::path::Path, once: bool) -> Result<(), String> {
     let cfg = config::Config::load(path)?;
+    if cfg.crypt.required && crypt::load(&cfg.crypt)?.is_none() {
+        return Err(format!(
+            "no database key: the log and the analysis database would be written in the \
+             clear. Run `chaishire --keygen --config {}`, or set crypt.required = false to \
+             say that is what you want",
+            path.display()
+        ));
+    }
     // signal-cli daemons on SIGNAL_ACCOUNT while this binary answers for
     // signal.account. Different values means the socket carries one account's
     // messages and the bot compares them against another: no mention of itself

@@ -131,6 +131,10 @@ CHAI_VISION_MODEL=$vision
 CHAI_VISION_MMPROJ=$mmproj
 EOF
     echo "model: $model${vision:+, vision: $vision}"
+    # Before the units start: chaishire refuses to run without a key rather
+    # than write anybody's messages in the clear.
+    cmd_key
+
     install -m644 "$HERE"/*.service "$UNIT_DIR/"
     systemctl --user daemon-reload
     systemctl --user enable llama-server.service signal-cli.service chaishire.service \
@@ -157,6 +161,35 @@ EOF
 # Cargo.lock whenever its resolver differs, which blocks every pull. So this
 # discards tracked changes rather than merging them. It lists what goes first,
 # and refuses if anything but build churn is dirty.
+# The database key. Written once and never rewritten, because a lost key is
+# unreadable data: the log, the analysis database and every persona.
+cmd_key() {
+    local bin="$HOME/.local/bin/chaishire"
+    local conf="$CONF_DIR/chaishire.toml"
+    [[ -x "$bin" ]] || { echo "no $bin yet: run setup.sh install" >&2; return 1; }
+    "$bin" --keygen --config "$conf"
+    local key
+    key="$(sed -n 's/^key_file = "\(.*\)"/\1/p' "$conf" | head -1)"
+    key="${key/\$HOME/$HOME}"
+    key="${key:-$HOME/.local/state/chaishire/db.key}"
+    if [[ -f "$key" ]] && command -v systemd-creds >/dev/null 2>&1; then
+        echo
+        echo "To seal it to this machine's TPM instead of leaving it on the disk:"
+        echo "  systemd-creds encrypt --name=chai-db-key $key $CONF_DIR/chai-db-key.cred"
+        echo "then add to $UNIT_DIR/chaishire.service under [Service]:"
+        echo "  LoadCredentialEncrypted=chai-db-key:$CONF_DIR/chai-db-key.cred"
+        echo "and delete $key. docs/encryption.md explains what that buys."
+    fi
+}
+
+# Cards out of the vault and into a directory, in the clear. Deliberately a
+# command rather than files left beside the sealed ones.
+cmd_cards() {
+    local into="${1:-$HOME/chaishire-cards}"
+    "$HOME/.local/bin/chaishire" --export-cards "$into" \
+        --config "$CONF_DIR/chaishire.toml"
+}
+
 cmd_update() {
     local branch
     branch="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
@@ -322,8 +355,10 @@ case "${1:-check}" in
     start)   cmd_start ;;
     units)   cmd_units ;;
     update)  cmd_update ;;
+    key)     cmd_key ;;
+    cards)   cmd_cards "${2:-}" ;;
     model)   cmd_model "${2:-}" ;;
     vision)  shift || true; cmd_vision "$@" ;;
     account) cmd_account "${2:-}" ;;
-    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|model [REPO:QUANT]|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
+    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|key|cards [DIR]|model [REPO:QUANT]|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
 esac

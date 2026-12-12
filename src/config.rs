@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 // Re-exported so [store] and [search] stay part of this config's surface.
-pub use chaishire_core::config::{LogScope, Persona, Search, Store};
+pub use chaishire_core::config::{Crypt, LogScope, Persona, Search, Store};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -15,6 +15,8 @@ pub struct Config {
     pub search: Search,
     #[serde(default)]
     pub persona: Persona,
+    #[serde(default)]
+    pub crypt: Crypt,
     #[serde(default)]
     pub vision: Vision,
     #[serde(default)]
@@ -289,6 +291,8 @@ impl Config {
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
         cfg.persona.dir = expand(&cfg.persona.dir);
+        cfg.persona.corpus_dir = expand(&cfg.persona.corpus_dir);
+        cfg.crypt.key_file = expand(&cfg.crypt.key_file);
         cfg.vision.attachments_dir = expand(&cfg.vision.attachments_dir);
         if cfg.vision.model.trim().is_empty() {
             // chaishire.service reads the same EnvironmentFile that starts the

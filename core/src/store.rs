@@ -1,19 +1,25 @@
 //! Append-only log of everything the bot sees, so /summarize can look further
-//! back than the few turns it keeps in memory. One JSONL file per local day,
-//! which makes both the windowed read and the retention sweep file operations.
+//! back than the few turns it keeps in memory. One file per local day, which
+//! makes both the windowed read and the retention sweep file operations.
 //!
-//! This holds other people's messages, so the directory is 0700 and the files
-//! 0600, and retention_days is enforced rather than advisory.
+//! This holds other people's messages, so every record is sealed with the
+//! database key (see `crypt`), the directory is 0700, the files are 0600, and
+//! retention_days is enforced rather than advisory. Without a key the old
+//! plaintext `.jsonl` form is still written and read, which is what
+//! `crypt.required = false` means; day files from before encryption are
+//! migrated into sealed `.chai` files when the key first appears.
 
 use crate::clock::{days_in, local_date};
 use crate::config::{LogScope, Store as StoreCfg};
 use crate::consent::Excluded;
+use crate::crypt::{self, Key};
 use crate::signal::{Incoming, Thread};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct Store {
     dir: PathBuf,
@@ -26,6 +32,8 @@ pub struct Store {
     /// Consulted on every append, because that is where a request to be
     /// forgotten actually takes effect.
     excluded: Excluded,
+    /// None only when the operator turned encryption off on purpose.
+    key: Option<Arc<Key>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +57,7 @@ pub fn key(thread: &Thread) -> String {
 }
 
 impl Store {
-    pub fn open(cfg: &StoreCfg, offset_secs: i64) -> Result<Self, String> {
+    pub fn open(cfg: &StoreCfg, offset_secs: i64, key: Option<Arc<Key>>) -> Result<Self, String> {
         let dir = PathBuf::from(&cfg.dir);
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
@@ -68,10 +76,15 @@ impl Store {
             offset_secs,
             last_day: String::new(),
             excluded,
+            key,
         };
         let dropped = store.prune()?;
         if dropped > 0 {
             println!("[chai] log: dropped {dropped} day(s) past retention");
+        }
+        let sealed = store.migrate()?;
+        if sealed > 0 {
+            println!("[chai] log: sealed {sealed} day file(s) that predated encryption");
         }
         Ok(store)
     }
@@ -87,8 +100,43 @@ impl Store {
         }
     }
 
-    fn path(&self, day: &str) -> PathBuf {
+    fn sealed_path(&self, day: &str) -> PathBuf {
+        self.dir.join(format!("{day}.chai"))
+    }
+
+    fn plain_path(&self, day: &str) -> PathBuf {
         self.dir.join(format!("{day}.jsonl"))
+    }
+
+    /// Binds a record to its day, so a sealed line cannot be moved into another
+    /// day's file without the open failing.
+    fn aad(day: &str) -> String {
+        format!("chai-log-v1:{day}")
+    }
+
+    /// One day's records as the JSON lines they were written as, whichever form
+    /// the file is in. Both can exist while a migration is interrupted, so both
+    /// are read.
+    fn day_lines(&self, day: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        if let Some(key) = &self.key {
+            let opened = crypt::read_records(key, &self.sealed_path(day), &Self::aad(day))?;
+            if opened.unreadable > 0 {
+                eprintln!(
+                    "[chai] log: {} record(s) in {day} would not open; wrong key, or edited",
+                    opened.unreadable
+                );
+            }
+            for rec in opened.records {
+                if let Ok(line) = String::from_utf8(rec) {
+                    out.push(line);
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(self.plain_path(day)) {
+            out.extend(raw.lines().map(str::to_string));
+        }
+        Ok(out)
     }
 
     pub fn append(&mut self, inc: &Incoming) -> Result<(), String> {
@@ -109,7 +157,16 @@ impl Store {
             "name": inc.sender_name,
             "text": inc.text,
         });
-        let path = self.path(&day);
+        let line = line.to_string();
+        if let Some(key) = &self.key {
+            return crypt::append_record(
+                key,
+                &self.sealed_path(&day),
+                &Self::aad(&day),
+                line.as_bytes(),
+            );
+        }
+        let path = self.plain_path(&day);
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -119,16 +176,62 @@ impl Store {
         writeln!(f, "{line}").map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Rewrites plaintext day files as sealed ones, once, when a key first
+    /// exists. Idempotent by content: a crash between the rename and the unlink
+    /// cannot duplicate records, because the merge drops lines the sealed file
+    /// already has.
+    fn migrate(&self) -> Result<usize, String> {
+        let Some(key) = &self.key else {
+            return Ok(0);
+        };
+        let mut done = 0;
+        for entry in fs::read_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(day) = day_stem(&path) else {
+                continue;
+            };
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let aad = Self::aad(&day);
+            let sealed = self.sealed_path(&day);
+            let mut lines: Vec<String> = crypt::read_records(key, &sealed, &aad)
+                .map(|o| {
+                    o.records
+                        .into_iter()
+                        .filter_map(|r| String::from_utf8(r).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for line in raw.lines() {
+                if !line.trim().is_empty() && !lines.iter().any(|l| l == line) {
+                    lines.push(line.to_string());
+                }
+            }
+            let tmp = self.dir.join(format!("{day}.chai.new"));
+            let _ = fs::remove_file(&tmp);
+            for line in &lines {
+                crypt::append_record(key, &tmp, &aad, line.as_bytes())?;
+            }
+            fs::rename(&tmp, &sealed).map_err(|e| format!("{}: {e}", sealed.display()))?;
+            fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            done += 1;
+        }
+        Ok(done)
+    }
+
     /// Messages in one thread inside [from, to), oldest first.
     pub fn window(&self, thread: &Thread, from: i64, to: i64) -> Result<Vec<Logged>, String> {
         let want = key(thread);
         let mut out = Vec::new();
         for day in days_in(from, to, self.offset_secs) {
-            let path = self.path(&day);
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue; // a quiet day simply has no file
-            };
-            for line in raw.lines() {
+            // A quiet day simply has no file, and day_lines says so with an
+            // empty vector rather than an error.
+            for line in self.day_lines(&day)? {
+                let line = line.as_str();
                 let Ok(v) = serde_json::from_str::<Value>(line) else {
                     continue; // a torn last line after a kill, not worth failing over
                 };
@@ -189,33 +292,43 @@ impl Store {
         self.excluded.remove(sender)
     }
 
-    /// Rewrites every day file without this sender's lines. A rename over the
-    /// original, so a crash mid-write leaves the old file rather than half a
-    /// file.
+    /// Rewrites every day file without this sender's lines, through a temp file
+    /// and a rename, so a crash leaves the old file rather than half of one.
+    /// The two forms are scrubbed separately: a merged rewrite would duplicate
+    /// records on a day that is half migrated.
     fn scrub(&self, sender: &str) -> Result<usize, String> {
         let mut removed = 0;
-        for entry in fs::read_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if day_stem(&path).is_none() {
-                continue;
+        for day in self.days()? {
+            if let Some(key) = &self.key {
+                let path = self.sealed_path(&day);
+                let aad = Self::aad(&day);
+                let kept: Vec<Vec<u8>> = crypt::read_records(key, &path, &aad)?
+                    .records
+                    .into_iter()
+                    .filter(|r| !std::str::from_utf8(r).is_ok_and(|line| is_from(line, sender)))
+                    .collect();
+                let before = crypt::read_records(key, &path, &aad)?.records.len();
+                if before > kept.len() {
+                    let tmp = self.dir.join(format!("{day}.chai.new"));
+                    let _ = fs::remove_file(&tmp);
+                    for rec in &kept {
+                        crypt::append_record(key, &tmp, &aad, rec)?;
+                    }
+                    if kept.is_empty() {
+                        // An empty sealed file is a file with a header and no
+                        // records, which reads back as a quiet day.
+                        crypt::write_header(&tmp)?;
+                    }
+                    fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    removed += before - kept.len();
+                }
             }
+            let path = self.plain_path(&day);
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
-            let mut kept = String::with_capacity(raw.len());
-            let mut dropped = 0;
-            for line in raw.lines() {
-                let theirs = serde_json::from_str::<Value>(line)
-                    .ok()
-                    .and_then(|v| v.get("sender").and_then(Value::as_str).map(|s| s == sender))
-                    .unwrap_or(false);
-                if theirs {
-                    dropped += 1;
-                    continue;
-                }
-                kept.push_str(line);
-                kept.push('\n');
-            }
+            let kept: Vec<&str> = raw.lines().filter(|l| !is_from(l, sender)).collect();
+            let dropped = raw.lines().count() - kept.len();
             if dropped == 0 {
                 continue;
             }
@@ -227,12 +340,25 @@ impl Store {
                 .mode(0o600)
                 .open(&tmp)
                 .map_err(|e| format!("{}: {e}", tmp.display()))?;
-            f.write_all(kept.as_bytes())
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            for line in kept {
+                writeln!(f, "{line}").map_err(|e| format!("{}: {e}", tmp.display()))?;
+            }
             fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
             removed += dropped;
         }
         Ok(removed)
+    }
+
+    /// Every day that has a file of either form, newest last, each one once.
+    fn days(&self) -> Result<Vec<String>, String> {
+        let mut days: Vec<String> = fs::read_dir(&self.dir)
+            .map_err(|e| format!("{}: {e}", self.dir.display()))?
+            .flatten()
+            .filter_map(|e| day_stem(&e.path()))
+            .collect();
+        days.sort();
+        days.dedup();
+        Ok(days)
     }
 
     /// Deletes day files older than retention_days. Returns how many went.
@@ -261,21 +387,30 @@ impl Store {
     }
 
     pub fn days_on_disk(&self) -> usize {
-        fs::read_dir(&self.dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| day_stem(&e.path()).is_some())
-                    .count()
-            })
-            .unwrap_or(0)
+        self.days().map(|d| d.len()).unwrap_or(0)
+    }
+
+    pub fn encrypted(&self) -> bool {
+        self.key.is_some()
     }
 }
 
-/// Only our own YYYY-MM-DD.jsonl files, so a stray file in the directory is
-/// never deleted by the retention sweep.
+/// Whether a logged line was written by this sender.
+fn is_from(line: &str, sender: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("sender").and_then(Value::as_str).map(|s| s == sender))
+        .unwrap_or(false)
+}
+
+/// Only our own day files, sealed or plaintext, so a stray file in the
+/// directory is never deleted by the retention sweep and a half-written
+/// `.chai.new` is never read as one.
 fn day_stem(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    let stem = name.strip_suffix(".jsonl")?;
+    let stem = name
+        .strip_suffix(".chai")
+        .or_else(|| name.strip_suffix(".jsonl"))?;
     let b = stem.as_bytes();
     let shaped = b.len() == 10
         && b[4] == b'-'
@@ -340,7 +475,7 @@ mod tests {
     #[test]
     fn windowed_read_filters_thread_and_time() {
         let dir = tmpdir("window");
-        let mut s = Store::open(&cfg(&dir), 0).unwrap();
+        let mut s = Store::open(&cfg(&dir), 0, None).unwrap();
         let base = days_from_civil(2026, 12, 5) * 86_400_000;
         let g = Thread::Group("Z3JvdXA=".into());
         s.append(&inc(g.clone(), base + 1000, "+4201", "first"))
@@ -379,7 +514,7 @@ mod tests {
         let dir = tmpdir("prune");
         let mut c = cfg(&dir);
         c.retention_days = 2;
-        let mut s = Store::open(&c, 0).unwrap();
+        let mut s = Store::open(&c, 0, None).unwrap();
         let now = crate::clock::now_ms();
         s.append(&inc(Thread::SelfNote, now, "+4201", "today"))
             .unwrap();
@@ -404,7 +539,7 @@ mod tests {
         let dir = tmpdir("scope");
         let mut c = cfg(&dir);
         c.scope = crate::config::LogScope::Groups;
-        let mut s = Store::open(&c, 0).unwrap();
+        let mut s = Store::open(&c, 0, None).unwrap();
         let now = crate::clock::now_ms();
         let group = Thread::Group("Z3JvdXA=".into());
 
@@ -437,7 +572,7 @@ mod tests {
         assert_eq!(s.window(&group, now - 1000, now + 1000).unwrap().len(), 1);
 
         c.scope = crate::config::LogScope::None;
-        let none = Store::open(&c, 0).unwrap();
+        let none = Store::open(&c, 0, None).unwrap();
         assert!(!none.logs(&group) && !none.logs(&Thread::SelfNote));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -447,7 +582,7 @@ mod tests {
     #[test]
     fn forgetting_a_sender_stops_the_log_and_scrubs_it() {
         let dir = tmpdir("forget");
-        let mut s = Store::open(&cfg(&dir), 0).unwrap();
+        let mut s = Store::open(&cfg(&dir), 0, None).unwrap();
         let base = days_from_civil(2026, 12, 5) * 86_400_000;
         let g = Thread::Group("Z3JvdXA=".into());
         s.append(&inc(g.clone(), base + 1000, "UUID-ONE-HERE", "mine"))
@@ -478,7 +613,7 @@ mod tests {
         );
         // and the exclusion outlives the process
         assert!(
-            Store::open(&cfg(&dir), 0)
+            Store::open(&cfg(&dir), 0, None)
                 .unwrap()
                 .forgotten("UUID-ONE-HERE")
         );
@@ -493,7 +628,7 @@ mod tests {
     #[test]
     fn files_are_private() {
         let dir = tmpdir("perms");
-        let mut s = Store::open(&cfg(&dir), 0).unwrap();
+        let mut s = Store::open(&cfg(&dir), 0, None).unwrap();
         s.append(&inc(
             Thread::SelfNote,
             crate::clock::now_ms(),
@@ -514,7 +649,7 @@ mod tests {
     #[test]
     fn torn_lines_are_skipped() {
         let dir = tmpdir("torn");
-        let mut s = Store::open(&cfg(&dir), 0).unwrap();
+        let mut s = Store::open(&cfg(&dir), 0, None).unwrap();
         let now = crate::clock::now_ms();
         s.append(&inc(Thread::SelfNote, now, "+4201", "good"))
             .unwrap();

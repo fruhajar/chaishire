@@ -127,6 +127,20 @@ retention_days = 14
 # Prefill is 50-150 tok/s here, so 4000 chars is 10-20s before the first word.
 summary_chars = 4000
 
+# Encryption at rest. Everything the bot writes down is sealed with this key:
+# the message log, the analysis database, every persona and every card. Without
+# a key it refuses to start rather than write anybody's messages in the clear,
+# which is what required = true means. `chaishire --keygen` writes one.
+#
+# The key is tried in three places, in this order: a systemd credential, which
+# systemd can seal to this machine's TPM; $CHAI_DB_KEY; then the key file. Only
+# the first is not handed over with the disk. See docs/encryption.md.
+[crypt]
+key_file = "$HOME/.local/state/chaishire/db.key"
+env = "CHAI_DB_KEY"
+credential = "chai-db-key"
+required = true
+
 # Personas compacted from the group logs, off by default. Turning this on is a
 # decision about the people in those groups and not a tuning knob: a persona is
 # a short profile of somebody, inferred from what they wrote without their
@@ -161,6 +175,20 @@ attempts = 2
 # measured: it is 200 tokens of prefill per message, and the cached prefix then
 # belongs to one speaker rather than to the thread.
 in_replies = false
+# The analysis database: each person's own replies filed under their tag, sealed
+# with the key above. It is separate from the log because it is the one store
+# that deliberately keeps longer than store.retention_days, and this number is
+# the real answer to "how long does the bot remember you". Enforced on startup
+# and once a day after that.
+corpus_dir = "$HOME/.local/state/chaishire/corpus"
+corpus_retention_days = 180
+# A persona older than this is revised, not rebuilt: from itself plus whatever
+# has been said since. Revisions happen while the worker has had nothing to do
+# for idle_secs, because the worker that would do it is the one that answers
+# messages.
+refresh_days = 7
+auto_update = true
+idle_secs = 300
 
 # A SearXNG instance for /news and /fact-check. Empty means both commands say
 # they are unavailable instead of inventing an answer. Plain http only: the bot

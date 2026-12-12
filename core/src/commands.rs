@@ -11,6 +11,10 @@ pub struct Spec {
     pub name: &'static str,
     pub args: &'static str,
     pub help: &'static str,
+    /// Works, is counted, and is left out of /usage. For the one command that
+    /// does not need advertising: being able to ask a bot to forget you is
+    /// assumed, and a list is for what somebody would not otherwise guess.
+    pub hidden: bool,
 }
 
 /// Single source of truth: /usage is generated from this, so a command cannot
@@ -20,66 +24,79 @@ pub const COMMANDS: &[Spec] = &[
         name: "usage",
         args: "",
         help: "this list",
+        hidden: false,
     },
     Spec {
         name: "introduce",
         args: "",
         help: "name, model and host",
+        hidden: false,
     },
     Spec {
         name: "joke",
         args: "[topic]",
         help: "one joke, local model",
+        hidden: false,
     },
     Spec {
         name: "pun",
         args: "[topic]",
         help: "one pun, local model",
+        hidden: false,
     },
     Spec {
         name: "news",
         args: "<topic>",
         help: "recent headlines, from search",
+        hidden: false,
     },
     Spec {
         name: "fact-check",
         args: "<claim>",
         help: "what search results say about a claim",
+        hidden: false,
     },
     Spec {
         name: "summarize",
         args: "[6h|2d|today|yesterday|2026-12-01..2026-12-03]",
         help: "this thread over a window, default 12h",
+        hidden: false,
     },
     Spec {
         name: "stay",
         args: "[minutes]",
         help: "answer this thread without being named, for a while",
+        hidden: false,
     },
     Spec {
         name: "shut",
         args: "",
         help: "stop staying, go back to being summoned",
+        hidden: false,
     },
     Spec {
         name: "reset",
         args: "",
         help: "forget this thread's memory",
+        hidden: false,
     },
     Spec {
         name: "persona",
         args: "[refresh]",
         help: "what I have gathered about you in this group",
+        hidden: false,
     },
     Spec {
         name: "forget",
         args: "me",
         help: "delete that and stop collecting, in every group",
+        hidden: true,
     },
     Spec {
         name: "status",
         args: "",
         help: "backend, model and log health",
+        hidden: false,
     },
 ];
 
@@ -119,7 +136,7 @@ pub fn usage(trigger: &str) -> String {
         out.push_str(&format!(" (in groups and DMs, prefix with \"{trigger}\")"));
     }
     out.push(':');
-    for c in COMMANDS {
+    for c in COMMANDS.iter().filter(|c| !c.hidden) {
         out.push_str(&format!("\n/{}", c.name));
         if !c.args.is_empty() {
             out.push(' ');
@@ -451,15 +468,20 @@ mod tests {
     }
 
     #[test]
-    fn usage_lists_every_command() {
+    fn usage_lists_every_command_but_the_hidden_one() {
         let u = usage("chai");
-        for c in COMMANDS {
+        for c in COMMANDS.iter().filter(|c| !c.hidden) {
             assert!(
                 u.contains(&format!("/{}", c.name)),
                 "{} missing from /usage",
                 c.name
             );
         }
+        // Hidden means hidden from the list, not gone: it still dispatches and
+        // still has a static name for the counter.
+        assert!(!u.contains("/forget"), "{u}");
+        assert_eq!(canonical("forget"), Some("forget"));
+        assert_eq!(split("/forget me").unwrap().0, "forget");
         assert!(usage("").starts_with("chaishire commands:"));
     }
 

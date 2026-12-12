@@ -8,6 +8,7 @@
 set -uo pipefail
 
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/chaishire"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SOCKET="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/signal-cli/socket"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -86,6 +87,35 @@ log_dir="$("$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --ch
     sed -n 's/.*log  *[A-Za-z]* in \([^ ]*\).*/\1/p' | head -1)"
 echo "log dir: ${log_dir:-unknown}"
 [[ -d "$log_dir" ]] && echo "  $(ls "$log_dir" | wc -l) day file(s), $(du -sh "$log_dir" 2>/dev/null | cut -f1)"
+if [[ -d "$log_dir" ]]; then
+    plain=$(find "$log_dir" -name '*.jsonl' 2>/dev/null | wc -l)
+    sealed=$(find "$log_dir" -name '*.chai' 2>/dev/null | wc -l)
+    echo "  $sealed sealed, $plain in the clear$([[ "$plain" != 0 ]] && echo " (restart to migrate them)")"
+    # Not the key's contents, only whether one is there and who can read it.
+    key="$log_dir/../db.key"
+    [[ -f "$key" ]] && echo "  key file: mode $(stat -c '%a' "$key"), $(stat -c '%U' "$key")"
+    grep -q '^LoadCredentialEncrypted=chai-db-key' "$UNIT_DIR/chaishire.service" 2>/dev/null &&
+        echo "  key from a systemd credential (sealed to this machine)"
+fi
+section "database"
+"$HOME/.local/bin/chaishire" --config "$CONF_DIR/chaishire.toml" --check 2>/dev/null |
+    sed -n 's/^  \(database\|personas\|corpus\) */: /p'
+for d in personas corpus; do
+    dir="$HOME/.local/state/chaishire/$d"
+    [[ -d "$dir" ]] || continue
+    echo "$d: $(ls "$dir" | wc -l) file(s), mode $(stat -c '%a' "$dir"), $(du -sh "$dir" 2>/dev/null | cut -f1)"
+    # Anything in there without the seal header would be a bug worth seeing.
+    bad=0
+    for f in "$dir"/*; do
+        [[ -f "$f" ]] || continue
+        [[ "$(head -c 5 "$f" 2>/dev/null)" == "CHAI1" ]] || bad=$((bad + 1))
+    done
+    [[ "$bad" != 0 ]] && echo "  $bad file(s) with no seal header"
+done
+[[ -f "$HOME/.local/state/chaishire/log/forgotten" ]] &&
+    echo "forgotten: $(grep -c '' "$HOME/.local/state/chaishire/log/forgotten") sender(s) excluded by request"
+
+section "attachments"
 att="$HOME/.local/share/signal-cli/attachments"
 echo "attachments: $([[ -d "$att" ]] && echo "$(ls "$att" 2>/dev/null | wc -l) file(s), $(du -sh "$att" 2>/dev/null | cut -f1)" || echo "no directory")"
 echo "free: $(df -h "$HOME" | awk 'NR==2{print $4" of "$2}'), mem: $(free -h | awk '/^Mem:/{print $7" available"}')"

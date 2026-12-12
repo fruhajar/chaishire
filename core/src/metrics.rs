@@ -81,6 +81,11 @@ const DESCS: &[Desc] = &[
         help: "Personas stored on disk, across all groups",
     },
     Desc {
+        name: "chai_persona_revisions_total",
+        kind: "counter",
+        help: "Persona revisions done while the worker was idle",
+    },
+    Desc {
         name: "chai_queue_waiting",
         kind: "gauge",
         help: "Messages queued behind the one being answered",

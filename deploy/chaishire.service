@@ -12,6 +12,29 @@ Type=simple
 # instead of producing a bot that silently recognises no mention of itself.
 EnvironmentFile=%h/.config/chaishire/env
 ExecStart=%h/.local/bin/chaishire --config %h/.config/chaishire/chaishire.toml
+# The database key, sealed to this machine, instead of a file next to the data
+# it decrypts. Uncomment after:
+#   systemd-creds encrypt --name=chai-db-key \
+#     %h/.local/state/chaishire/db.key %h/.config/chaishire/chai-db-key.cred
+# and then delete the plaintext key. See docs/encryption.md.
+#LoadCredentialEncrypted=chai-db-key:%h/.config/chaishire/chai-db-key.cred
+
+# The key lives in this process's memory, so no core dump may carry it to disk
+# and nothing it writes may be group or world readable. The rest is ordinary
+# sandboxing: this is a bot that talks to two local sockets and one local port.
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 # The socket may not exist yet on a cold boot; exiting and being restarted is
 # the whole reconnect strategy.
 Restart=always

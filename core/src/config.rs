@@ -55,6 +55,37 @@ pub struct Search {
     pub timeout_secs: u64,
 }
 
+/// Where the database key comes from, and whether running without one is
+/// allowed at all. Tried in order: the systemd credential, the environment,
+/// then the key file. The credential is the only one of the three that a stolen
+/// disk does not also hand over, because systemd can seal it to this machine's
+/// TPM. See docs/encryption.md.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Crypt {
+    #[serde(default = "default_key_file")]
+    pub key_file: String,
+    #[serde(default = "default_key_env")]
+    pub env: String,
+    #[serde(default = "default_key_credential")]
+    pub credential: String,
+    /// Refuse to start without a key rather than write anybody's messages in
+    /// the clear. Turning this off is a decision about the people in the log.
+    #[serde(default = "yes")]
+    pub required: bool,
+}
+
+impl Default for Crypt {
+    fn default() -> Self {
+        Self {
+            key_file: default_key_file(),
+            env: default_key_env(),
+            credential: default_key_credential(),
+            required: true,
+        }
+    }
+}
+
 /// Personas compacted from the group logs. Off by default, and that is a
 /// decision rather than a placeholder: a persona is a profile of a person,
 /// inferred from what they wrote without their having asked for it, and whether
@@ -96,6 +127,27 @@ pub struct Persona {
     /// prefix then belongs to one speaker rather than to the thread.
     #[serde(default)]
     pub in_replies: bool,
+    /// The analysis database: each person's own replies under their tag, sealed
+    /// with the database key. Separate from the log because it is the one store
+    /// that deliberately outlives store.retention_days.
+    #[serde(default = "default_corpus_dir")]
+    pub corpus_dir: String,
+    /// Enforced, like the log's. This is the real answer to "how long does the
+    /// bot remember you", so it is a number somebody has to choose.
+    #[serde(default = "default_corpus_retention")]
+    pub corpus_retention_days: i64,
+    /// A persona older than this is due for a revision.
+    #[serde(default = "default_refresh_days")]
+    pub refresh_days: i64,
+    /// Revise due personas while nothing else is happening. The alternative is
+    /// a persona that is only ever as current as the last time somebody asked.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+    /// How long the worker must have had nothing to do before it starts one.
+    /// A revision is minutes of model time, and a message that arrives during
+    /// one waits for it.
+    #[serde(default = "default_idle_secs")]
+    pub idle_secs: u64,
 }
 
 impl Default for Persona {
@@ -112,6 +164,11 @@ impl Default for Persona {
             max_chunks: default_persona_chunks(),
             attempts: default_persona_attempts(),
             in_replies: false,
+            corpus_dir: default_corpus_dir(),
+            corpus_retention_days: default_corpus_retention(),
+            refresh_days: default_refresh_days(),
+            auto_update: true,
+            idle_secs: default_idle_secs(),
         }
     }
 }
@@ -154,6 +211,15 @@ fn default_summary_chars() -> usize {
 fn default_max_chunks() -> usize {
     4
 }
+fn default_key_file() -> String {
+    "$HOME/.local/state/chaishire/db.key".into()
+}
+fn default_key_env() -> String {
+    "CHAI_DB_KEY".into()
+}
+fn default_key_credential() -> String {
+    "chai-db-key".into()
+}
 fn default_persona_dir() -> String {
     "$HOME/.local/state/chaishire/personas".into()
 }
@@ -180,6 +246,18 @@ fn default_persona_chunks() -> usize {
 }
 fn default_persona_attempts() -> usize {
     2
+}
+fn default_corpus_dir() -> String {
+    "$HOME/.local/state/chaishire/corpus".into()
+}
+fn default_corpus_retention() -> i64 {
+    180
+}
+fn default_refresh_days() -> i64 {
+    7
+}
+fn default_idle_secs() -> u64 {
+    300
 }
 fn default_results() -> usize {
     5

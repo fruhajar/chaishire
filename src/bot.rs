@@ -1,6 +1,8 @@
 use crate::clock;
 use crate::commands;
 use crate::config::Config;
+use crate::corpus::{Corpus, Reply, Tag};
+use crate::crypt::{self, Key};
 use crate::llm::{Llm, Turn, Vision};
 use crate::metrics::Metrics;
 use crate::persona;
@@ -48,13 +50,80 @@ pub struct Bot<'a> {
     /// None unless persona.enabled, which is the default: see docs/personas.md
     /// for why that decision is not the code's to make.
     vault: Option<persona::Vault>,
+    /// The analysis database. Written only while personas are enabled, because
+    /// that is what it is for.
+    corpus: Option<Corpus>,
+    /// Local date of the last corpus sweep, so retention runs daily rather than
+    /// on every idle tick.
+    pruned_day: String,
 }
 
 impl<'a> Bot<'a> {
+    fn open_vault(cfg: &Config, key: Arc<Key>) -> Option<persona::Vault> {
+        match persona::Vault::open(std::path::Path::new(&cfg.persona.dir), key) {
+            Ok(v) => {
+                println!(
+                    "[chai] personas in {} ({} stored, {} in replies, revised every {} day(s))",
+                    cfg.persona.dir,
+                    v.count(),
+                    if cfg.persona.in_replies {
+                        "used"
+                    } else {
+                        "not used"
+                    },
+                    cfg.persona.refresh_days
+                );
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("[chai] personas off: {e}");
+                None
+            }
+        }
+    }
+
+    fn open_corpus(cfg: &Config, key: Arc<Key>) -> Option<Corpus> {
+        match Corpus::open(
+            std::path::Path::new(&cfg.persona.corpus_dir),
+            key,
+            cfg.persona.corpus_retention_days,
+        ) {
+            Ok(c) => {
+                println!(
+                    "[chai] corpus in {} ({} tag(s), {} day retention)",
+                    cfg.persona.corpus_dir,
+                    c.tags(None).map(|t| t.len()).unwrap_or(0),
+                    cfg.persona.corpus_retention_days
+                );
+                Some(c)
+            }
+            Err(e) => {
+                eprintln!("[chai] corpus off: {e}");
+                None
+            }
+        }
+    }
+
     pub fn new(cfg: &'a Config, rpc: Rpc) -> Self {
         let offset_secs = clock::local_offset_secs();
+        // Loaded here rather than passed in, so every store the bot owns gets
+        // the same key or none of them do. main refuses to start when
+        // crypt.required and there is no key, which is where that check belongs.
+        let key = match crypt::load(&cfg.crypt) {
+            Ok(k) => k.map(Arc::new),
+            Err(e) => {
+                eprintln!("[chai] database key: {e}");
+                None
+            }
+        };
+        if key.is_none() {
+            eprintln!(
+                "[chai] no database key: messages will be written in the clear. \
+                 chaishire --keygen makes one."
+            );
+        }
         let store = if cfg.store.enabled {
-            match Store::open(&cfg.store, offset_secs) {
+            match Store::open(&cfg.store, offset_secs, key.clone()) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     eprintln!("[chai] log off: {e}");
@@ -73,28 +142,18 @@ impl<'a> Bot<'a> {
                 cfg.store.retention_days
             );
         }
-        let vault = if cfg.persona.enabled {
-            match persona::Vault::open(std::path::Path::new(&cfg.persona.dir)) {
-                Ok(v) => {
-                    println!(
-                        "[chai] personas in {} ({} stored, {} in replies)",
-                        cfg.persona.dir,
-                        v.count(),
-                        if cfg.persona.in_replies {
-                            "used"
-                        } else {
-                            "not used"
-                        }
-                    );
-                    Some(v)
-                }
-                Err(e) => {
-                    eprintln!("[chai] personas off: {e}");
-                    None
-                }
+        let (vault, corpus) = match (cfg.persona.enabled, key.clone()) {
+            (false, _) => (None, None),
+            // A persona is the most interpreted thing here, so without a key
+            // there is no vault rather than a profile of somebody in the clear.
+            (true, None) => {
+                eprintln!("[chai] personas off: they need the database key, and there is none");
+                (None, None)
             }
-        } else {
-            None
+            (true, Some(key)) => (
+                Self::open_vault(cfg, Arc::clone(&key)),
+                Self::open_corpus(cfg, key),
+            ),
         };
         let mut bot = Self {
             cfg,
@@ -109,6 +168,8 @@ impl<'a> Bot<'a> {
             uuid: cfg.signal.uuid.trim().to_string(),
             metrics: Arc::new(Metrics::new()),
             vault,
+            corpus,
+            pruned_day: String::new(),
         };
         if let Some(v) = &bot.vault {
             bot.metrics.set("chai_personas", &[], v.count() as f64);
@@ -197,11 +258,21 @@ impl<'a> Bot<'a> {
         // for a thread that is waiting for it.
         std::thread::scope(move |scope| {
             scope.spawn(move || {
-                while let Ok(inc) = rx.recv() {
-                    let left = worker_waiting.fetch_sub(1, Ordering::SeqCst) - 1;
-                    self.metrics.set("chai_queue_waiting", &[], left as f64);
-                    if let Err(e) = self.handle(inc) {
-                        eprintln!("[chai] {e}");
+                // Nothing for a while is when maintenance happens: the same
+                // worker answers messages, so a revision has to wait for a gap
+                // rather than make one.
+                let idle = Duration::from_secs(self.cfg.persona.idle_secs.max(30));
+                loop {
+                    match rx.recv_timeout(idle) {
+                        Ok(inc) => {
+                            let left = worker_waiting.fetch_sub(1, Ordering::SeqCst) - 1;
+                            self.metrics.set("chai_queue_waiting", &[], left as f64);
+                            if let Err(e) = self.handle(inc) {
+                                eprintln!("[chai] {e}");
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => self.maintain(),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             });
@@ -255,6 +326,7 @@ impl<'a> Bot<'a> {
         {
             eprintln!("[chai] log: {e}");
         }
+        self.collect(&inc);
         if self.own_sent.contains(&inc.timestamp) {
             return Ok(());
         }
@@ -284,6 +356,49 @@ impl<'a> Bot<'a> {
         result
     }
 
+    /// Files a group message under its sender's tag in the analysis database.
+    /// Separate from the log on purpose: the log answers /summarize and is
+    /// deleted on its own schedule, while this is what a persona is built from
+    /// and it keeps longer.
+    ///
+    /// No log means no collection, even with personas on: the exclusion list
+    /// that /forget me writes lives with the log, and collecting what cannot be
+    /// checked against it would make that promise a lie.
+    fn collect(&self, inc: &Incoming) {
+        let (Some(corpus), Some(store)) = (self.corpus.as_ref(), self.store.as_ref()) else {
+            return;
+        };
+        let Thread::Group(group) = &inc.thread else {
+            return; // one-to-one messages are not analysed, ever
+        };
+        if inc.from_own_device || inc.text.trim().is_empty() {
+            return;
+        }
+        // A slash command is not how somebody talks.
+        if commands::split(&inc.text).is_some() {
+            return;
+        }
+        if !store.logs(&inc.thread) || store.forgotten(&inc.sender) {
+            return;
+        }
+        let tag = Tag {
+            group: group.clone(),
+            subject: inc.sender.clone(),
+        };
+        let display =
+            commands::display_name(&inc.sender, inc.sender_name.as_deref(), &self.cfg.names);
+        if let Err(e) = corpus.append(
+            &tag,
+            &display,
+            &Reply {
+                ts: inc.timestamp,
+                text: inc.text.clone(),
+            },
+        ) {
+            eprintln!("[chai] corpus: {e}");
+        }
+    }
+
     /// signal-cli downloads every attachment and keeps it. Anything the bot was
     /// shown is deleted once it is done with it, read or not.
     fn sweep_attachments(&self, inc: &Incoming) {
@@ -299,6 +414,100 @@ impl<'a> Bot<'a> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => eprintln!("[chai] could not delete {}: {e}", path.display()),
             }
+        }
+    }
+
+    /// Runs when nothing has arrived for persona.idle_secs. One revision per
+    /// pass, because a queue of messages waiting behind three model calls is
+    /// worse than a persona that is a day out of date.
+    fn maintain(&mut self) {
+        let now = clock::now_ms();
+        self.staying.retain(|_, until| *until > now);
+        let today = clock::local_date(now, self.offset_secs);
+        if self.pruned_day != today {
+            self.pruned_day = today;
+            if let Some(corpus) = self.corpus.as_ref()
+                && let Ok(n) = corpus.prune()
+                && n > 0
+            {
+                println!("[chai] corpus: dropped {n} reply(ies) past retention");
+            }
+        }
+        let cfg = &self.cfg.persona;
+        if !cfg.enabled || !cfg.auto_update {
+            return;
+        }
+        let (Some(vault), Some(corpus)) = (self.vault.as_ref(), self.corpus.as_ref()) else {
+            return;
+        };
+        let due = match vault.due(now, cfg.refresh_days.max(1) * 86_400_000) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("[chai] personas: {e}");
+                return;
+            }
+        };
+        let since = due.updated_ms.max(due.built_ms);
+        let tag = Tag {
+            group: due.group.clone(),
+            subject: due.subject.clone(),
+        };
+        let lines = match corpus.lines(&tag, since, now, self.offset_secs) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[chai] corpus: {e}");
+                return;
+            }
+        };
+        if lines.is_empty() {
+            // Checked and current. The stamp moves so the next idle pass looks
+            // at somebody else instead of reconsidering this one forever.
+            let mut same = due;
+            same.updated_ms = now;
+            if let Err(e) = vault.save(&same) {
+                eprintln!("[chai] personas: {e}");
+            }
+            return;
+        }
+        let metrics = Arc::clone(&self.metrics);
+        let llm = Llm::new(&self.cfg.llm).with_metrics(&metrics);
+        let started = std::time::Instant::now();
+        println!(
+            "[chai] revising a persona from {} new line(s) while idle",
+            lines.len()
+        );
+        match persona::update(&llm, &llm, &due, &lines, None, &self.budget()) {
+            Ok(p) => {
+                if let Err(e) = vault.save(&p) {
+                    eprintln!("[chai] personas: {e}");
+                    return;
+                }
+                println!(
+                    "[chai] revision {} done in {:.0}s ({} tokens)",
+                    p.revisions,
+                    started.elapsed().as_secs_f32(),
+                    p.tokens[2]
+                );
+                self.metrics.incr("chai_persona_revisions_total", &[]);
+            }
+            Err(e) => eprintln!("[chai] personas: {e}"),
+        }
+    }
+
+    /// The build and revision budget, from config, in one place because three
+    /// call sites want it.
+    fn budget(&self) -> persona::Budget {
+        let cfg = &self.cfg.persona;
+        persona::Budget {
+            sizes: persona::Sizes {
+                large: cfg.large_tokens,
+                medium: cfg.medium_tokens,
+                small: cfg.small_tokens,
+            },
+            chunk_chars: cfg.chunk_chars,
+            max_chunks: cfg.max_chunks,
+            attempts: cfg.attempts,
         }
     }
 
@@ -726,11 +935,25 @@ impl<'a> Bot<'a> {
                 let turns = self.history.get(&inc.thread).map_or(0, VecDeque::len);
                 let log = match &self.store {
                     Some(s) => format!(
-                        "{} day(s), {} day retention",
+                        "{} day(s), {} day retention, {}",
                         s.days_on_disk(),
-                        cfg.store.retention_days
+                        cfg.store.retention_days,
+                        if s.encrypted() {
+                            "sealed"
+                        } else {
+                            "NOT ENCRYPTED"
+                        }
                     ),
                     None => "off".to_string(),
+                };
+                let analysis = match (&self.vault, &self.corpus) {
+                    (Some(v), Some(c)) => format!(
+                        "; personas {} of {} tag(s), revised every {} day(s)",
+                        v.count(),
+                        c.tags(None).map(|t| t.len()).unwrap_or(0),
+                        cfg.persona.refresh_days
+                    ),
+                    _ => String::new(),
                 };
                 let backend = match llm.probe() {
                     Ok(id) => format!("{id} at {}", cfg.llm.url),
@@ -747,7 +970,7 @@ impl<'a> Bot<'a> {
                 };
                 format!(
                     "model {backend}; {turns} turns of context here; log {log}; \
-                     search {searching}{listening}"
+                     search {searching}{analysis}{listening}"
                 )
             }
 
@@ -808,14 +1031,23 @@ impl<'a> Bot<'a> {
                     .to_string(),
             );
         };
-        let refresh = matches!(
-            args.trim().to_ascii_lowercase().as_str(),
-            "refresh" | "rebuild" | "build" | "now"
-        );
+        let (verb, note) = match args.trim().split_once(char::is_whitespace) {
+            Some((v, rest)) => (v.to_ascii_lowercase(), rest.trim()),
+            None => (args.trim().to_ascii_lowercase(), ""),
+        };
+        let refresh = matches!(verb.as_str(), "refresh" | "rebuild" | "build" | "now");
+        let correcting = matches!(verb.as_str(), "correct" | "wrong" | "fix");
+        if correcting && note.is_empty() {
+            return Err(
+                "tell me what is wrong with it: /persona correct I am not sarcastic, \
+                        I just write like that"
+                    .to_string(),
+            );
+        }
         let stored = vault
             .load(group, &inc.sender)
             .map_err(|e| format!("(personas: {e})"))?;
-        if !refresh {
+        if !refresh && !correcting {
             let Some(p) = stored else {
                 return Err(
                     "nothing about you yet. /persona refresh builds one from what you \
@@ -836,6 +1068,30 @@ impl<'a> Bot<'a> {
                 )),
                 "Sent it to you directly: it is about you, so the room does not get it."
                     .to_string(),
+            ));
+        }
+        // A correction revises what exists and reads nothing new, so it needs
+        // neither the log nor a window.
+        if correcting {
+            let Some(previous) = stored else {
+                return Err("there is nothing about you to correct yet.".to_string());
+            };
+            let metrics = Arc::clone(&self.metrics);
+            let llm = Llm::new(&self.cfg.llm).with_metrics(&metrics);
+            let p = persona::update(&llm, &llm, &previous, &[], Some(note), &self.budget())
+                .map_err(|e| format!("(personas: {e})"))?;
+            vault
+                .save(&p)
+                .map_err(|e| format!("(personas: revised it, could not save it: {e})"))?;
+            return Ok((
+                Some(format!(
+                    "Corrected, and I will keep that in mind every time I revise it. Now: \
+                     {}\n({} correction(s) on record, revision {})",
+                    p.small,
+                    p.corrections.len(),
+                    p.revisions
+                )),
+                "Noted, and the correction stands for every later revision.".to_string(),
             ));
         }
         // Disclosure before the first persona in a room exists, enforced here
@@ -952,12 +1208,18 @@ impl<'a> Bot<'a> {
                 .to_string();
         }
         let personas = self.vault.as_ref().map(|v| v.forget(&who));
+        let replies = self.corpus.as_ref().map(|c| c.forget(&who));
         let log = self.store.as_mut().map(|s| s.forget(&who));
         let mut said = Vec::new();
         match personas {
             None | Some(Ok(0)) => {}
             Some(Ok(n)) => said.push(format!("deleted {n} persona(s)")),
             Some(Err(e)) => said.push(format!("could not delete a persona: {e}")),
+        }
+        match replies {
+            None | Some(Ok(0)) => {}
+            Some(Ok(n)) => said.push(format!("dropped {n} tag(s) from the analysis database")),
+            Some(Err(e)) => said.push(format!("could not clear the analysis database: {e}")),
         }
         match log {
             Some(Ok((_, n))) => said.push(format!(

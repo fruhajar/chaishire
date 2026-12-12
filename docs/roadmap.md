@@ -19,7 +19,12 @@ loses one of these is the wrong change.
   is not.
 - **Nothing identifying leaves in telemetry.** Static label values are the
   mechanism, not a convention.
-- **Few dependencies.** serde, serde_json, toml. A new crate needs an argument.
+- **Few dependencies.** serde, serde_json, toml, and since 0.12.0
+  chacha20poly1305 plus zeroize, whose argument is written down in
+  `docs/encryption.md`: hand-rolled AEAD is the one thing worse than a crate.
+  Anything else still needs an argument.
+- **Nothing the bot writes down is in the clear.** The log, the analysis
+  database, the personas and the cards are sealed, and no key means no start.
 
 ## In flight
 
@@ -30,8 +35,10 @@ loses one of these is the wrong change.
 | Prompt token count for a real photo, to decide `-c 4096` | the one number never measured |
 | First CI run | pushed but never executed |
 | Metrics endpoint on the laptop | shipped, not switched on: no tailnet yet |
-| Personas | module, storage, cards and `/forget me` landed at 0.11.0, off by default and never run against a real log |
+| Personas | module, encrypted stores, revisions, corrections and `/forget me` landed at 0.11.0 and 0.12.0, off by default and never run against a real log |
 | `in_replies = true` measured on a real group | the number that decides whether a persona is affordable per message |
+| The key sealed to the TPM with systemd-creds | the unit ships the line commented; never run on wonderland |
+| Plaintext day files on wonderland migrating on first start with a key | written and tested here, unrun there |
 
 ## A. Finish the monitoring loop
 
@@ -86,13 +93,22 @@ every message. `/persona refresh` in a room prints the notice and builds nothing
 the second one builds, and the text comes back as a one-to-one message so the
 room sees that something was built and nothing of what it says. `docs/personas.md` is what the feature commits to.
 
-What is left: a build only happens when somebody asks, because it is minutes of
-prefill holding up the single worker, so nightly regeneration waits on the tick
-loop in the carried-over list. `in_replies` is off until the prefill cost is
-measured, and the honest caveat there is that the cached prefix belongs to one
-speaker rather than to the thread, so a lively group rotates through prefixes.
-Nothing has yet been built from a real log, so the prompts are untested against
-how people actually write.
+**Step 2 landed at 0.12.0**: collection and analysis, encrypted. `core/src/crypt.rs`
+is XChaCha20-Poly1305 with per-record AAD naming where a record lives, and the
+log, the analysis database, the personas and the cards all go through it.
+`core/src/corpus.rs` is the database the request asked for: each person's own
+replies filed under their tag, where a tag is a person in a room, with its own
+longer retention. `persona::update` revises instead of rebuilding, carries the
+subject's corrections, and runs on the worker only after `idle_secs` of quiet, so
+the tick loop that the roadmap was waiting for turned out to be a `recv_timeout`.
+
+What is left: `in_replies` is off until the prefill cost is measured, and the
+honest caveat there is that the cached prefix belongs to one speaker rather than
+to the thread, so a lively group rotates through prefixes. Nothing has yet been
+built from a real log, so the prompts are untested against how people actually
+write. And the key is still a file on the same disk as the data until
+`systemd-creds` seals it to the TPM, which is a five-minute job on the laptop and
+the difference between "encrypted" and "encrypted against a stolen disk".
 
 **The decision below is still the group owner's, and switching the feature on is
 what makes it.** A persona

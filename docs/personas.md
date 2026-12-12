@@ -1,11 +1,15 @@
 # Personas
 
-Chaishire can compact what somebody has written in a group into a short note
-about how they write, and send that note with its replies to them. This document
-is what the feature commits to, because the decision to switch it on is about
-the people in that group and not about configuration.
+Chaishire can collect what somebody has written in a group into an encrypted
+database under their tag, compact that into a short note about how they write,
+and keep the note current as they keep writing. This document is what the
+feature commits to, because the decision to switch it on is about the people in
+that group and not about configuration.
 
-Off by default. `persona.enabled = false` ships that way on purpose.
+Off by default. `persona.enabled = false` ships that way on purpose, and
+`in_replies = false` on top of it: with personas enabled the bot collects and
+analyses, and sending a persona to the model with every reply is a second,
+separate decision.
 
 ## What a persona is, and why that needs saying
 
@@ -21,6 +25,32 @@ asked for it.
 That is why the group is told. Not as a courtesy, and not in a README nobody in
 the group will ever read: the bot says it in the room, once, before the first
 persona in that room exists.
+
+## Where the data lives
+
+Three stores, all sealed with the database key, none of them readable without it.
+`docs/encryption.md` has the threat model and where the key should live.
+
+- **The message log**, `~/.local/state/chaishire/log`, one file per day, deleted
+  after `store.retention_days`. This is what `/summarize` reads. It is not the
+  persona source.
+- **The analysis database**, `~/.local/state/chaishire/corpus`, one file per
+  tag, where a tag is a person in a room. It holds a timestamp and the text of
+  each of their own messages, under a file name that is a digest. Its retention
+  is separate and longer, `persona.corpus_retention_days`, default 180 days,
+  enforced on startup and once a day after that. This is the honest answer to
+  "how long does the bot remember you", and it is a number somebody has to
+  choose rather than a side effect of the log's.
+- **The vault**, `~/.local/state/chaishire/personas`, one sealed persona and one
+  sealed card per tag.
+
+A tag is deliberately not a person. The same human in two groups is two tags
+that never meet, because merging them is the step that turns a convenience into
+surveillance.
+
+Collection requires the log to be on. The exclusion list that `/forget me`
+writes lives with the log, and collecting what cannot be checked against it
+would make that promise a lie.
 
 ## What the code enforces
 
@@ -50,8 +80,16 @@ and was deliberately made less so.
   exclusion list the log writer consults on every append. Not a flag on a row:
   the lines are gone, and nothing further is written. `/forget undo` resumes the
   collecting, and what was deleted stays deleted.
-- **Nothing identifying in telemetry.** The only new series is `chai_personas`,
-  a count. Static label values are the mechanism, as everywhere else.
+- **Nothing identifying in telemetry.** The only new series are
+  `chai_personas` and `chai_persona_revisions_total`, both counts. Static label
+  values are the mechanism, as everywhere else.
+- **Nothing in the clear on disk.** Every record is sealed, and personas need the
+  key: if there is no key there is no vault, rather than a profile of somebody
+  written out in plain text.
+- **The subject can correct it.** `/persona correct <what is wrong>` is kept on
+  the record and carried into every later revision, and the person's own words
+  outrank anything inferred about them. A correction that is forgotten at the
+  next rebuild is not a correction.
 
 ## Shape
 
@@ -74,6 +112,22 @@ each persona on every build, because a persona on disk without its card means a
 second step nobody remembers to take, and both file names are digests rather than
 identifiers: a sender id arrives over the network and never becomes part of a
 path.
+
+## Staying current
+
+A persona is revised, not rebuilt. The long size is rewritten from itself plus
+whatever has been said since, and the two smaller ones come down from the
+revision. A persona rebuilt from scratch every week reads like a different person
+every week, and the revision is also the cheaper call.
+
+`refresh_days` decides when one is due, default 7. With `auto_update = true`
+revisions happen on the worker thread, but only once it has had nothing to do for
+`idle_secs`, default five minutes: the thread that would do the revising is the
+one that answers messages, so it waits for a gap rather than making one. One
+revision per idle pass, and a message that arrives during one waits for it.
+
+`/persona refresh` does the same thing on demand: it revises when a persona
+exists and builds from scratch when it does not.
 
 ## Cost
 
@@ -99,10 +153,15 @@ enabled = true
 Then in the group, by whoever wants one, twice:
 
 ```
-/persona refresh      # prints the notice in the room, builds nothing
-/persona refresh      # builds, a few minutes, text sent to the asker privately
-/persona              # sends the short one, its token count and when it was built
+/persona refresh                 # prints the notice in the room, builds nothing
+/persona refresh                 # builds, a few minutes, text sent privately
+/persona                         # sends the short one, its size, when it was built
+/persona correct I am not sarcastic, I just write like that
+/forget me                       # deletes all of it, everywhere, and stops
 ```
+
+After the first build, revisions happen by themselves while the bot is idle, and
+`/persona refresh` revises rather than rebuilds.
 
 The group sees `Built yours from 412 messages in 94s`, and the asker gets the
 text. `/persona` in a one-to-one chat says to ask in the group instead, because a
@@ -115,11 +174,22 @@ persona belongs to a room and the bot would not know which one.
 enabled = false
 ```
 
-That stops the feature. It does not delete what is already on disk, so:
+That stops the collection and the analysis. It does not delete what is already
+on disk, so:
 
 ```
-rm -rf ~/.local/state/chaishire/personas
+rm -rf ~/.local/state/chaishire/personas ~/.local/state/chaishire/corpus
 ```
+
+Cards are sealed like everything else. To get one out for crawly, or for
+anything that reads SillyTavern V2:
+
+```
+deploy/setup.sh cards ~/chaishire-cards     # or chaishire --export-cards DIR
+```
+
+That writes them in the clear, which is why it is a command somebody runs rather
+than files left lying beside the sealed ones.
 
 A person who wants out does not need the laptop. `/forget me`, in any thread,
 does all of it for them.

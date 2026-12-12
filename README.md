@@ -43,6 +43,8 @@ encryption.
   becomes a private command channel and the trigger word `chai` gates everything
   else. Both modes are config, not code.
 - Eleven slash commands, from `/joke` to `/summarize`, listed below.
+- **Everything it writes down is encrypted at rest**, and it refuses to start
+  without a key rather than log in the clear.
 - Logs what it sees so `/summarize` can look back further than the few turns it
   keeps in memory.
 - Sends a read receipt and a typing indicator so you know it picked the message up.
@@ -67,10 +69,14 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h, group threads only by default |
 | `/stay [minutes]` | nothing | answer this thread without being named, for a bounded while |
 | `/shut` | nothing | stop staying |
-| `/persona [refresh]` | log + model | sends you, privately, the short note it has gathered about you in this group, or builds one; off by default |
-| `/forget me` | nothing | deletes that note everywhere, removes your messages from the log, stops collecting |
+| `/persona [refresh\|correct <what is wrong>]` | log + model | sends you, privately, the short note it has gathered about you in this group; builds, revises or corrects it; off by default |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
 | `/status` | nothing | backend, context, log days, search |
+
+`/forget me` is not in `/usage` and works anywhere: it deletes every persona of
+yours, drops your tags from the analysis database, removes your messages from the
+log and stops the collecting. Being able to ask a bot to forget you is assumed,
+and a list is for what somebody would not otherwise guess.
 
 Three deliberate choices in there. `/introduce` is assembled from config rather
 than generated, because asking a 0.8B what it is produced a confident claim that
@@ -220,6 +226,28 @@ conversation from before they joined, but this log does, so somebody added to a
 group today can `/summarize 2d` and read yesterday. `retention_days` is the only
 bound on that. Lower it, or keep the bot out of groups where that matters.
 
+### Encryption at rest
+
+The message log, the analysis database, every persona and every card are sealed
+with one key: XChaCha20-Poly1305, a fresh random nonce per record, and additional
+authenticated data naming the day, the person and the room a record belongs to,
+so a sealed record cannot be moved anywhere else. `crypt.required = true` is the
+default, which means no key is a refusal to start rather than a warning in the
+journal.
+
+The key is looked for in a systemd credential, then `$CHAI_DB_KEY`, then a 0600
+key file. Only the first is not handed over with the disk, because `systemd-creds`
+can seal it to the machine's TPM; `chaishire.service` ships that line commented
+with the one command that sets it up. `chaishire --keygen` writes a key file and
+will not overwrite one.
+
+This is the one place the few-dependencies rule loses, and deliberately:
+`chacha20poly1305` and `zeroize` rather than hand-rolled AEAD, because
+constant-time tags and nonce handling are exactly the code that looks right and
+is not. [docs/encryption.md](docs/encryption.md) has the threat model, what it
+does not protect, the migration path for plaintext day files and what losing the
+key costs.
+
 ### Personas
 
 Off by default, and that is a decision rather than a placeholder: a persona is a
@@ -237,10 +265,21 @@ of that sender in every group, removes their messages from the log day files, an
 adds them to an exclusion list the log writer consults on every append. The lines
 are gone, not flagged.
 
+Collection and analysis are two stores. The analysis database keeps each
+person's own replies filed under their tag, where a tag is a person in a room and
+never a person across rooms, with its own retention of 180 days: that number is
+the real answer to how long the bot remembers somebody, so it is a choice rather
+than a side effect of the log's two weeks.
+
 Three sizes, 2000, 1000 and 200 tokens, each compacted from the one above it
 rather than from the log a second time, and counted by llama.cpp's `/tokenize`
-rather than estimated from characters. Cards use the SillyTavern V2 shape, which
-is what crawly's `tavern.rs` reads.
+rather than estimated from characters. After the first build a persona is revised
+rather than rebuilt, from itself plus whatever has been said since, while the
+worker has had nothing else to do for five minutes. `/persona correct <what is
+wrong>` puts the subject's own words on the record, and they are carried into
+every later revision and outrank anything inferred. Cards use the SillyTavern V2
+shape, which is what crawly's `tavern.rs` reads, and
+`deploy/setup.sh cards DIR` is how one gets out in the clear.
 
 Transcripts are rendered with names, not identifiers: `[names]` in the config
 wins, then whatever display name Signal attached to the sender, then the last
@@ -748,7 +787,7 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test --workspace      # 89 tests
+cargo test --workspace      # 99 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
@@ -767,7 +806,15 @@ stranger's DM producing no traffic at all, `/usage` answering without costing a
 generation, `/summarize` handing a seeded log to the model with names substituted,
 a group that answers only when mentioned, `allow_groups = ["*"]` admitting a
 group that was never listed while an empty list still admits none, and `/forget
-me` scrubbing a seeded log and writing the exclusion through to disk.
+me` scrubbing a seeded log and writing the exclusion through to disk. All of it
+runs against a sealed store, because the test config generates a key: the
+plaintext fallback is the path that is not covered.
+
+The crypto is tested for the things that matter rather than for round tripping:
+a record does not open with another key, in another day, in another kind of file,
+or with one bit flipped; a torn tail ends a read while an edited record is counted
+rather than skipped; a key file that anybody can read is refused instead of used;
+and nothing readable appears in the bytes on disk.
 
 The rest is unit tested where the cost of being wrong is silence: envelope shapes
 signal-cli actually emits (including `sourceNumber: null`, which dropped every
