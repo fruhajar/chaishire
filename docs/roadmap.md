@@ -33,17 +33,25 @@ loses one of these is the wrong change.
 
 ## In flight
 
+Revised 2026-12-12 late, at 0.16.0. Eight versions shipped that day, and the
+laptop found three things no test here could: a duplicate config table, a chat
+template that refuses a second system message, and a model that recites its own
+appearance when two prompts describe it.
+
 | Item | State |
 |---|---|
-| 0.12.x on wonderland | deployed 2026-12-12, after a duplicate `[metrics]` table in the live config stopped the install |
-| The key sealed to the TPM | `systemd-creds encrypt` run on wonderland; unverified across a reboot, and the user unit needs `/dev/tpmrm0` reachable |
-| Dinah's card as the live personality | built and parsed, never yet loaded on the laptop |
-| Vision pairing probe, abliterated weights against the stock projector | handed over, still unrun |
-| End-to-end picture test through Signal, six cases | waiting on the probe |
+| wonderland | running today's build; the config needs `names = ["Crawly"]` and `mention_people = true` deleted before the next restart, since `[signal]` now refuses unknown keys |
+| The database key | plaintext still on disk and the TPM copy works, so nothing was lost. **Still no copy off the machine**, which is the one thing left to do about it |
+| TPM key across a reboot | never tested, and the only way to find out costs nothing while a plaintext copy exists |
+| Dinah's card | the first version is live. The rewrite (second person, no collar, no `{{original}}`) is built and unverified on the device |
+| What a card costs by `/tokenize` | one command on the laptop, never run. The estimate is 402 tokens fixed |
+| Metrics endpoint | `listen = ":9099"` is not a bindable address, so it never came up. One character fixes it |
+| Vision | `vision.url` is set and the vision unit serves the abliterated 2B with no paired projector, so this is the pairing question running live and unobserved. Send it a picture |
+| End-to-end picture test through Signal, six cases | waiting on the above |
 | Prompt token count for a real photo, to decide `-c 4096` | the one number never measured |
-| What a card costs by `/tokenize` | measurable in one command on the laptop, never run |
+| Personas | off. Nothing is collected, nothing is built, and `/persona` says so |
 | `in_replies = true` measured on a real group | the number that decides whether a persona is affordable per message |
-| Metrics endpoint | shipped, not switched on: no tailnet yet |
+| `across_groups = true` | shipped and untried; the notice changes with it |
 
 ## A. Finish the monitoring loop
 
