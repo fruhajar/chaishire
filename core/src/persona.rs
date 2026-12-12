@@ -321,21 +321,35 @@ pub fn prompt_block(p: &Persona) -> String {
 /// which makes a persona built here loadable there. The sender id and the group
 /// id are deliberately absent: a card is a file somebody will move somewhere
 /// else, and the display name is the only identifier it needs to work.
+///
+/// Only the small persona goes in `description`, and `personality` is left
+/// empty. Both of those fields are concatenated into the system turn on every
+/// single message by SillyTavern's prompt order, which crawly follows, so a card
+/// carrying the 1000-token size would cost that much prefill per reply. The
+/// medium one goes in `creator_notes`, which no prompt builder reads: it is
+/// there for a person looking at the card.
 pub fn card(p: &Persona) -> Value {
     json!({
         "spec": "chara_card_v2",
         "spec_version": "2.0",
         "data": {
             "name": p.display,
-            "description": p.medium,
-            "personality": p.small,
+            "description": p.small,
+            "personality": "",
             "scenario": "",
             "first_mes": "",
             "mes_example": "",
             "creator_notes": format!(
                 "Compacted from {} of this person's own Signal messages in one group. \
-                 Inferred, not quoted, and not checked by them.",
-                p.messages
+                 Inferred, not quoted, and not checked by them.{}\n\nThe longer size, which \
+                 is not sent to a model from this card:\n{}",
+                p.messages,
+                if p.corrections.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Corrected {} time(s) by the person it describes.", p.corrections.len())
+                },
+                p.medium
             ),
             "system_prompt": "",
             "post_history_instructions": "",
@@ -343,12 +357,18 @@ pub fn card(p: &Persona) -> Value {
             "tags": ["chaishire", "persona"],
             "creator": "chaishire",
             // Dated in UTC so the same persona renders the same card wherever
-            // it is read.
-            "character_version": crate::clock::local_date(p.built_ms, 0),
+            // it is read, with the revision so two exports are distinguishable.
+            "character_version": format!(
+                "{}.{}",
+                crate::clock::local_date(p.built_ms, 0),
+                p.revisions
+            ),
             "extensions": {
                 "chaishire": {
                     "messages": p.messages,
                     "built_ms": p.built_ms,
+                    "updated_ms": p.updated_ms,
+                    "revisions": p.revisions,
                     "tokens": {"large": p.tokens[0], "medium": p.tokens[1], "small": p.tokens[2]},
                 }
             }
@@ -939,9 +959,20 @@ mod tests {
             corrections: Vec::new(),
             tokens: [40, 20, 10],
         };
-        let c = card(&p).to_string();
-        assert!(c.contains("chara_card_v2"));
-        assert!(c.contains("middling") && c.contains("short"));
+        let c = card(&p);
+        assert_eq!(c["spec"], "chara_card_v2");
+        // Only the small size is in a field a prompt builder pays for. The
+        // medium one is in creator_notes, which none of them read.
+        assert_eq!(c["data"]["description"], "short");
+        assert_eq!(c["data"]["personality"], "");
+        assert!(
+            c["data"]["creator_notes"]
+                .as_str()
+                .unwrap()
+                .contains("middling"),
+            "the longer size belongs on the card, just not in the prompt"
+        );
+        let c = c.to_string();
         assert!(!c.contains("UUID-ONE-HERE"), "no sender id on a card");
         assert!(!c.contains("GROUP-ID-HERE"), "no group id on a card");
         assert!(prompt_block(&p).contains("short"));

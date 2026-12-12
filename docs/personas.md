@@ -105,8 +105,12 @@ either way, because 300 tokens where 200 was promised is 50 percent more prefill
 on every reply.
 
 Cards use the SillyTavern V2 shape, since crawly's `tavern.rs` already reads it.
-A card carries the display name, the medium persona as `description` and the
-small one as `personality`. The sender id and the group id are deliberately
+A card carries the display name and the small persona as `description`, with
+`personality` left empty. Both of those fields go into the system turn on every
+single message under SillyTavern's prompt order, which crawly follows, so a card
+carrying the 1000-token size would cost that much prefill per reply. The medium
+one rides along in `creator_notes`, which no prompt builder reads: it is there
+for a person looking at the card. The sender id and the group id are deliberately
 absent: a card is a file somebody will move somewhere else. One is written beside
 each persona on every build, because a persona on disk without its card means a
 second step nobody remembers to take, and both file names are digests rather than
