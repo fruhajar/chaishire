@@ -55,6 +55,67 @@ pub struct Search {
     pub timeout_secs: u64,
 }
 
+/// Personas compacted from the group logs. Off by default, and that is a
+/// decision rather than a placeholder: a persona is a profile of a person,
+/// inferred from what they wrote without their having asked for it, and whether
+/// a room gets one is the room's call and not the code's. See docs/personas.md.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Persona {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_persona_dir")]
+    pub dir: String,
+    /// How far back a build reads. Bounded by store.retention_days in practice,
+    /// since nothing older than that is on disk.
+    #[serde(default = "default_persona_days")]
+    pub window_days: i64,
+    /// Below this, a persona is a guess about somebody from a handful of lines.
+    #[serde(default = "default_persona_min")]
+    pub min_messages: usize,
+    #[serde(default = "default_large_tokens")]
+    pub large_tokens: usize,
+    #[serde(default = "default_medium_tokens")]
+    pub medium_tokens: usize,
+    /// The only budget that is load-bearing: this is the one that is sent with
+    /// a message.
+    #[serde(default = "default_small_tokens")]
+    pub small_tokens: usize,
+    /// Characters of transcript per model call during a build.
+    #[serde(default = "default_persona_chunk")]
+    pub chunk_chars: usize,
+    /// Newest chunks read. A build is a minute per chunk here, and it happens
+    /// while nothing else can use the model.
+    #[serde(default = "default_persona_chunks")]
+    pub max_chunks: usize,
+    /// Tries per size before the text is cut to fit instead of asked again.
+    #[serde(default = "default_persona_attempts")]
+    pub attempts: usize,
+    /// Send the small persona with every reply in a group. Off until the cost
+    /// is measured: it is 200 tokens of prefill per message, and the cached
+    /// prefix then belongs to one speaker rather than to the thread.
+    #[serde(default)]
+    pub in_replies: bool,
+}
+
+impl Default for Persona {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: default_persona_dir(),
+            window_days: default_persona_days(),
+            min_messages: default_persona_min(),
+            large_tokens: default_large_tokens(),
+            medium_tokens: default_medium_tokens(),
+            small_tokens: default_small_tokens(),
+            chunk_chars: default_persona_chunk(),
+            max_chunks: default_persona_chunks(),
+            attempts: default_persona_attempts(),
+            in_replies: false,
+        }
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -92,6 +153,33 @@ fn default_summary_chars() -> usize {
 }
 fn default_max_chunks() -> usize {
     4
+}
+fn default_persona_dir() -> String {
+    "$HOME/.local/state/chaishire/personas".into()
+}
+fn default_persona_days() -> i64 {
+    30
+}
+fn default_persona_min() -> usize {
+    20
+}
+fn default_large_tokens() -> usize {
+    2000
+}
+fn default_medium_tokens() -> usize {
+    1000
+}
+fn default_small_tokens() -> usize {
+    200
+}
+fn default_persona_chunk() -> usize {
+    3000
+}
+fn default_persona_chunks() -> usize {
+    4
+}
+fn default_persona_attempts() -> usize {
+    2
 }
 fn default_results() -> usize {
     5

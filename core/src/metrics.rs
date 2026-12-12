@@ -76,6 +76,11 @@ const DESCS: &[Desc] = &[
         help: "Decode rate the backend reported for the most recent call",
     },
     Desc {
+        name: "chai_personas",
+        kind: "gauge",
+        help: "Personas stored on disk, across all groups",
+    },
+    Desc {
         name: "chai_queue_waiting",
         kind: "gauge",
         help: "Messages queued behind the one being answered",

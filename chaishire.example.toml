@@ -127,6 +127,41 @@ retention_days = 14
 # Prefill is 50-150 tok/s here, so 4000 chars is 10-20s before the first word.
 summary_chars = 4000
 
+# Personas compacted from the group logs, off by default. Turning this on is a
+# decision about the people in those groups and not a tuning knob: a persona is
+# a short profile of somebody, inferred from what they wrote without their
+# having asked for it, and it outlives the retention window the messages
+# themselves get. Read docs/personas.md before setting this true.
+#
+# What the code enforces, so it does not rest on good intentions: group threads
+# only, one person's own messages only, never merged across groups, never shown
+# to anyone but the person themselves, and the group is told once before the
+# first persona in it is built. /forget me deletes the persona, removes that
+# sender's messages from the log and stops collecting.
+[persona]
+enabled = false
+dir = "$HOME/.local/state/chaishire/personas"
+# How far back a build reads. store.retention_days is the real bound: nothing
+# older than that is on disk to read.
+window_days = 30
+# Below this a persona is a guess about a person from a handful of lines.
+min_messages = 20
+# The three sizes, in tokens counted by llama.cpp's /tokenize rather than
+# estimated from characters. Each is compacted from the one above it.
+large_tokens = 2000
+medium_tokens = 1000
+small_tokens = 200
+# Chars of transcript per model call, and how many of the newest chunks a build
+# reads. A build is roughly a minute per chunk here and it holds up every other
+# reply while it runs, which is why it only ever happens when asked.
+chunk_chars = 3000
+max_chunks = 4
+attempts = 2
+# Send the small persona with every reply in a group. Off until the cost is
+# measured: it is 200 tokens of prefill per message, and the cached prefix then
+# belongs to one speaker rather than to the thread.
+in_replies = false
+
 # A SearXNG instance for /news and /fact-check. Empty means both commands say
 # they are unavailable instead of inventing an answer. Plain http only: the bot
 # speaks no TLS on purpose, so anything off-box belongs in a tunnel.

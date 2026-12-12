@@ -89,6 +89,25 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
             u.to_string()
         }
     };
+    println!(
+        "  personas     {}",
+        if !cfg.persona.enabled {
+            "off".to_string()
+        } else {
+            format!(
+                "{} ({}/{}/{} tokens, {} in replies)",
+                cfg.persona.dir,
+                cfg.persona.large_tokens,
+                cfg.persona.medium_tokens,
+                cfg.persona.small_tokens,
+                if cfg.persona.in_replies {
+                    "used"
+                } else {
+                    "not used"
+                }
+            )
+        }
+    );
     println!("  metrics      {}", off_or(cfg.metrics.listen.trim()));
     println!("  search       {}", off_or(&cfg.search.url));
     println!(

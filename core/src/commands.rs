@@ -67,6 +67,16 @@ pub const COMMANDS: &[Spec] = &[
         help: "forget this thread's memory",
     },
     Spec {
+        name: "persona",
+        args: "[refresh]",
+        help: "what I have gathered about you in this group",
+    },
+    Spec {
+        name: "forget",
+        args: "me",
+        help: "delete that and stop collecting, in every group",
+    },
+    Spec {
         name: "status",
         args: "",
         help: "backend, model and log health",
@@ -96,6 +106,8 @@ pub fn split(text: &str) -> Option<(String, String)> {
         "stay" | "listen" => "stay",
         "shut" | "hush" | "quiet" => "shut",
         "pun" | "puns" | "wordplay" => "pun",
+        "persona" | "card" | "profile" => "persona",
+        "forget" => "forget",
         other => return Some((other.to_string(), tail.to_string())),
     };
     Some((name.to_string(), tail.to_string()))
@@ -118,6 +130,10 @@ pub fn usage(trigger: &str) -> String {
     }
     out
 }
+
+/// Said in a group once, before the first persona in it exists. Fixed text and
+/// not generated: a notice a model rewrites every time is not a notice.
+pub const PERSONA_NOTICE: &str = "Before I build anything, the terms. I can compact what      somebody has written in this group into a short note about how they write, and keep it on      the laptop I run on. It is built from your own messages in this group only, never from      one-to-one chats and never across groups, and I never show one person's note to another.      Say \"/forget me\" and I delete it, delete your messages from my log, and stop collecting.      Ask again with \"/persona refresh\" and I will build yours.";
 
 pub fn unknown(name: &str) -> String {
     format!("no command /{name}. /usage lists what there is.")

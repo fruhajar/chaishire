@@ -3,6 +3,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::llm::{Llm, Turn, Vision};
 use crate::metrics::Metrics;
+use crate::persona;
 use crate::rpc::Rpc;
 use crate::search::Search;
 use crate::signal::{Api, Attachment, Incoming, Thread, parse_envelope};
@@ -44,6 +45,9 @@ pub struct Bot<'a> {
     uuid: String,
     /// Shared with the exporter thread, which reads it while the worker writes.
     metrics: Arc<Metrics>,
+    /// None unless persona.enabled, which is the default: see docs/personas.md
+    /// for why that decision is not the code's to make.
+    vault: Option<persona::Vault>,
 }
 
 impl<'a> Bot<'a> {
@@ -69,6 +73,29 @@ impl<'a> Bot<'a> {
                 cfg.store.retention_days
             );
         }
+        let vault = if cfg.persona.enabled {
+            match persona::Vault::open(std::path::Path::new(&cfg.persona.dir)) {
+                Ok(v) => {
+                    println!(
+                        "[chai] personas in {} ({} stored, {} in replies)",
+                        cfg.persona.dir,
+                        v.count(),
+                        if cfg.persona.in_replies {
+                            "used"
+                        } else {
+                            "not used"
+                        }
+                    );
+                    Some(v)
+                }
+                Err(e) => {
+                    eprintln!("[chai] personas off: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut bot = Self {
             cfg,
             rpc: Arc::new(Mutex::new(rpc)),
@@ -81,7 +108,11 @@ impl<'a> Bot<'a> {
             vision_model: Some(cfg.vision.model.clone()).filter(|m| !m.trim().is_empty()),
             uuid: cfg.signal.uuid.trim().to_string(),
             metrics: Arc::new(Metrics::new()),
+            vault,
         };
+        if let Some(v) = &bot.vault {
+            bot.metrics.set("chai_personas", &[], v.count() as f64);
+        }
         if bot.uuid.is_empty() {
             match bot.ask_own_uuid() {
                 Some(u) => println!("[chai] account uuid {u} (from listAccounts)"),
@@ -566,9 +597,10 @@ impl<'a> Bot<'a> {
             .unwrap_or_default();
         let started = std::time::Instant::now();
         let metrics = Arc::clone(&self.metrics);
+        let block = self.persona_block(inc);
         let result = Llm::new(&self.cfg.llm)
             .with_metrics(&metrics)
-            .chat(&turns, prompt);
+            .chat_as(&block, &turns, prompt);
 
         if self.cfg.signal.typing_indicator {
             Api {
@@ -655,6 +687,10 @@ impl<'a> Bot<'a> {
 
             "summarize" => self.summarize(inc, args),
 
+            "persona" => self.persona_cmd(inc, args),
+
+            "forget" => self.forget_cmd(inc, args),
+
             "stay" => {
                 let max = cfg.signal.stay_max_minutes;
                 if max <= 0 {
@@ -717,6 +753,238 @@ impl<'a> Bot<'a> {
 
             other => commands::unknown(other),
         }
+    }
+
+    /// Only ever the asker's own, and never in the room: the text goes to them
+    /// in a one-to-one message and the group sees an acknowledgement. Rendering
+    /// one person's persona in front of another is the leak the logging decision
+    /// already ruled on, and a group command that answers in the group is how
+    /// it would have happened.
+    fn persona_cmd(&mut self, inc: &Incoming, args: &str) -> String {
+        let (private, public) = match self.persona_reply(inc, args) {
+            Ok(pair) => pair,
+            Err(said) => return said,
+        };
+        let Some(private) = private else {
+            return public;
+        };
+        match self.say(&Thread::Dm(inc.sender.clone()), &private) {
+            Ok(()) => public,
+            // A failed one-to-one message must not fall back to printing it in
+            // the room, which is the whole reason it goes out separately.
+            Err(e) => format!(
+                "I could not message you directly, so I am not putting it in the room ({e})"
+            ),
+        }
+    }
+
+    /// `Err` is a reply that goes to the thread as it stands. `Ok` is what to
+    /// send the asker privately, and what the room may see.
+    fn persona_reply(
+        &self,
+        inc: &Incoming,
+        args: &str,
+    ) -> Result<(Option<String>, String), String> {
+        let cfg = &self.cfg.persona;
+        if !cfg.enabled {
+            return Err(
+                "personas are off here (persona.enabled = false), so nothing has been \
+                        compacted about anybody."
+                    .to_string(),
+            );
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return Err(
+                "personas are on but their directory could not be opened; the journal \
+                        says why."
+                    .to_string(),
+            );
+        };
+        let Thread::Group(group) = &inc.thread else {
+            return Err(
+                "personas are built from group messages only, never from one-to-one \
+                        chats. Ask me in the group it would be about and I will send the text \
+                        here. /forget me works anywhere."
+                    .to_string(),
+            );
+        };
+        let refresh = matches!(
+            args.trim().to_ascii_lowercase().as_str(),
+            "refresh" | "rebuild" | "build" | "now"
+        );
+        let stored = vault
+            .load(group, &inc.sender)
+            .map_err(|e| format!("(personas: {e})"))?;
+        if !refresh {
+            let Some(p) = stored else {
+                return Err(
+                    "nothing about you yet. /persona refresh builds one from what you \
+                            have written in this group, which takes a few minutes and holds up \
+                            every other reply while it runs."
+                        .to_string(),
+                );
+            };
+            return Ok((
+                Some(format!(
+                    "What I have gathered about you in that group, {} tokens of it: {}\n(built \
+                     {} from {} of your messages; /persona refresh rebuilds it, /forget me \
+                     deletes it)",
+                    p.tokens[2],
+                    p.small,
+                    clock::local_date(p.built_ms, self.offset_secs),
+                    p.messages
+                )),
+                "Sent it to you directly: it is about you, so the room does not get it."
+                    .to_string(),
+            ));
+        }
+        // Disclosure before the first persona in a room exists, enforced here
+        // rather than described in a README: the group is told, and the next
+        // /persona refresh is what builds.
+        if !vault.announced(group) {
+            vault
+                .mark_announced(group)
+                .map_err(|e| format!("(personas: {e})"))?;
+            return Err(commands::PERSONA_NOTICE.to_string());
+        }
+        let Some(store) = self.store.as_ref() else {
+            return Err("there is no message log, so there is nothing to compact.".to_string());
+        };
+        if store.forgotten(&inc.sender) {
+            return Err(
+                "you asked me to forget you, so I am not collecting your messages. \
+                        /forget undo starts that again; what was deleted stays deleted."
+                    .to_string(),
+            );
+        }
+        let now = clock::now_ms();
+        let from = now - cfg.window_days.max(1) * 86_400_000;
+        let lines =
+            persona::lines_for(store, &inc.thread, from, now, &inc.sender, self.offset_secs)
+                .map_err(|e| format!("(personas: {e})"))?;
+        if lines.len() < cfg.min_messages {
+            return Err(format!(
+                "only {} of your messages from the last {} days are logged here, and I want at \
+                 least {} before guessing at anybody",
+                lines.len(),
+                cfg.window_days,
+                cfg.min_messages
+            ));
+        }
+
+        let metrics = Arc::clone(&self.metrics);
+        let llm = Llm::new(&self.cfg.llm).with_metrics(&metrics);
+        let display =
+            commands::display_name(&inc.sender, inc.sender_name.as_deref(), &self.cfg.names);
+        let budget = persona::Budget {
+            sizes: persona::Sizes {
+                large: cfg.large_tokens,
+                medium: cfg.medium_tokens,
+                small: cfg.small_tokens,
+            },
+            chunk_chars: cfg.chunk_chars,
+            max_chunks: cfg.max_chunks,
+            attempts: cfg.attempts,
+        };
+        let started = std::time::Instant::now();
+        println!(
+            "[chai] {:?} building a persona from {} lines",
+            inc.thread,
+            lines.len()
+        );
+        let p = persona::build(
+            &llm,
+            &llm,
+            &persona::Subject {
+                id: &inc.sender,
+                display: &display,
+            },
+            group,
+            &lines,
+            &budget,
+        )
+        .map_err(|e| format!("(personas: {e})"))?;
+        vault
+            .save(&p)
+            .map_err(|e| format!("(personas: built it, could not save it: {e})"))?;
+        self.metrics.set("chai_personas", &[], vault.count() as f64);
+        Ok((
+            Some(format!(
+                "Built from {} of your messages, {}/{}/{} tokens. The short one, which is the \
+                 one I would actually use: {}\n(/forget me deletes it, here or anywhere)",
+                p.messages, p.tokens[0], p.tokens[1], p.tokens[2], p.small
+            )),
+            format!(
+                "Built yours from {} messages in {:.0}s. The text went to you directly, since \
+                 it is about you.",
+                p.messages,
+                started.elapsed().as_secs_f32()
+            ),
+        ))
+    }
+
+    /// Not gated on persona.enabled: somebody asking to be forgotten is asking
+    /// about the log as well, and the log is on by default.
+    fn forget_cmd(&mut self, inc: &Incoming, args: &str) -> String {
+        let who = inc.sender.clone();
+        let arg = args.trim().to_ascii_lowercase();
+        if matches!(
+            arg.as_str(),
+            "undo" | "not me" | "never mind" | "remember me"
+        ) {
+            return match self.store.as_mut() {
+                Some(s) => match s.remember(&who) {
+                    Ok(true) => {
+                        "collecting your messages again. What I deleted stays deleted.".to_string()
+                    }
+                    Ok(false) => "I was not excluding you.".to_string(),
+                    Err(e) => format!("(log: {e})"),
+                },
+                None => "there is no log here to exclude you from.".to_string(),
+            };
+        }
+        if !matches!(
+            arg.as_str(),
+            "me" | "myself" | "about me" | "everything" | "everything about me"
+        ) {
+            return "say /forget me, and I delete what I have gathered about you, delete your \
+                    messages from my log, and stop collecting. /forget undo starts it again."
+                .to_string();
+        }
+        let personas = self.vault.as_ref().map(|v| v.forget(&who));
+        let log = self.store.as_mut().map(|s| s.forget(&who));
+        let mut said = Vec::new();
+        match personas {
+            None | Some(Ok(0)) => {}
+            Some(Ok(n)) => said.push(format!("deleted {n} persona(s)")),
+            Some(Err(e)) => said.push(format!("could not delete a persona: {e}")),
+        }
+        match log {
+            Some(Ok((_, n))) => said.push(format!(
+                "removed {n} of your messages from the log and will log no more"
+            )),
+            Some(Err(e)) => said.push(format!("could not scrub the log: {e}")),
+            None => said.push("there was no log to scrub".to_string()),
+        }
+        format!("Done: {}.", said.join("; "))
+    }
+
+    /// The small persona for whoever is speaking, when that is switched on. An
+    /// empty string is the plain chat path, unchanged.
+    fn persona_block(&self, inc: &Incoming) -> String {
+        let cfg = &self.cfg.persona;
+        if !cfg.enabled || !cfg.in_replies {
+            return String::new();
+        }
+        let (Some(vault), Thread::Group(group)) = (self.vault.as_ref(), &inc.thread) else {
+            return String::new();
+        };
+        vault
+            .load(group, &inc.sender)
+            .ok()
+            .flatten()
+            .map(|p| persona::prompt_block(&p))
+            .unwrap_or_default()
     }
 
     fn summarize(&mut self, inc: &Incoming, args: &str) -> String {

@@ -42,7 +42,7 @@ encryption.
 - **Or riding on your own number**, as a linked device, where Note to Self
   becomes a private command channel and the trigger word `chai` gates everything
   else. Both modes are config, not code.
-- Nine slash commands, from `/joke` to `/summarize`, listed below.
+- Eleven slash commands, from `/joke` to `/summarize`, listed below.
 - Logs what it sees so `/summarize` can look back further than the few turns it
   keeps in memory.
 - Sends a read receipt and a typing indicator so you know it picked the message up.
@@ -67,6 +67,8 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h, group threads only by default |
 | `/stay [minutes]` | nothing | answer this thread without being named, for a bounded while |
 | `/shut` | nothing | stop staying |
+| `/persona [refresh]` | log + model | sends you, privately, the short note it has gathered about you in this group, or builds one; off by default |
+| `/forget me` | nothing | deletes that note everywhere, removes your messages from the log, stops collecting |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
 | `/status` | nothing | backend, context, log days, search |
 
@@ -217,6 +219,28 @@ One honest caveat about group logging: Signal does not give a new member the
 conversation from before they joined, but this log does, so somebody added to a
 group today can `/summarize 2d` and read yesterday. `retention_days` is the only
 bound on that. Lower it, or keep the bot out of groups where that matters.
+
+### Personas
+
+Off by default, and that is a decision rather than a placeholder: a persona is a
+short profile of a person, inferred from what they wrote without their having
+asked for it, and it outlives the retention window the messages themselves get.
+[docs/personas.md](docs/personas.md) is what the feature commits to, and it is
+worth reading before `persona.enabled = true`.
+
+What the code enforces, so that none of it rests on good intentions: group
+threads only, a person's own messages only, never merged across groups, never
+shown to anybody but the person themselves (the text comes back as a one-to-one
+message, and the room sees only that something was built), and the group is told
+once in the room before the first persona in it is built. `/forget me` deletes every persona
+of that sender in every group, removes their messages from the log day files, and
+adds them to an exclusion list the log writer consults on every append. The lines
+are gone, not flagged.
+
+Three sizes, 2000, 1000 and 200 tokens, each compacted from the one above it
+rather than from the log a second time, and counted by llama.cpp's `/tokenize`
+rather than estimated from characters. Cards use the SillyTavern V2 shape, which
+is what crawly's `tavern.rs` reads.
 
 Transcripts are rendered with names, not identifiers: `[names]` in the config
 wins, then whatever display name Signal attached to the sender, then the last
@@ -699,9 +723,11 @@ the split, so `crate::signal` still means what it always did.
 
 Two traits are the seam. `Backend` is a model that completes text, implemented
 here by `llm.rs` over llama.cpp. `Transcript` is a source of messages to read
-back, implemented here by the day files, and it exists so the persona work is not
+back, implemented here by the day files, and it exists so that `persona` is not
 written against one storage decision: a bot that keeps nothing can satisfy it
-over an in-memory window.
+over an in-memory window, and gets no persona rather than an error. `Transcript`
+also carries `forgotten`, so a request to be forgotten is honoured inside the
+module that reads rather than by whoever called it.
 
 ## Monitoring
 
@@ -722,7 +748,7 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test --workspace      # 78 tests
+cargo test --workspace      # 89 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
@@ -739,8 +765,9 @@ speaking signal-cli's JSON-RPC and a TCP server speaking the OpenAI chat API. It
 covers the Note-to-Self round trip (including a stripped `<think>` block), a
 stranger's DM producing no traffic at all, `/usage` answering without costing a
 generation, `/summarize` handing a seeded log to the model with names substituted,
-a group that answers only when mentioned, and `allow_groups = ["*"]` admitting a
-group that was never listed while an empty list still admits none.
+a group that answers only when mentioned, `allow_groups = ["*"]` admitting a
+group that was never listed while an empty list still admits none, and `/forget
+me` scrubbing a seeded log and writing the exclusion through to disk.
 
 The rest is unit tested where the cost of being wrong is silence: envelope shapes
 signal-cli actually emits (including `sourceNumber: null`, which dropped every

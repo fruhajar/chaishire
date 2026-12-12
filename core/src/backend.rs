@@ -33,4 +33,12 @@ pub trait Transcript {
     /// False when this thread is not kept at all, so a caller can say so
     /// instead of reporting an empty window as a quiet day.
     fn keeps(&self, thread: &crate::signal::Thread) -> bool;
+
+    /// Whether this sender asked not to be remembered. On the trait rather than
+    /// on each caller, so the persona builder can honour it before it reads
+    /// instead of trusting whoever called it to filter. A consumer that keeps
+    /// nothing has nobody to forget, hence the default.
+    fn forgotten(&self, _sender: &str) -> bool {
+        false
+    }
 }

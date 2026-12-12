@@ -3,6 +3,7 @@ pub use crate::backend::Turn;
 use crate::config::{Example, Llm as LlmCfg, Vision as VisionCfg};
 use crate::http::post_json;
 use crate::metrics::Metrics;
+use crate::persona::Counter;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,36 @@ impl<'a> Llm<'a> {
             None,
             "chat",
         )
+    }
+
+    /// `block` is a persona, concatenated into the system turn rather than sent
+    /// as another message: it has to sit in front of the examples to stay inside
+    /// the prefix llama.cpp caches, and the prefix then belongs to one speaker
+    /// rather than to the thread.
+    pub fn chat_as(&self, block: &str, history: &[Turn], user: &str) -> Result<String, String> {
+        if block.trim().is_empty() {
+            return self.chat(history, user);
+        }
+        let system = format!("{}\n\n{}", self.cfg.system, block.trim());
+        self.complete(&system, &self.cfg.examples, history, user, None, "chat")
+    }
+
+    /// Exact prompt sizes come from the server that will prefill them.
+    /// `/tokenize` is llama.cpp's own endpoint rather than part of the OpenAI
+    /// shape, so another backend falls back to persona::Chars.
+    pub fn count_tokens(&self, text: &str) -> Result<usize, String> {
+        let body = post_json(
+            &format!("{}/tokenize", self.cfg.url),
+            &serde_json::to_string(&json!({"content": text})).map_err(|e| e.to_string())?,
+            Duration::from_secs(30),
+        )?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
+        v["tokens"].as_array().map(Vec::len).ok_or_else(|| {
+            format!(
+                "no tokens in /tokenize reply: {}",
+                &body[..body.len().min(200)]
+            )
+        })
     }
 
     fn complete(
@@ -123,6 +154,12 @@ impl Backend for Llm<'_> {
 
     fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
         Llm::chat(self, history, user)
+    }
+}
+
+impl Counter for Llm<'_> {
+    fn count(&self, text: &str) -> Result<usize, String> {
+        Llm::count_tokens(self, text)
     }
 }
 

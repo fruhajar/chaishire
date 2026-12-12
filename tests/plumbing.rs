@@ -1079,3 +1079,81 @@ fn the_queue_answers_everything_it_receives() {
     assert_eq!(calls, 3, "one model call each, none dropped or doubled");
     let _ = std::fs::remove_dir_all(log_dir("queue"));
 }
+
+/// /forget me has to be real before the first persona exists, which means one
+/// message stops the collecting and removes what is already on disk.
+#[test]
+fn forget_me_scrubs_the_log_and_stops_collecting() {
+    use chaishire::clock::{local_date, now_ms};
+    use chaishire::signal::{Incoming, Thread};
+    use chaishire::store::Store;
+
+    let (llm_url, asked, _llm) = fake_llm("the model must not be asked");
+    let (socket, requests, _signal) = fake_signal("forget", self_note("/forget me", 1700000002000));
+    let cfg = config("forget", &socket, &llm_url);
+    let seeded = now_ms() - 3_600_000;
+
+    {
+        let mut store = Store::open(&cfg.store, 0).unwrap();
+        for (i, text) in ["the parts arrived", "meet at six then"].iter().enumerate() {
+            store
+                .append(&Incoming {
+                    thread: Thread::SelfNote,
+                    sender: "+420111222333".into(),
+                    text: (*text).into(),
+                    timestamp: seeded + i as i64 * 1000,
+                    sender_name: None,
+                    from_own_device: true,
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let mut reply = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            reply = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(
+        reply.contains("removed") && reply.contains("log no more"),
+        "{reply}"
+    );
+    assert!(
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "/forget me is a local answer and must not reach the model"
+    );
+
+    let dir = log_dir("forget");
+    let day = dir.join(format!("{}.jsonl", local_date(seeded, 0)));
+    let left = std::fs::read_to_string(&day).unwrap_or_default();
+    for gone in ["the parts arrived", "meet at six then", "/forget me"] {
+        assert!(!left.contains(gone), "{gone:?} survived the scrub: {left}");
+    }
+    // and the exclusion is on disk, so a restart keeps honouring it
+    let forgotten = std::fs::read_to_string(dir.join("forgotten")).unwrap();
+    assert_eq!(forgotten.trim(), "+420111222333");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shipped default, and the thing a group should hear if it asks.
+#[test]
+fn personas_are_off_until_someone_turns_them_on() {
+    let (reply, asked) = reply_to("persona", "/persona", "the model must not be asked");
+    assert!(reply.contains("persona.enabled = false"), "{reply}");
+    assert!(
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "an off switch is not a generation"
+    );
+}

@@ -30,6 +30,8 @@ loses one of these is the wrong change.
 | Prompt token count for a real photo, to decide `-c 4096` | the one number never measured |
 | First CI run | pushed but never executed |
 | Metrics endpoint on the laptop | shipped, not switched on: no tailnet yet |
+| Personas | module, storage, cards and `/forget me` landed at 0.11.0, off by default and never run against a real log |
+| `in_replies = true` measured on a real group | the number that decides whether a persona is affordable per message |
 
 ## A. Finish the monitoring loop
 
@@ -73,7 +75,27 @@ them per person into a persona at three sizes, 200, 1000 and 2000 tokens, plus a
 character card, and give the small one to the model as context when that person
 speaks.
 
-**Decide first, because the rest is wasted work if the answer is no.** A persona
+**Step 1 landed at 0.11.0**, off by default. `core/src/persona.rs` is the module:
+`lines_for` reads one person's own messages through `Transcript`, `build` does the
+three-size hierarchy with an exact token count from a `Counter`, `card` emits the
+SillyTavern V2 shape, and `Vault` keeps one persona and one card per person per
+group under 0600. `core/src/consent.rs` plus `Store::forget` are `/forget me`:
+the exclusion is written through before anything else happens, the day files are
+rewritten without that sender's lines, and `Store::append` consults the list on
+every message. `/persona refresh` in a room prints the notice and builds nothing;
+the second one builds, and the text comes back as a one-to-one message so the
+room sees that something was built and nothing of what it says. `docs/personas.md` is what the feature commits to.
+
+What is left: a build only happens when somebody asks, because it is minutes of
+prefill holding up the single worker, so nightly regeneration waits on the tick
+loop in the carried-over list. `in_replies` is off until the prefill cost is
+measured, and the honest caveat there is that the cached prefix belongs to one
+speaker rather than to the thread, so a lively group rotates through prefixes.
+Nothing has yet been built from a real log, so the prompts are untested against
+how people actually write.
+
+**The decision below is still the group owner's, and switching the feature on is
+what makes it.** A persona
 built from someone's messages is a profile of them, derived without their asking,
 living on a laptop, and summarising how they come across. The log was justified
 as a window for `/summarize`, bounded by retention, holding what a group already
@@ -297,11 +319,12 @@ one machine, and it is the cheapest way to find out whether a 3B-active coder is
 useful under a gate. Only stage 3 needs the Signal front, and only the rented or
 multi-device topology needs the tailnet.
 
-C after that, because it is the most interesting and the privacy decision in
-front of it is the one thing on this page that cannot be undone by reverting a
-commit. Then D, which is mostly mechanical once C has shown what belongs in a
-shared core.
+C's machinery is built, which means what is left of it is the part that cannot be
+undone by reverting a commit: switching it on in a room with people in it. The
+code now makes that a single decision rather than a gradual drift, which is the
+most the code can do about it.
 
-If crawly interop becomes the priority instead, D can move ahead of C: the cost
-is that the persona module is then written twice, once here and once in the core
-crate.
+Then D, which is mostly mechanical now that C has shown what belongs in a shared
+core: `Backend`, `Transcript`, `Counter` and the summariser are the shape, and
+the persona module is the first thing in core that crawly will deliberately not
+enable.

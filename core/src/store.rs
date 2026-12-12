@@ -7,6 +7,7 @@
 
 use crate::clock::{days_in, local_date};
 use crate::config::{LogScope, Store as StoreCfg};
+use crate::consent::Excluded;
 use crate::signal::{Incoming, Thread};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -22,6 +23,9 @@ pub struct Store {
     /// Last day written, so retention runs when the file rolls instead of only
     /// at startup: this process is meant to stay up for weeks.
     last_day: String,
+    /// Consulted on every append, because that is where a request to be
+    /// forgotten actually takes effect.
+    excluded: Excluded,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,12 +54,20 @@ impl Store {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let excluded = Excluded::open(&dir)?;
+        if !excluded.is_empty() {
+            println!(
+                "[chai] log: {} sender(s) excluded by request",
+                excluded.len()
+            );
+        }
         let store = Self {
             dir,
             scope: cfg.scope,
             retention_days: cfg.retention_days,
             offset_secs,
             last_day: String::new(),
+            excluded,
         };
         let dropped = store.prune()?;
         if dropped > 0 {
@@ -80,7 +92,7 @@ impl Store {
     }
 
     pub fn append(&mut self, inc: &Incoming) -> Result<(), String> {
-        if !self.logs(&inc.thread) {
+        if !self.logs(&inc.thread) || self.excluded.contains(&inc.sender) {
             return Ok(());
         }
         let day = local_date(inc.timestamp, self.offset_secs);
@@ -124,6 +136,14 @@ impl Store {
                 if ts < from || ts >= to || v.get("thread").and_then(Value::as_str) != Some(&want) {
                     continue;
                 }
+                // Belt and braces: a scrub already removed these lines, and a
+                // sender excluded mid-day may still have earlier ones on disk.
+                if v.get("sender")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| self.excluded.contains(s))
+                {
+                    continue;
+                }
                 out.push(Logged {
                     ts,
                     name: v
@@ -146,6 +166,73 @@ impl Store {
         }
         out.sort_by_key(|l| l.ts);
         Ok(out)
+    }
+
+    /// Whether this sender asked not to be remembered.
+    pub fn forgotten(&self, sender: &str) -> bool {
+        self.excluded.contains(sender)
+    }
+
+    /// Stop logging this sender and remove what is already on disk. Returns
+    /// whether the exclusion is new and how many logged lines went with it,
+    /// because "nothing of yours is left here" is a claim worth being able to
+    /// make precisely.
+    pub fn forget(&mut self, sender: &str) -> Result<(bool, usize), String> {
+        let newly = self.excluded.add(sender)?;
+        let lines = self.scrub(sender)?;
+        Ok((newly, lines))
+    }
+
+    /// Undo the exclusion. Scrubbed messages are gone for good: that was the
+    /// request, and un-deleting them would be a different one.
+    pub fn remember(&mut self, sender: &str) -> Result<bool, String> {
+        self.excluded.remove(sender)
+    }
+
+    /// Rewrites every day file without this sender's lines. A rename over the
+    /// original, so a crash mid-write leaves the old file rather than half a
+    /// file.
+    fn scrub(&self, sender: &str) -> Result<usize, String> {
+        let mut removed = 0;
+        for entry in fs::read_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if day_stem(&path).is_none() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut kept = String::with_capacity(raw.len());
+            let mut dropped = 0;
+            for line in raw.lines() {
+                let theirs = serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|v| v.get("sender").and_then(Value::as_str).map(|s| s == sender))
+                    .unwrap_or(false);
+                if theirs {
+                    dropped += 1;
+                    continue;
+                }
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            if dropped == 0 {
+                continue;
+            }
+            let tmp = path.with_extension("jsonl.scrub");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            f.write_all(kept.as_bytes())
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            removed += dropped;
+        }
+        Ok(removed)
     }
 
     /// Deletes day files older than retention_days. Returns how many went.
@@ -208,6 +295,10 @@ impl crate::backend::Transcript for Store {
 
     fn keeps(&self, thread: &Thread) -> bool {
         self.logs(thread)
+    }
+
+    fn forgotten(&self, sender: &str) -> bool {
+        Store::forgotten(self, sender)
     }
 }
 
@@ -348,6 +439,54 @@ mod tests {
         c.scope = crate::config::LogScope::None;
         let none = Store::open(&c, 0).unwrap();
         assert!(!none.logs(&group) && !none.logs(&Thread::SelfNote));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The whole of /forget me: nothing new written, nothing old left, and
+    /// everybody else's messages untouched.
+    #[test]
+    fn forgetting_a_sender_stops_the_log_and_scrubs_it() {
+        let dir = tmpdir("forget");
+        let mut s = Store::open(&cfg(&dir), 0).unwrap();
+        let base = days_from_civil(2026, 12, 5) * 86_400_000;
+        let g = Thread::Group("Z3JvdXA=".into());
+        s.append(&inc(g.clone(), base + 1000, "UUID-ONE-HERE", "mine"))
+            .unwrap();
+        s.append(&inc(g.clone(), base + 2000, "UUID-TWO-HERE", "theirs"))
+            .unwrap();
+        s.append(&inc(
+            g.clone(),
+            base + 86_400_000 + 1000,
+            "UUID-ONE-HERE",
+            "mine, yesterday",
+        ))
+        .unwrap();
+
+        let (newly, lines) = s.forget("UUID-ONE-HERE").unwrap();
+        assert!(newly);
+        assert_eq!(lines, 2, "both days scrubbed");
+        assert!(s.forgotten("UUID-ONE-HERE"));
+
+        // nothing further is written for them
+        s.append(&inc(g.clone(), base + 3000, "UUID-ONE-HERE", "again"))
+            .unwrap();
+        let left = s.window(&g, base, base + 3 * 86_400_000).unwrap();
+        assert_eq!(
+            left.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["theirs"],
+            "only the other sender survives"
+        );
+        // and the exclusion outlives the process
+        assert!(
+            Store::open(&cfg(&dir), 0)
+                .unwrap()
+                .forgotten("UUID-ONE-HERE")
+        );
+
+        assert!(s.remember("UUID-ONE-HERE").unwrap());
+        s.append(&inc(g.clone(), base + 4000, "UUID-ONE-HERE", "back"))
+            .unwrap();
+        assert_eq!(s.window(&g, base, base + 86_400_000).unwrap().len(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 

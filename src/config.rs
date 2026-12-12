@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 // Re-exported so [store] and [search] stay part of this config's surface.
-pub use chaishire_core::config::{LogScope, Search, Store};
+pub use chaishire_core::config::{LogScope, Persona, Search, Store};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -13,6 +13,8 @@ pub struct Config {
     pub store: Store,
     #[serde(default)]
     pub search: Search,
+    #[serde(default)]
+    pub persona: Persona,
     #[serde(default)]
     pub vision: Vision,
     #[serde(default)]
@@ -286,6 +288,7 @@ impl Config {
             toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
+        cfg.persona.dir = expand(&cfg.persona.dir);
         cfg.vision.attachments_dir = expand(&cfg.vision.attachments_dir);
         if cfg.vision.model.trim().is_empty() {
             // chaishire.service reads the same EnvironmentFile that starts the
