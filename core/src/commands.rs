@@ -82,9 +82,9 @@ pub const COMMANDS: &[Spec] = &[
     },
     Spec {
         name: "persona",
-        args: "[refresh]",
+        args: "[refresh|correct <what is wrong>]",
         help: "what I have gathered about you in this group",
-        hidden: false,
+        hidden: true,
     },
     Spec {
         name: "character",
@@ -493,9 +493,12 @@ mod tests {
         }
         // Hidden means hidden from the list, not gone: it still dispatches and
         // still has a static name for the counter.
-        assert!(!u.contains("/forget"), "{u}");
+        for quiet in ["/forget", "/persona", "/character"] {
+            assert!(!u.contains(quiet), "{quiet} should not be listed: {u}");
+        }
         assert_eq!(canonical("forget"), Some("forget"));
         assert_eq!(split("/forget me").unwrap().0, "forget");
+        assert_eq!(split("/persona refresh").unwrap().0, "persona");
         assert!(usage("").starts_with("chaishire commands:"));
     }
 

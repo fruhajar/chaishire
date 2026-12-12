@@ -69,11 +69,14 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/summarize [window]` | log + model | this thread over `6h`, `2d`, `today`, `yesterday` or `2026-12-01..2026-12-03`; default 12h, group threads only by default |
 | `/stay [minutes]` | nothing | answer this thread without being named, for a bounded while |
 | `/shut` | nothing | stop staying |
-| `/persona [refresh\|correct <what is wrong>]` | log + model | sends you, privately, the short note it has gathered about you in this group; builds, revises or corrects it; off by default |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
 | `/status` | nothing | backend, context, log days, search |
 
-`/forget me` is not in `/usage` and works anywhere: it deletes every persona of
+Three commands are deliberately not in `/usage`. `/character` is owner-only.
+`/persona [refresh|correct <what is wrong>]` sends you, privately, the short note
+the bot has gathered about you in this group, and builds, revises or corrects it;
+it is off by default and advertising a profile of somebody to a whole room is the
+wrong way to introduce it. And `/forget me` works anywhere: it deletes every persona of
 yours, drops your tags from the analysis database, removes your messages from the
 log and stops the collecting. Being able to ask a bot to forget you is assumed,
 and a list is for what somebody would not otherwise guess.

@@ -171,6 +171,45 @@ The group sees `Built yours from 412 messages in 94s`, and the asker gets the
 text. `/persona` in a one-to-one chat says to ask in the group instead, because a
 persona belongs to a room and the bot would not know which one.
 
+## Reading them, as the person who runs the bot
+
+Nobody can see anybody else's over Signal. That is enforced in code and not by
+convention: `/persona` only ever answers about the asker, and the text comes back
+as a one-to-one message. There is no command, no argument and no code path that
+renders somebody else's.
+
+Reading them therefore takes the machine and the key:
+
+```sh
+chaishire --personas               # every persona: sizes, dates, corrections, the short text
+chaishire --export-cards ~/cards   # the V2 cards, in the clear, one file each
+```
+
+`--personas` prints the rooms as digests rather than group ids, lists them
+stalest first (the order the idle pass will revise them in), and ends with how
+many tags the analysis database holds, which is how to see who has been collected
+but not yet compacted.
+
+**With the key sealed to the TPM**, a command run from a shell cannot decrypt
+anything, because a systemd credential only exists inside the unit's
+environment. Either borrow it:
+
+```sh
+systemd-run --user --pipe -p LoadCredentialEncrypted=chai-db-key:$HOME/.config/chaishire/chai-db-key.cred \
+  $HOME/.local/bin/chaishire --personas --config $HOME/.config/chaishire/chaishire.toml
+```
+
+or hand the key over for one command:
+
+```sh
+CHAI_DB_KEY=$(systemd-creds decrypt --name=chai-db-key $HOME/.config/chaishire/chai-db-key.cred -) \
+  chaishire --personas
+```
+
+The first is better: the second puts the key in an environment variable, where
+anything running as this user can read it out of `/proc` for as long as the
+command lasts.
+
 ## Turning it off, and deleting everything
 
 ```toml

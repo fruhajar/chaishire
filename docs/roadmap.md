@@ -152,6 +152,13 @@ With that settled, the shape:
 - **Cost to watch**: 200 tokens of prefill per reply, on top of history. The
   metrics from track A are what says whether that is affordable.
 
+Reading them is an operator action and not a command: `--personas` lists every
+one with its sizes, dates and corrections, `--export-cards` writes the V2 cards
+out in the clear, and both need the key, which with a TPM-sealed credential means
+borrowing it through `systemd-run`. `/persona` and `/forget me` are both out of
+`/usage` now: advertising a profile of somebody to a whole room is the wrong way
+to introduce one, and being able to ask a bot to forget you is assumed.
+
 **Done when** a regular in a group gets replies that fit how they talk, the small
 persona is under 200 tokens by `/tokenize`'s count, and `/forget me` leaves
 nothing behind.

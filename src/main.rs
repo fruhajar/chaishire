@@ -11,6 +11,7 @@ fn main() -> ExitCode {
     let mut keygen = false;
     let mut apply = false;
     let mut set_name: Option<String> = None;
+    let mut personas = false;
     let mut export: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -20,11 +21,13 @@ fn main() -> ExitCode {
             "--keygen" => keygen = true,
             "--apply-character" => apply = true,
             "--set-name" => set_name = args.next(),
+            "--personas" => personas = true,
             "--export-cards" => export = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!(
                     "chaishire [--config PATH] [--once] [--check] [--keygen] \
-                     [--apply-character] [--set-name NAME] [--export-cards DIR]"
+                     [--apply-character] [--set-name NAME] [--personas] \
+                     [--export-cards DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -38,6 +41,16 @@ fn main() -> ExitCode {
 
     if keygen {
         return match make_key(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if personas {
+        return match list_personas(&path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[chai] {e}");
@@ -232,6 +245,65 @@ fn make_key(path: &std::path::Path) -> Result<(), String> {
             "[chai] {} already exists, leaving it alone",
             key_path.display()
         );
+    }
+    Ok(())
+}
+
+/// Every persona the bot holds, for the person who runs it. Nobody can see
+/// anybody else's over Signal, by design, so this is the only way to read them
+/// and it needs the machine and the key rather than a message.
+fn list_personas(path: &std::path::Path) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    if !cfg.persona.enabled {
+        println!("[chai] personas are off (persona.enabled = false), so there are none");
+        return Ok(());
+    }
+    let key = std::sync::Arc::new(crypt::load(&cfg.crypt)?.ok_or(
+        "no database key here. With the key in a systemd credential this command needs it          too: see docs/encryption.md",
+    )?);
+    let vault = persona::Vault::open(
+        std::path::Path::new(&cfg.persona.dir),
+        std::sync::Arc::clone(&key),
+    )?;
+    let mut all = vault.all()?;
+    // Stalest first, which is also the order the idle pass will revise them in.
+    all.sort_by_key(|p| p.updated_ms.max(p.built_ms));
+    let offset = chaishire::clock::local_offset_secs();
+    for p in &all {
+        // The room as a digest rather than its id: enough to tell two apart,
+        // and not an identifier to paste anywhere.
+        println!(
+            "\n{} in room {}",
+            p.display,
+            &chaishire::crypt::digest(&p.group)[..8]
+        );
+        println!(
+            "  {} messages, revision {}, {}/{}/{} tokens",
+            p.messages, p.revisions, p.tokens[0], p.tokens[1], p.tokens[2]
+        );
+        println!(
+            "  built {}, last revised {}",
+            chaishire::clock::local_date(p.built_ms, offset),
+            chaishire::clock::local_date(p.updated_ms.max(p.built_ms), offset)
+        );
+        for c in &p.corrections {
+            println!("  corrected by them: {c}");
+        }
+        println!("  {}", p.small);
+    }
+    println!("\n{} persona(s) in {}", all.len(), cfg.persona.dir);
+    match chaishire::corpus::Corpus::open(
+        std::path::Path::new(&cfg.persona.corpus_dir),
+        key,
+        cfg.persona.corpus_retention_days,
+    ) {
+        Ok(c) => println!(
+            "{} tag(s) collected in {} ({} day retention); --export-cards writes the cards out",
+            c.tags(None).map(|t| t.len()).unwrap_or(0),
+            cfg.persona.corpus_dir,
+            cfg.persona.corpus_retention_days
+        ),
+        Err(e) => eprintln!("[chai] corpus: {e}"),
     }
     Ok(())
 }
