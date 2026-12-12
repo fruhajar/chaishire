@@ -39,10 +39,10 @@ jobs:
       - name: clippy
         # Denied here rather than in RUSTFLAGS, which would also fail on a
         # dependency's warnings and make an upstream release break this repo.
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: test
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
       # Four config edits became crash loops before --check existed, and the
       # shipped example was itself broken once. Parsing it here is the cheapest

@@ -689,6 +689,20 @@ deleted in Signal from one they did not.
   seconds to create it and losing that race used to mean minutes of crash
   looping.
 
+## Two crates
+
+`core/` is `chaishire-core`: envelope parsing, the command table, chunked
+summarisation, the message log, metrics, HTTP and the JSON-RPC client. It knows
+nothing about this bot's config file, persona or event loop. The root crate is the
+bot, and `src/lib.rs` re-exports the core modules under the names they had before
+the split, so `crate::signal` still means what it always did.
+
+Two traits are the seam. `Backend` is a model that completes text, implemented
+here by `llm.rs` over llama.cpp. `Transcript` is a source of messages to read
+back, implemented here by the day files, and it exists so the persona work is not
+written against one storage decision: a bot that keeps nothing can satisfy it
+over an in-memory window.
+
 ## Monitoring
 
 Off by default. One line in the config opens a Prometheus endpoint carrying token
@@ -708,8 +722,8 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test      # 74 tests
-cargo clippy --all-targets
+cargo test --workspace      # 78 tests
+cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
 

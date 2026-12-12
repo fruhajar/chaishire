@@ -144,8 +144,26 @@ The shape, in order:
    owner's rule. The store module can be offered and left unused; the core crate
    must not make logging a requirement of using anything else in it.
 
+**Step 1 and 2 landed at 0.10.0.** `core/` holds signal, commands, clock, store,
+search, metrics, base64, http and rpc, plus the two config sections those need.
+`backend::Backend` is the completion seam, implemented by `llm.rs`, and
+`summarize::run` is the map and reduce over it, which is the piece crawly most
+plainly lacks. The root crate re-exports the moved modules under their old names,
+so the move cost no churn inside the bot.
+
 **Done when** crawly builds with `chaishire-core` as a path dependency and at
 least the summariser runs there unmodified.
+
+**The persona module will not be shared, and that is the right answer.** It goes
+in core and is written against `backend::Transcript` rather than against the day
+files, so it is adaptable by construction. But crawly will probably never enable
+it: that bot is zero retention by its owner's rule, with assistance and
+moment-to-moment actionability as its priorities, while chaishire is a long-term
+observer and opportunist. A module whose whole value is months of accumulated
+reading has nothing to offer a bot that deliberately keeps nothing. The trait is
+what makes that a configuration difference rather than a fork: a consumer that
+wants personas over a live buffer can implement `Transcript` over it and get the
+same compaction, at whatever depth it is willing to remember.
 
 ## E. A coding harness, with figorch driving a local model
 

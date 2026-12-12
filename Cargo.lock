@@ -4,11 +4,20 @@ version = 4
 
 [[package]]
 name = "chaishire"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
+ "chaishire-core",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "chaishire-core"
+version = "0.10.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

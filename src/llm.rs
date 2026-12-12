@@ -1,3 +1,5 @@
+use crate::backend::Backend;
+pub use crate::backend::Turn;
 use crate::config::{Example, Llm as LlmCfg, Vision as VisionCfg};
 use crate::http::post_json;
 use crate::metrics::Metrics;
@@ -7,12 +9,6 @@ use std::time::{Duration, Instant};
 pub struct Llm<'a> {
     cfg: &'a LlmCfg,
     metrics: Option<&'a Metrics>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Turn {
-    pub role: &'static str,
-    pub content: String,
 }
 
 impl<'a> Llm<'a> {
@@ -116,6 +112,17 @@ impl<'a> Llm<'a> {
             return Err("model returned only a thinking trace; raise max_tokens".into());
         }
         Ok(out)
+    }
+}
+
+/// So anything in core can be handed this model without knowing it is llama.cpp.
+impl Backend for Llm<'_> {
+    fn task(&self, prompt: &str) -> Result<String, String> {
+        Llm::task(self, prompt)
+    }
+
+    fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
+        Llm::chat(self, history, user)
     }
 }
 

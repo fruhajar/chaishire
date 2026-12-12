@@ -199,6 +199,18 @@ fn day_stem(path: &Path) -> Option<String> {
     shaped.then(|| stem.to_string())
 }
 
+/// The day files are one source of readable-back messages; the trait exists so
+/// the persona work is not written against this one.
+impl crate::backend::Transcript for Store {
+    fn window(&self, thread: &Thread, from_ms: i64, to_ms: i64) -> Result<Vec<Logged>, String> {
+        Store::window(self, thread, from_ms, to_ms)
+    }
+
+    fn keeps(&self, thread: &Thread) -> bool {
+        self.logs(thread)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

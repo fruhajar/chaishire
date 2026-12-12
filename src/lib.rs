@@ -1,12 +1,9 @@
-pub mod base64;
+// Re-exported under the names they had before the split, so every `crate::signal`
+// path inside the bot keeps resolving and the move stays a move.
+pub use chaishire_core::{
+    backend, base64, clock, commands, http, metrics, rpc, search, signal, store, summarize,
+};
+
 pub mod bot;
-pub mod clock;
-pub mod commands;
 pub mod config;
-pub mod http;
 pub mod llm;
-pub mod metrics;
-pub mod rpc;
-pub mod search;
-pub mod signal;
-pub mod store;
