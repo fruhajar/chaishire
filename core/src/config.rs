@@ -161,6 +161,17 @@ pub struct Persona {
     /// Tries per size before the text is cut to fit instead of asked again.
     #[serde(default = "default_persona_attempts")]
     pub attempts: usize,
+    /// Build one persona per person from what they write in every group, rather
+    /// than one per person per room.
+    ///
+    /// This is the line the rest of the module was written to avoid crossing,
+    /// and crossing it deliberately is different from crossing it by accident:
+    /// what somebody is like in one room stops being separate from what they are
+    /// like in another, and the note that follows them is built from all of it.
+    /// The group notice says so when this is on, because a room that is told
+    /// "only in this room" and then merged was lied to.
+    #[serde(default)]
+    pub across_groups: bool,
     /// Send the small persona with every reply in a group. Off until the cost
     /// is measured: it is 200 tokens of prefill per message, and the cached
     /// prefix then belongs to one speaker rather than to the thread.
@@ -202,6 +213,7 @@ impl Default for Persona {
             chunk_chars: default_persona_chunk(),
             max_chunks: default_persona_chunks(),
             attempts: default_persona_attempts(),
+            across_groups: false,
             in_replies: false,
             corpus_dir: default_corpus_dir(),
             corpus_retention_days: default_corpus_retention(),

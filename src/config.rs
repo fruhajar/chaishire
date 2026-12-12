@@ -94,7 +94,11 @@ impl Default for Vision {
     }
 }
 
+/// `deny_unknown_fields` deliberately: a key that does nothing is worse than a
+/// refusal, because it looks like a setting. `mention_people = true` and a
+/// `names` list inside this section both sat in a live config doing nothing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Signal {
     /// Own account, E.164. Note-to-Self is detected by comparing against this.
     pub account: String,
@@ -156,6 +160,7 @@ pub struct Example {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Llm {
     #[serde(default = "default_url")]
     pub url: String,

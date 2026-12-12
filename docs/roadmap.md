@@ -159,6 +159,15 @@ borrowing it through `systemd-run`. `/persona` and `/forget me` are both out of
 `/usage` now: advertising a profile of somebody to a whole room is the wrong way
 to introduce one, and being able to ask a bot to forget you is assumed.
 
+**One identity across rooms landed at 0.15.0**, off by default. `across_groups =
+true` gives a person one persona built from every group, filed under a sentinel
+room, with the analysis database still keeping one file per person per room
+underneath so retention and `/forget me` are unchanged. The group notice swaps
+its scope sentence with the setting, and a test asserts the two cannot say the
+same thing: a room told "this group only" and then merged was lied to. The
+identity itself was never the hard part, since Signal's sender id is already
+stable across groups; the separation was the decision.
+
 **Done when** a regular in a group gets replies that fit how they talk, the small
 persona is under 200 tokens by `/tokenize`'s count, and `/forget me` leaves
 nothing behind.

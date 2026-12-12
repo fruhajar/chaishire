@@ -25,6 +25,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The room a persona is filed under when identities are tracked across rooms.
+/// A real Signal group id is base64 and is never this, and `allow_groups` already
+/// uses the same character for "any group", so it reads the same way in both
+/// places.
+pub const EVERY_ROOM: &str = "*";
+
 /// Token budgets, largest first. The small one is the only one that is ever sent
 /// with a message, so it is the only one whose budget is load-bearing.
 #[derive(Debug, Clone, Copy)]

@@ -269,14 +269,29 @@ fn list_personas(path: &std::path::Path) -> Result<(), String> {
     // Stalest first, which is also the order the idle pass will revise them in.
     all.sort_by_key(|p| p.updated_ms.max(p.built_ms));
     let offset = chaishire::clock::local_offset_secs();
+    let corpus = chaishire::corpus::Corpus::open(
+        std::path::Path::new(&cfg.persona.corpus_dir),
+        std::sync::Arc::clone(&key),
+        cfg.persona.corpus_retention_days,
+    );
     for p in &all {
         // The room as a digest rather than its id: enough to tell two apart,
-        // and not an identifier to paste anywhere.
-        println!(
-            "\n{} in room {}",
-            p.display,
-            &chaishire::crypt::digest(&p.group)[..8]
-        );
+        // and not an identifier to paste anywhere. A persona built across rooms
+        // is filed under one key and says how many it draws on instead.
+        if p.group == chaishire::persona::EVERY_ROOM {
+            let rooms = corpus
+                .as_ref()
+                .ok()
+                .and_then(|c| c.tags_of(&p.subject).ok())
+                .map_or_else(|| "?".to_string(), |t| t.len().to_string());
+            println!("\n{} across {rooms} room(s)", p.display);
+        } else {
+            println!(
+                "\n{} in room {}",
+                p.display,
+                &chaishire::crypt::digest(&p.group)[..8]
+            );
+        }
         println!(
             "  {} messages, revision {}, {}/{}/{} tokens",
             p.messages, p.revisions, p.tokens[0], p.tokens[1], p.tokens[2]
@@ -292,16 +307,18 @@ fn list_personas(path: &std::path::Path) -> Result<(), String> {
         println!("  {}", p.small);
     }
     println!("\n{} persona(s) in {}", all.len(), cfg.persona.dir);
-    match chaishire::corpus::Corpus::open(
-        std::path::Path::new(&cfg.persona.corpus_dir),
-        key,
-        cfg.persona.corpus_retention_days,
-    ) {
+    match corpus {
         Ok(c) => println!(
-            "{} tag(s) collected in {} ({} day retention); --export-cards writes the cards out",
+            "{} tag(s) collected in {} ({} day retention, {}); --export-cards writes the \
+             cards out",
             c.tags(None).map(|t| t.len()).unwrap_or(0),
             cfg.persona.corpus_dir,
-            cfg.persona.corpus_retention_days
+            cfg.persona.corpus_retention_days,
+            if cfg.persona.across_groups {
+                "one identity across rooms"
+            } else {
+                "one per person per room"
+            }
         ),
         Err(e) => eprintln!("[chai] corpus: {e}"),
     }

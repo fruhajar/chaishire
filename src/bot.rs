@@ -473,7 +473,7 @@ impl<'a> Bot<'a> {
         if !cfg.enabled || !cfg.auto_update {
             return;
         }
-        let (Some(vault), Some(corpus)) = (self.vault.as_ref(), self.corpus.as_ref()) else {
+        let (Some(vault), Some(_)) = (self.vault.as_ref(), self.corpus.as_ref()) else {
             return;
         };
         let due = match vault.due(now, cfg.refresh_days.max(1) * 86_400_000) {
@@ -485,11 +485,7 @@ impl<'a> Bot<'a> {
             }
         };
         let since = due.updated_ms.max(due.built_ms);
-        let tag = Tag {
-            group: due.group.clone(),
-            subject: due.subject.clone(),
-        };
-        let lines = match corpus.lines(&tag, since, now, self.offset_secs) {
+        let lines = match self.persona_lines(&due.group, &due.subject, since, now) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("[chai] corpus: {e}");
@@ -1133,8 +1129,9 @@ impl<'a> Bot<'a> {
                     .to_string(),
             );
         }
+        let room = self.room_key(group);
         let stored = vault
-            .load(group, &inc.sender)
+            .load(&room, &inc.sender)
             .map_err(|e| format!("(personas: {e})"))?;
         if !refresh && !correcting {
             let Some(p) = stored else {
@@ -1190,7 +1187,7 @@ impl<'a> Bot<'a> {
             vault
                 .mark_announced(group)
                 .map_err(|e| format!("(personas: {e})"))?;
-            return Err(commands::PERSONA_NOTICE.to_string());
+            return Err(commands::persona_notice(cfg.across_groups));
         }
         let Some(store) = self.store.as_ref() else {
             return Err("there is no message log, so there is nothing to compact.".to_string());
@@ -1244,7 +1241,7 @@ impl<'a> Bot<'a> {
                 id: &inc.sender,
                 display: &display,
             },
-            group,
+            &room,
             &lines,
             &budget,
         )
@@ -1407,6 +1404,43 @@ impl<'a> Bot<'a> {
         )
     }
 
+    /// The room a persona is filed under: the group it was built in, or one
+    /// shared key when identities are tracked across rooms. Everything else,
+    /// including /forget me, keys on the sender and does not care which.
+    fn room_key(&self, group: &str) -> String {
+        if self.cfg.persona.across_groups {
+            persona::EVERY_ROOM.to_string()
+        } else {
+            group.to_string()
+        }
+    }
+
+    /// The messages a persona is built or revised from: one room's, or the
+    /// person's own from every room, merged by time.
+    fn persona_lines(
+        &self,
+        group: &str,
+        subject: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<String>, String> {
+        let Some(corpus) = self.corpus.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if self.cfg.persona.across_groups {
+            return corpus.lines_for_subject(subject, from, to, self.offset_secs);
+        }
+        corpus.lines(
+            &Tag {
+                group: group.to_string(),
+                subject: subject.to_string(),
+            },
+            from,
+            to,
+            self.offset_secs,
+        )
+    }
+
     /// The card's lorebook entries this message woke up, plus its post-history
     /// line. Empty without a card, which is the shipped default.
     fn character_tail(&self, prompt: &str) -> String {
@@ -1431,7 +1465,7 @@ impl<'a> Bot<'a> {
             return String::new();
         };
         vault
-            .load(group, &inc.sender)
+            .load(&self.room_key(group), &inc.sender)
             .ok()
             .flatten()
             .map(|p| persona::prompt_block(&p))

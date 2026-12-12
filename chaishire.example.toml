@@ -214,6 +214,14 @@ small_tokens = 200
 chunk_chars = 3000
 max_chunks = 4
 attempts = 2
+# One persona per person from every group, instead of one per person per room.
+# This is the line the rest of the module was written to avoid crossing: what
+# somebody is like in one room stops being separate from what they are like in
+# another. Crossing it on purpose is a different thing from crossing it by
+# accident, so the group notice says so when this is on. The identity is the
+# Signal sender id, which is stable across groups, so this is a lookup and not
+# an inference.
+across_groups = false
 # Send the small persona with every reply in a group. Off until the cost is
 # measured: it is 200 tokens of prefill per message, and the cached prefix then
 # belongs to one speaker rather than to the thread.

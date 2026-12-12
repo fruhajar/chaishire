@@ -304,8 +304,8 @@ adds them to an exclusion list the log writer consults on every append. The line
 are gone, not flagged.
 
 Collection and analysis are two stores. The analysis database keeps each
-person's own replies filed under their tag, where a tag is a person in a room and
-never a person across rooms, with its own retention of 180 days: that number is
+person's own replies filed under their tag, where a tag is a person in a room,
+with its own retention of 180 days: that number is
 the real answer to how long the bot remembers somebody, so it is a choice rather
 than a side effect of the log's two weeks.
 
@@ -315,7 +315,10 @@ rather than estimated from characters. After the first build a persona is revise
 rather than rebuilt, from itself plus whatever has been said since, while the
 worker has had nothing else to do for five minutes. `/persona correct <what is
 wrong>` puts the subject's own words on the record, and they are carried into
-every later revision and outrank anything inferred. Cards use the SillyTavern V2
+every later revision and outrank anything inferred. `across_groups = true` builds
+one persona per person out of every room instead of one per room, and changes
+what the group notice promises accordingly, which is a decision rather than a
+setting. Cards use the SillyTavern V2
 shape, which is what crawly's `tavern.rs` reads, and
 `deploy/setup.sh cards DIR` is how one gets out in the clear.
 

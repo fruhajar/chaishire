@@ -65,9 +65,11 @@ and was deliberately made less so.
   evidence about them, and a profile assembled from other people's remarks is a
   worse object than a summary of how somebody writes. `persona::lines_for`
   filters to the subject's own lines before a single model call is made.
-- **Never merged across groups.** One persona per person per room. What someone
-  is like in one room is not evidence about another, and merging them is the step
-  that turns a convenience into surveillance.
+- **Not merged across groups, unless you say so.** One persona per person per
+  room by default. What someone is like in one room is not evidence about
+  another, and merging them is the step that turns a convenience into
+  surveillance. `across_groups = true` does it anyway, which is a decision
+  rather than a feature: see below.
 - **Never shown to anybody else, including the room.** `/persona` is asked in
   the group, because that is where the persona is scoped, and the text comes back
   as a one-to-one message. The group sees that something was built and nothing of
@@ -116,6 +118,30 @@ each persona on every build, because a persona on disk without its card means a
 second step nobody remembers to take, and both file names are digests rather than
 identifiers: a sender id arrives over the network and never becomes part of a
 path.
+
+## One identity across rooms
+
+The identity is already there: Signal's sender id is the same person in every
+group, which is why `/forget me` reaches all of them in one message. What the
+default refuses is *merging what they said*.
+
+`across_groups = true` changes that. A person then has one persona, built from
+their own messages in every group the bot is in, merged by time rather than
+concatenated, and the same note is used in every room. On disk it is filed under
+a single sentinel room, so `--personas` shows it as "across 3 room(s)" instead of
+a room digest, and the analysis database still keeps one file per person per room
+underneath, which is what keeps retention and deletion unchanged.
+
+**The group notice changes with it**, automatically. With the default it says the
+note is built from this group only and never across groups. With
+`across_groups = true` it says it follows you between rooms. A room that is told
+the first thing and then merged with another was lied to, and the text is not
+something a model rewrites, so the two cannot drift apart.
+
+What this buys: a regular who talks in three groups gets one note that is three
+times as well informed. What it costs: the separation that made the feature
+defensible in the first place. Worth deciding once, out loud, rather than
+drifting into.
 
 ## Staying current
 
