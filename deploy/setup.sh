@@ -194,8 +194,8 @@ cmd_key() {
 
 # The one personality, from a character card. The card is copied next to the
 # config so the unit never depends on a path in somebody's downloads, and the
-# Signal profile name and picture are set from it, once, because this bot has
-# one personality for the whole run.
+# Signal profile picture is set from its art, once, because this bot has one
+# personality for the whole run. The profile name is left alone.
 cmd_character() {
     local src="${1:-}"
     local conf="$CONF_DIR/chaishire.toml"

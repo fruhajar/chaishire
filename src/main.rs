@@ -10,6 +10,7 @@ fn main() -> ExitCode {
     let mut check = false;
     let mut keygen = false;
     let mut apply = false;
+    let mut set_name: Option<String> = None;
     let mut export: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -18,11 +19,12 @@ fn main() -> ExitCode {
             "--check" => check = true,
             "--keygen" => keygen = true,
             "--apply-character" => apply = true,
+            "--set-name" => set_name = args.next(),
             "--export-cards" => export = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!(
                     "chaishire [--config PATH] [--once] [--check] [--keygen] \
-                     [--apply-character] [--export-cards DIR]"
+                     [--apply-character] [--set-name NAME] [--export-cards DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -46,6 +48,16 @@ fn main() -> ExitCode {
 
     if let Some(dir) = export {
         return match export_cards(&path, &dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(name) = set_name {
+        return match rename(&path, &name) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[chai] {e}");
@@ -260,11 +272,31 @@ fn export_cards(path: &std::path::Path, dir: &std::path::Path) -> Result<(), Str
     Ok(())
 }
 
-/// The Signal profile, from the card: the character's name and, when the card
-/// is a PNG, its art. One personality for the whole run means this is run once
-/// rather than per message, and it is deliberately a command and not a startup
-/// side effect: changing the account's public name and picture is not something
-/// a service restart should do behind anybody's back.
+/// The account's Signal profile name. Through the daemon rather than through
+/// signal-cli directly, because the running daemon holds the account lock and a
+/// second process touching the same account is the one mistake that needs a
+/// relink to undo.
+fn rename(path: &std::path::Path, name: &str) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    let mut rpc = connect_waiting(&cfg.signal.socket)?;
+    signal::Api {
+        rpc: &mut rpc,
+        account: cfg.signal.account.clone(),
+    }
+    .set_name(name)?;
+    println!("[chai] profile name set to {name}");
+    println!("[chai] everyone this account has messaged sees it; nothing else changed");
+    Ok(())
+}
+
+/// The Signal profile picture, from the card's art. The profile name is left
+/// alone on purpose: the account has a name somebody chose, and a card is about
+/// a voice rather than about who owns the number.
+///
+/// One personality for the whole run means this runs once rather than per
+/// message, and it is a command rather than a startup side effect: changing the
+/// account's public picture is not something a service restart should do behind
+/// anybody's back.
 fn apply_character(path: &std::path::Path) -> Result<(), String> {
     let cfg = config::Config::load(path)?;
     let card = cfg
@@ -279,20 +311,19 @@ fn apply_character(path: &std::path::Path) -> Result<(), String> {
         })
         .map(|magic| magic == *b"\x89PNG\r\n\x1a\n")
         .unwrap_or(false);
+    if !is_png {
+        println!("[chai] {file} is a JSON card, so it carries no art and there is nothing to set");
+        return Ok(());
+    }
 
     let mut rpc = connect_waiting(&cfg.signal.socket)?;
-    let mut api = signal::Api {
+    signal::Api {
         rpc: &mut rpc,
         account: cfg.signal.account.clone(),
-    };
-    api.set_profile(Some(&card.name), is_png.then_some(file))?;
-    println!("[chai] profile name set to {}", card.name);
-    if is_png {
-        println!("[chai] profile picture set from {file}");
-    } else {
-        println!("[chai] {file} is not a PNG, so the picture was left alone");
     }
-    println!("[chai] everyone this account has messaged sees this");
+    .set_avatar(file)?;
+    println!("[chai] profile picture set from {file} ({})", card.name);
+    println!("[chai] everyone this account has messaged sees it; the name is untouched");
     Ok(())
 }
 

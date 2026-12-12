@@ -230,21 +230,30 @@ impl Api<'_> {
         }
     }
 
-    /// The account's own public profile. With one personality for the whole run
-    /// this is a setup step, not something that changes per message, and it is
-    /// visible to everyone the account has ever messaged.
-    pub fn set_profile(&mut self, name: Option<&str>, avatar: Option<&str>) -> Result<(), String> {
-        let mut params = json!({});
-        if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
-            params["givenName"] = Value::String(name.to_string());
+    /// The account's profile name. Only ever from a deliberate command: a card
+    /// does not get to decide who owns the number, and this is also the way
+    /// back from one that did.
+    pub fn set_name(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("no name given".into());
         }
-        if let Some(path) = avatar.map(str::trim).filter(|p| !p.is_empty()) {
-            params["avatar"] = Value::String(path.to_string());
+        self.rpc
+            .call("updateProfile", json!({"givenName": name}))
+            .map(|_| ())
+    }
+
+    /// The account's profile picture, from a file signal-cli can read. The
+    /// profile name is deliberately left alone: the account has a name somebody
+    /// chose, and a card is about a voice rather than about who owns the number.
+    pub fn set_avatar(&mut self, path: &str) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("no avatar path".into());
         }
-        if params.as_object().is_some_and(serde_json::Map::is_empty) {
-            return Err("nothing to set".into());
-        }
-        self.rpc.call("updateProfile", params).map(|_| ())
+        self.rpc
+            .call("updateProfile", json!({"avatar": path}))
+            .map(|_| ())
     }
 
     /// Returns the sent timestamp, which also identifies the sync transcript

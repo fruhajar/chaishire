@@ -25,8 +25,8 @@ deploy/setup.sh character ~/dinah.card
 
 That copies the card next to the config, points `character.card` at the copy,
 checks that it loads, restarts the service, and runs `chaishire
---apply-character` to set the account's profile name and picture from the card.
-If the card does not load, the config is put back from the backup it took first.
+--apply-character` to set the account's profile picture from the card art. If
+the card does not load, the config is put back from the backup it took first.
 
 A card that exists and will not parse is a startup error, not a warning: a bot
 quietly running the wrong personality is worse than one that refuses to start. A
@@ -62,15 +62,15 @@ assembled at startup precisely so it cannot move afterwards, so starting again
 is the honest way to apply a new one. Run outside systemd it says to restart it
 instead, rather than exiting and not coming back.
 
-`--apply-character` is still what sets the Signal profile name and picture, and
-it is still a separate command, because changing the account's public face is
-not something a message from a chat should do silently.
+`--apply-character` is still what sets the profile picture, and it is still a
+separate command, because changing the account's public face is not something a
+message from a chat should do silently.
 
 ## Where each field goes
 
 | Card field | Where it ends up |
 |---|---|
-| `name`, or `nickname` if present | `{{char}}`, `/introduce`, the profile name |
+| `name`, or `nickname` if present | `{{char}}`, `/introduce`, `/status` |
 | `description` | the system turn, after the main prompt |
 | `personality` | the system turn, as `NAME's personality: ...` |
 | `scenario` | the system turn, as `Scenario: ...` |
@@ -81,6 +81,10 @@ not something a message from a chat should do silently.
 | `first_mes` | read and ignored: a bot that is summoned has nothing to greet |
 | the PNG itself | the Signal profile picture, via `--apply-character` |
 
+The Signal **profile name is never touched**. The account has a name somebody
+chose, and a card is about a voice rather than about who owns the number. Only
+the picture is taken from it, and only when asked.
+
 The order inside the system turn follows SillyTavern's, which is also what
 crawly does, so a card written for either behaves the same way here.
 
@@ -90,10 +94,18 @@ Everything else about the prompt is fixed at startup. Lorebook entries are not:
 they depend on what the message says. Putting them in front would mean the
 system turn differs per message and every cached token after it is thrown away.
 
-So they are sent as a second system message after the history and immediately
-before the live question, together with `post_history_instructions`, which is
-where the spec puts post-history anyway. The expensive, stable part of the prompt
-stays cached; only the tail is re-read.
+So they are sent at the very end, together with
+`post_history_instructions`, in front of the live message and inside the same
+turn. The expensive, stable part of the prompt stays cached; only the last turn
+is re-read.
+
+SillyTavern puts post-history in a second system message, and llama.cpp will
+send one, but **the model's chat template is what decides**: Qwen3.5's raises
+`System message must be at the beginning` and every reply comes back as a 500.
+So the tail goes inside the last user turn behind a `[Context for your reply,
+not something they said]` label, with the message itself last so a small model
+answers the person rather than the notes. The position is what the cache cares
+about, and it is unchanged.
 
 That is also the argument for keeping lore in the book rather than in the
 description. A 400-token description is paid on every message forever. Four
@@ -136,3 +148,16 @@ curl -s localhost:8080/tokenize -d '{"content": "...the text..."}' | python3 -c 
 As a rule of thumb for this hardware, 400 tokens of fixed character is
 comfortable, 1000 is noticeable on every reply, and anything beyond that belongs
 in the lorebook.
+
+## Putting the profile name back
+
+Nothing takes the Signal profile name from a card, but an earlier version did.
+To set it back:
+
+```sh
+chaishire --set-name Chaishire --config ~/.config/chaishire/chaishire.toml
+```
+
+It goes through the running daemon on purpose. `signal-cli updateProfile` from a
+second process while the daemon holds the account lock is the one mistake that
+needs a relink to undo.

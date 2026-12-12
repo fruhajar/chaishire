@@ -144,7 +144,7 @@ summary_chars = 4000
 # Empty means the prompt below is used as it stands. A path that is named but
 # has no file yet is fine, and is how a card can be sent to the bot before one
 # exists: the bot runs on the prompt below until then. deploy/setup.sh character
-# FILE installs one and applies its name and picture to the Signal profile.
+# FILE installs one and sets the Signal profile picture from its art.
 # See docs/character.md.
 [character]
 card = ""

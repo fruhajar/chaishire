@@ -325,9 +325,16 @@ text chunk (`ccv3` over `chara`) or a JSON file, and `[character] card` points a
 one. Its description, personality and scenario become the system prompt with
 `llm.system` as the base that `{{original}}` stands for, its `<START>` blocks
 become the demonstration turns, its name is what `/introduce` and `/status` say,
-and `chaishire --apply-character` sets the Signal profile name and picture from
-it. `deploy/setup.sh character FILE` does the whole installation, with a config
+and `chaishire --apply-character` sets the Signal profile picture from its art,
+leaving the profile name alone. `deploy/setup.sh character FILE` does the whole installation, with a config
 backup and a rollback if the card does not load.
+
+Fixed at 0.14.1, after the first real message: the tail went out as a second
+system message, and Qwen3.5's chat template raises `System message must be at
+the beginning`, so every reply was a 500. It rides inside the last user turn
+now, which is the same position and no role the template objects to. The lesson
+is cheap to write down: on this stack the chat template, not llama.cpp, decides
+what shapes of message exist.
 
 The design decision that shapes the rest: one personality for the whole run, so
 the system turn is assembled once. The lorebook and `post_history_instructions`

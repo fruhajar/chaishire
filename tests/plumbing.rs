@@ -1242,21 +1242,25 @@ fn a_character_card_becomes_the_prompt() {
     // the card's example became a real pair of turns, before the live question
     assert_eq!(msgs[1]["content"], "knock knock");
     assert_eq!(msgs[2]["content"], "Who is not there.");
-    // the lorebook and post-history arrive after the conversation: the cached
-    // prefix in front of them is what stays the same between messages
-    let tail = msgs[msgs.len() - 2]["content"].as_str().unwrap();
-    assert_eq!(msgs[msgs.len() - 2]["role"], "system");
-    assert!(tail.contains("The night tram is the 91."), "{tail}");
+    // The lorebook and post-history ride inside the last user turn rather than
+    // in a second system message: Qwen's chat template refuses one of those, and
+    // the position is what the cache cares about either way.
+    assert_eq!(
+        msgs.iter().filter(|m| m["role"] == "system").count(),
+        1,
+        "one system message, or the template refuses the whole request"
+    );
+    assert_eq!(msgs.last().unwrap()["role"], "user");
+    let last = msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains("The night tram is the 91."), "{last}");
     assert!(
-        !tail.contains("UNRELATED-LORE"),
+        !last.contains("UNRELATED-LORE"),
         "unkeyed lore must stay out"
     );
-    assert!(tail.ends_with("Answer as Testcat."), "{tail}");
-    // trigger_in_self is off by default, so the whole note is the question
-    assert_eq!(
-        msgs.last().unwrap()["content"],
-        "chai when is the last tram"
-    );
+    assert!(last.contains("Answer as Testcat."), "{last}");
+    // trigger_in_self is off by default, so the whole note is the question, and
+    // it comes last so the model answers it rather than the notes
+    assert!(last.ends_with("chai when is the last tram"), "{last}");
 
     std::fs::remove_file(&card).ok();
     let _ = std::fs::remove_dir_all(log_dir("card"));

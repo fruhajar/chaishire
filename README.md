@@ -114,7 +114,9 @@ card = "$HOME/.config/chaishire/character.card"
 ```
 
 or `deploy/setup.sh character ~/dinah.card`, which also sets the Signal profile
-name and picture from it. A card can also be sent **over Signal**: attach it to a
+picture from the card art. The profile name is left alone: the account has a name
+somebody chose, and a card is about a voice rather than about who owns the
+number. A card can also be sent **over Signal**: attach it to a
 `/character` message from Note to Self, or from an id in `character.owners`,
 never from a group. The reply says what it will cost by `/tokenize` before the
 restart that puts it on. The card's description, personality and scenario become
@@ -128,10 +130,12 @@ prefill is three to five times decode, and a prompt that moves is the most
 expensive thing a feature can do here.
 
 That is also why a card's `character_book` and `post_history_instructions` are
-sent *after* the conversation rather than in front of it. Lore depends on the
-message, so in front it would invalidate every cached token behind it; at the
-back, only the tail is re-read, and keyed entries cost nothing at all until
-somebody mentions the thing. [docs/character.md](docs/character.md) has the field
+sent *after* the conversation rather than in front of it, inside the last turn.
+Lore depends on the message, so in front it would invalidate every cached token
+behind it; at the back, only the last turn is re-read, and keyed entries cost
+nothing at all until somebody mentions the thing. They ride in the user turn
+rather than in a second system message because the model's chat template is what
+decides, and Qwen3.5's refuses one outright. [docs/character.md](docs/character.md) has the field
 mapping, what of the spec is supported, and how to measure what a card costs.
 
 ### Voice and length
@@ -818,7 +822,7 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test --workspace      # 108 tests
+cargo test --workspace      # 109 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```

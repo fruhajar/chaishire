@@ -238,9 +238,16 @@ pub fn messages(system: &str, examples: &[Example], history: &[Turn], user: &str
     messages_with(system, examples, history, user, "")
 }
 
-/// `tail` is a second system message after the history and before the live
-/// question: the card's lorebook and its post-history instructions, which are
-/// the only parts of the prompt allowed to change per message.
+/// `tail` is the card's lorebook and post-history instructions: the only parts
+/// of the prompt that change from message to message.
+///
+/// It goes **inside the last user turn**, in front of the message, rather than
+/// as a second system message. SillyTavern uses a system message there and
+/// llama.cpp will happily send one, but the model's own chat template is what
+/// decides: Qwen3.5's raises `System message must be at the beginning`, and a
+/// 500 on every reply is a worse trade than a role that is not quite the spec's.
+/// The position is what matters anyway, for the same cache reason: everything in
+/// front of the last turn stays byte-identical.
 pub fn messages_with(
     system: &str,
     examples: &[Example],
@@ -256,10 +263,15 @@ pub fn messages_with(
     for t in history {
         out.push(json!({"role": t.role, "content": t.content}));
     }
-    if !tail.trim().is_empty() {
-        out.push(json!({"role": "system", "content": tail.trim()}));
-    }
-    out.push(json!({"role": "user", "content": user}));
+    let tail = tail.trim();
+    let last = if tail.is_empty() {
+        user.to_string()
+    } else {
+        // Labelled, and the message last, so a small model answers the person
+        // rather than the notes.
+        format!("[Context for your reply, not something they said]\n{tail}\n\n{user}")
+    };
+    out.push(json!({"role": "user", "content": last}));
     out
 }
 
@@ -415,6 +427,28 @@ mod tests {
 
         // no examples configured is the old shape exactly
         let plain = messages("be a cat", &[], &history, "now");
+        assert_eq!(plain.len(), 3);
+    }
+
+    /// The model's chat template, not llama.cpp, is what refuses a second system
+    /// message, so this is pinned where it is easy to break by accident.
+    #[test]
+    fn the_tail_rides_in_the_last_user_turn() {
+        use super::messages_with;
+        let history = [Turn {
+            role: "user",
+            content: "earlier".into(),
+        }];
+        let m = messages_with("be a cat", &[], &history, "now", "  lore and rules  ");
+        assert_eq!(m.iter().filter(|v| v["role"] == "system").count(), 1);
+        let last = m.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let text = last["content"].as_str().unwrap();
+        assert!(text.contains("lore and rules"), "{text}");
+        assert!(text.ends_with("now"), "the message goes last: {text}");
+        // no tail means the turn is exactly the message, byte for byte
+        let plain = messages_with("be a cat", &[], &history, "now", "   ");
+        assert_eq!(plain.last().unwrap()["content"], "now");
         assert_eq!(plain.len(), 3);
     }
 
