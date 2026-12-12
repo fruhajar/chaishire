@@ -130,9 +130,12 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
     };
     println!(
         "  character    {}",
-        match &cfg.card {
-            Some(c) => format!("{} (from {})", c.summary(), cfg.character.card),
-            None => "off, using the prompt in [llm]".to_string(),
+        match (&cfg.card, cfg.character.card.trim()) {
+            (Some(c), path) => format!("{} (from {path})", c.summary()),
+            // The path can be named before a card is there, so that one can be
+            // sent to it. Until then the prompt in [llm] is the voice.
+            (None, "") => "off, using the prompt in [llm]".to_string(),
+            (None, path) => format!("none at {path} yet, using the prompt in [llm]"),
         }
     );
     println!(

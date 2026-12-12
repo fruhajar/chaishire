@@ -75,6 +75,12 @@ pub struct Character {
     /// with it every cached token after it.
     #[serde(default = "default_user_label")]
     pub user_label: String,
+    /// Numbers or UUIDs allowed to install a card by sending one. Empty, the
+    /// default, means only Note to Self can, which is the account itself.
+    /// Replacing this is replacing the bot's whole voice, so there is no
+    /// wildcard and a group can never do it.
+    #[serde(default)]
+    pub owners: Vec<String>,
 }
 
 impl Default for Character {
@@ -83,6 +89,7 @@ impl Default for Character {
             card: String::new(),
             lore_chars: default_lore_chars(),
             user_label: default_user_label(),
+            owners: Vec::new(),
         }
     }
 }

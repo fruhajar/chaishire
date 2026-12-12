@@ -141,11 +141,20 @@ summary_chars = 4000
 # it, which is where the spec puts post-history and the only place a
 # per-message string can go without throwing away the cached prefix.
 #
-# Empty means the prompt below is used as it stands. deploy/setup.sh character
+# Empty means the prompt below is used as it stands. A path that is named but
+# has no file yet is fine, and is how a card can be sent to the bot before one
+# exists: the bot runs on the prompt below until then. deploy/setup.sh character
 # FILE installs one and applies its name and picture to the Signal profile.
 # See docs/character.md.
 [character]
 card = ""
+# A card can also be sent to the bot over Signal: attach it to a /character
+# message. Only from Note to Self, which is the account itself, or from somebody
+# named here by number or UUID. Never from a group, whatever allow_groups says:
+# replacing this replaces how the bot speaks to everybody, so there is no
+# wildcard. Under systemd the bot saves the card and exits, and Restart=always
+# brings it back wearing it.
+owners = []
 # Characters of lorebook entries sent with one message, lowest insertion_order
 # first, the budget cutting the tail.
 lore_chars = 1200

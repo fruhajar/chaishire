@@ -28,8 +28,43 @@ checks that it loads, restarts the service, and runs `chaishire
 --apply-character` to set the account's profile name and picture from the card.
 If the card does not load, the config is put back from the backup it took first.
 
-A card that will not parse is a startup error, not a warning. A bot quietly
-running the wrong personality is worse than one that refuses to start.
+A card that exists and will not parse is a startup error, not a warning: a bot
+quietly running the wrong personality is worse than one that refuses to start. A
+path that is named but has no file yet is not an error, because that is how a
+card can be sent to the bot before one exists.
+
+## Sending one over Signal
+
+Attach the card to a `/character` message. The command is required rather than
+guessed from the file name, because a bot that swaps its own personality because
+somebody sent it a picture is not a bot anybody should run. A card PNG is a
+picture, so this is caught before the vision path and the portrait is installed
+rather than described.
+
+Who may do it:
+
+- **Note to Self**, always. That is the account talking to itself, which means
+  somebody who already has the account.
+- **A direct message from an id in `character.owners`**, by number or UUID.
+- **Never a group**, whatever `allow_groups` says. One personality for the whole
+  run means this is not a per-room decision, and a group is a room the bot was
+  added to rather than a list of people it trusts. There is no wildcard.
+
+The card is validated before anything is written, saved 0600 through a temp file
+and a rename to the path the config already names, and signal-cli's downloaded
+copy is deleted. The reply says what was installed and **what it will cost**,
+counted by `/tokenize` on the server that will prefill it, which is the one
+moment somebody is in a position to decide it is too much.
+
+Then, under systemd, the bot exits and `Restart=always` brings it back wearing
+the new card. That is deliberate rather than clever: the system turn is
+assembled at startup precisely so it cannot move afterwards, so starting again
+is the honest way to apply a new one. Run outside systemd it says to restart it
+instead, rather than exiting and not coming back.
+
+`--apply-character` is still what sets the Signal profile name and picture, and
+it is still a separate command, because changing the account's public face is
+not something a message from a chat should do silently.
 
 ## Where each field goes
 

@@ -336,6 +336,13 @@ where the spec puts post-history and the only place a per-message string can go
 without discarding the cached prefix. `{{random}}` and `{{pick}}` are refused for
 the same reason. `docs/character.md` is the field mapping and the cost table.
 
+**Installing one over Signal landed at 0.14.0**: attach a card to `/character`
+from Note to Self or from an id in `character.owners`, never from a group. It is
+validated before anything is written, the reply reports the fixed cost from
+`/tokenize`, and under systemd the bot exits so `Restart=always` brings it back
+wearing it. That is the honest way to apply a prompt that is assembled at
+startup on purpose.
+
 What is left: load Dinah on the laptop, measure her fixed cost with `/tokenize`,
 and see whether 400 tokens of character plus a keyed lorebook actually changes
 the replies. Until that is done this is machinery with no evidence behind it.
@@ -362,8 +369,9 @@ the replies. Until that is done this is machinery with no evidence behind it.
 **Next, in this order.** Everything on the laptop first, because every open
 question left is a number nobody has measured:
 
-1. Load Dinah's card on wonderland (`setup.sh character dinah.card`) and read
-   `/introduce` and `/status` back. One command, and it either works or says why.
+1. Load Dinah's card on wonderland, either by `setup.sh character dinah.card` or
+   by sending it to Note to Self with `/character`, and read `/introduce` and
+   `/status` back. Either way it works or says why.
 2. Measure the card's fixed cost with `/tokenize`, and the first reply's
    `prompt_tokens` from the metrics endpoint. That is the number that decides
    whether 400 tokens of character is the right size.

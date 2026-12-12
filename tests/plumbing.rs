@@ -1261,3 +1261,75 @@ fn a_character_card_becomes_the_prompt() {
     std::fs::remove_file(&card).ok();
     let _ = std::fs::remove_dir_all(log_dir("card"));
 }
+
+/// A card sent over Signal replaces the whole voice. Who may do that is a pure
+/// rule, tested in card.rs; this is the plumbing around it.
+#[test]
+fn a_card_sent_to_note_to_self_installs() {
+    let dir = std::env::temp_dir().join(format!("chai-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("character.card");
+    // Written where signal-cli would have put it, under the id in the envelope.
+    std::fs::write(
+        dir.join("att1"),
+        br#"{"spec":"chara_card_v2","data":{"name":"Newcat","description":"A replacement.",
+            "mes_example":"<START>\nYOU: hi\nNewcat: Mrrp."}}"#,
+    )
+    .unwrap();
+
+    let note = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {"envelope": {
+            "sourceNumber": "+420111222333",
+            "timestamp": 1700000040000i64,
+            "syncMessage": {"sentMessage": {
+                "destinationNumber": "+420111222333",
+                "timestamp": 1700000040000i64,
+                "message": "/character",
+                "attachments": [{"id": "att1", "contentType": "application/json", "size": 180u64}]
+            }}
+        }}
+    })
+    .to_string();
+
+    let (llm_url, _asked, _llm) = fake_llm("the model is only asked to count tokens");
+    let (socket, requests, _signal) = fake_signal("install", note);
+    let extra = format!(
+        "\n[character]\ncard = \"{}\"\n\n[vision]\nattachments_dir = \"{}\"",
+        dest.display(),
+        dir.display()
+    );
+    let cfg = config_extra("install", &socket, &llm_url, &extra);
+    assert!(cfg.card.is_none(), "nothing is installed yet");
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let mut reply = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            reply = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(reply.starts_with("Installed Newcat,"), "{reply}");
+    assert!(reply.contains("1 example(s)"), "{reply}");
+    // it landed where the config said, and nowhere else
+    let on_disk = std::fs::read_to_string(&dest).unwrap();
+    assert!(on_disk.contains("Newcat"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // signal-cli's copy is gone
+    assert!(!dir.join("att1").exists(), "the downloaded file should go");
+    // and the next start would load it
+    let next = config_extra("install", &socket, &llm_url, &extra);
+    assert_eq!(next.card.unwrap().name, "Newcat");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(log_dir("install"));
+}

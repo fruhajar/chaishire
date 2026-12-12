@@ -1,8 +1,8 @@
 // Re-exported under the names they had before the split, so every `crate::signal`
 // path inside the bot keeps resolving and the move stays a move.
 pub use chaishire_core::{
-    backend, base64, clock, commands, consent, corpus, crypt, http, metrics, persona, rpc, search,
-    signal, store, summarize,
+    backend, base64, card, clock, commands, consent, corpus, crypt, http, metrics, persona, rpc,
+    search, signal, store, summarize,
 };
 
 pub mod bot;

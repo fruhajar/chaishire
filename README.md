@@ -114,7 +114,10 @@ card = "$HOME/.config/chaishire/character.card"
 ```
 
 or `deploy/setup.sh character ~/dinah.card`, which also sets the Signal profile
-name and picture from it. The card's description, personality and scenario become
+name and picture from it. A card can also be sent **over Signal**: attach it to a
+`/character` message from Note to Self, or from an id in `character.owners`,
+never from a group. The reply says what it will cost by `/tokenize` before the
+restart that puts it on. The card's description, personality and scenario become
 the system prompt, its `<START>` blocks become the demonstration turns, and its
 name is what `/introduce` says.
 
@@ -815,7 +818,7 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test --workspace      # 106 tests
+cargo test --workspace      # 108 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```

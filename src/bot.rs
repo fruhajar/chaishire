@@ -1,3 +1,4 @@
+use crate::card as persona_card;
 use crate::clock;
 use crate::commands;
 use crate::config::Config;
@@ -786,6 +787,31 @@ impl<'a> Bot<'a> {
             .typing(&inc.thread, false);
         }
 
+        // A card arrives as a file, and a card PNG is a picture, so this has to
+        // come before the vision path or the portrait gets described instead of
+        // installed. The command is required rather than guessed from the file
+        // name: a bot that swaps its own personality because somebody sent a
+        // picture is not a bot anybody should run.
+        if !inc.attachments.is_empty()
+            && let Some((name, _)) = commands::split(prompt)
+            && commands::canonical(&name) == Some("character")
+        {
+            self.metrics
+                .incr("chai_commands_total", &[("command", "character")]);
+            let (reply, installed) = self.install_character(inc);
+            self.metrics
+                .incr("chai_replies_total", &[("path", "character")]);
+            self.say(&inc.thread, &reply)?;
+            if installed && std::env::var_os("INVOCATION_ID").is_some() {
+                // Under systemd, Restart=always is the reload: the assembled
+                // system turn is built at startup on purpose, so the honest way
+                // to apply a new one is to start again.
+                println!("[chai] character installed, exiting for the restart");
+                std::process::exit(0);
+            }
+            return Ok(());
+        }
+
         // A picture is its own path: the vision model is a different server and
         // the caption is the question.
         if let Some(reply) = self.look_at_pictures(inc, prompt) {
@@ -936,6 +962,23 @@ impl<'a> Bot<'a> {
             },
 
             "summarize" => self.summarize(inc, args),
+
+            "character" => match &self.cfg.card {
+                Some(c) => format!(
+                    "I am {} from {}: {} example(s), {} lore entr{}. Attach a card with \
+                     /character to replace it.",
+                    c.name,
+                    cfg.character.card,
+                    c.examples.len(),
+                    c.lore.len(),
+                    if c.lore.len() == 1 { "y" } else { "ies" }
+                ),
+                None => format!(
+                    "no card: this voice is the prompt in [llm], {} chars of it. Attach a \
+                     card with /character to replace it.",
+                    cfg.llm.system.len()
+                ),
+            },
 
             "persona" => self.persona_cmd(inc, args),
 
@@ -1277,6 +1320,93 @@ impl<'a> Bot<'a> {
         format!("Done: {}.", said.join("; "))
     }
 
+    /// A card sent over Signal. Validated before anything is written, and
+    /// written only to the path the config already names, so this can replace a
+    /// personality but never choose where it lives. Returns the reply and
+    /// whether a restart is now due.
+    fn install_character(&mut self, inc: &Incoming) -> (String, bool) {
+        let cfg = &self.cfg.character;
+        if !persona_card::may_install(&inc.thread, &inc.sender, &cfg.owners) {
+            return (
+                "I only take a character from my own notes to self, or from somebody in \
+                 character.owners. Replacing it replaces how I speak to everybody."
+                    .to_string(),
+                false,
+            );
+        }
+        if cfg.card.trim().is_empty() {
+            return (
+                "there is nowhere to put it: set character.card to a path in the config \
+                 first, and then send it again."
+                    .to_string(),
+                false,
+            );
+        }
+        let Some(file) = inc.attachments.first() else {
+            return ("nothing was attached.".to_string(), false);
+        };
+        if file.size > persona_card::MAX_BYTES {
+            return (
+                format!(
+                    "that file is {:.1} MB and a card is not: my limit is {:.0} MB",
+                    file.size as f64 / 1e6,
+                    persona_card::MAX_BYTES as f64 / 1e6
+                ),
+                false,
+            );
+        }
+        let from = std::path::Path::new(&self.cfg.vision.attachments_dir).join(&file.id);
+        let bytes = match std::fs::read(&from) {
+            Ok(b) => b,
+            Err(e) => return (format!("I could not read the file ({e})."), false),
+        };
+        let card = match persona_card::read(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    format!("that is not a character card I can read: {e}"),
+                    false,
+                );
+            }
+        };
+
+        let to = std::path::Path::new(cfg.card.trim());
+        if let Err(e) = write_private(to, &bytes) {
+            return (format!("I could not save it: {e}"), false);
+        }
+        // The copy signal-cli downloaded goes now rather than at the end of
+        // handle(), because this path may not reach the end of handle().
+        let _ = std::fs::remove_file(&from);
+
+        // What it will cost, from the server that will prefill it, because this
+        // is the one moment somebody is in a position to decide it is too much.
+        let assembled = card.system(&self.cfg.llm.system, &cfg.user_label);
+        let metrics = Arc::clone(&self.metrics);
+        let llm = Llm::new(&self.cfg.llm).with_metrics(&metrics);
+        let cost = match llm.count_tokens(&assembled) {
+            Ok(n) => format!("{n} tokens"),
+            Err(_) => format!("about {} tokens by character count", assembled.len() / 4),
+        };
+        println!("[chai] character installed from a message: {}", card.name);
+        (
+            format!(
+                "Installed {}. That is {cost} of me, on every message, plus {} example(s) \
+                 in the cached prefix and {} lore entr{} that cost nothing until they come \
+                 up.{}",
+                card.summary(),
+                card.examples.len(),
+                card.lore.len(),
+                if card.lore.len() == 1 { "y" } else { "ies" },
+                if std::env::var_os("INVOCATION_ID").is_some() {
+                    " Starting again now, back in a few seconds."
+                } else {
+                    " Restart me to put it on."
+                }
+            ),
+            true,
+        )
+    }
+
     /// The card's lorebook entries this message woke up, plus its post-history
     /// line. Empty without a card, which is the shipped default.
     fn character_tail(&self, prompt: &str) -> String {
@@ -1409,6 +1539,26 @@ impl<'a> Bot<'a> {
         }
         Ok(())
     }
+}
+
+/// 0600, through a temp file and a rename, so a half-written card can never be
+/// the one that loads at startup.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("new");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The one envelope shape worth answering, out of a daemon notification.

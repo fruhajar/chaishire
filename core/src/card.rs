@@ -19,7 +19,29 @@
 //! `first_mes` is read and ignored, because this bot never speaks first.
 
 use crate::config::Character as CharacterCfg;
+use crate::signal::Thread;
 use serde_json::Value;
+
+/// A card is a portrait plus some text. Anything larger than this is not one,
+/// and reading it into memory to find that out is the attack.
+pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Who may replace the bot's whole personality by sending it a file.
+///
+/// Note to Self is the account talking to itself, which means somebody who
+/// already has the account. Anyone else has to be named in `character.owners`.
+/// Never from a group, whatever `allow_groups` says: one personality for the
+/// whole run means this is not a per-room decision, and a group is a room the
+/// bot was added to rather than a list of people it trusts.
+pub fn may_install(thread: &Thread, sender: &str, owners: &[String]) -> bool {
+    match thread {
+        Thread::Group(_) => false,
+        Thread::SelfNote => true,
+        Thread::Dm(_) => {
+            !sender.trim().is_empty() && owners.iter().any(|o| o.trim() == sender.trim())
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Character {
@@ -323,14 +345,23 @@ impl Character {
     }
 }
 
-/// Reads the card named in the config. None when no card is configured, which
-/// means the bot uses the prompt in `[llm]` as before.
+/// Reads the card named in the config. None when none is configured, and also
+/// when the path is named but nothing is there yet: the path has to be nameable
+/// before a card can be sent to it, so a missing file means "no card yet" and
+/// the bot runs on the prompt in `[llm]`.
+///
+/// A file that exists and will not parse is still an error, because that is the
+/// case where the bot would otherwise run a personality nobody chose.
 pub fn load(cfg: &CharacterCfg) -> Result<Option<Character>, String> {
     if cfg.card.trim().is_empty() {
         return Ok(None);
     }
     let path = std::path::Path::new(cfg.card.trim());
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     read(&bytes)
         .map(Some)
         .map_err(|e| format!("{}: {e}", path.display()))
@@ -339,6 +370,31 @@ pub fn load(cfg: &CharacterCfg) -> Result<Option<Character>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_account_or_a_named_owner_may_replace_the_personality() {
+        let owners = vec!["UUID-OWNER-HERE".to_string()];
+        assert!(may_install(&Thread::SelfNote, "anyone", &owners));
+        assert!(may_install(
+            &Thread::Dm("UUID-OWNER-HERE".into()),
+            "UUID-OWNER-HERE",
+            &owners
+        ));
+        assert!(!may_install(
+            &Thread::Dm("UUID-OTHER-HERE".into()),
+            "UUID-OTHER-HERE",
+            &owners
+        ));
+        // a group is a room, not a list of people the bot trusts
+        assert!(!may_install(
+            &Thread::Group("GROUP-ID-HERE".into()),
+            "UUID-OWNER-HERE",
+            &owners
+        ));
+        // no owners configured means only the account itself
+        assert!(!may_install(&Thread::Dm("x".into()), "x", &[]));
+        assert!(!may_install(&Thread::Dm("".into()), "", &owners));
+    }
 
     fn png_card(key: &str, json: &str) -> Vec<u8> {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();

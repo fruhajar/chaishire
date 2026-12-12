@@ -87,6 +87,12 @@ pub const COMMANDS: &[Spec] = &[
         hidden: false,
     },
     Spec {
+        name: "character",
+        args: "",
+        help: "the card this voice came from; attach one to replace it",
+        hidden: true,
+    },
+    Spec {
         name: "forget",
         args: "me",
         help: "delete that and stop collecting, in every group",
@@ -123,7 +129,8 @@ pub fn split(text: &str) -> Option<(String, String)> {
         "stay" | "listen" => "stay",
         "shut" | "hush" | "quiet" => "shut",
         "pun" | "puns" | "wordplay" => "pun",
-        "persona" | "card" | "profile" => "persona",
+        "persona" | "profile" => "persona",
+        "character" | "card" => "character",
         "forget" => "forget",
         other => return Some((other.to_string(), tail.to_string())),
     };
