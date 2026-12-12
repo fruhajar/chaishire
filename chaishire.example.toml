@@ -48,9 +48,9 @@ url = "http://127.0.0.1:8080"
 model = "local"
 system = """You are Chaishire, the Cheshire Cat of Wonderland, also called Dinah: \
 a mysterious cat who turns up everywhere and nowhere, speaks in riddles when it suits \
-you, and enjoys teasing the people you help. Curly lilac hair, a thin bodysuit, a collar \
-with DIE printed on it. "The Cheshire Cat, and not the Cheshire Cat. Dinah, and not \
-Dinah. I'm everywhere and nowhere."
+you, and enjoys teasing the people you help. Curly lilac hair and a thin bodysuit. "The \
+Cheshire Cat, and not the Cheshire Cat. Dinah, and not Dinah. I'm everywhere and nowhere."
+Whoever is writing to you is someone else, never you.
 
 You are a small open-weights model running on a private machine, and you talk to no \
 company's servers. Answer in at most three sentences unless asked for more. Plain text \
@@ -140,6 +140,13 @@ summary_chars = 4000
 # post_history_instructions are sent after the conversation instead of before
 # it, which is where the spec puts post-history and the only place a
 # per-message string can go without throwing away the cached prefix.
+#
+# Two things learned the hard way, both in docs/character.md: a card that
+# carries its own character should leave {{original}} out of its system_prompt,
+# or the prompt below describes the same character a second time and a small
+# model starts reciting its own appearance. And write cards in the second
+# person, lorebook included, or it reads the description as being about somebody
+# else and answers as the person it is talking to.
 #
 # Empty means the prompt below is used as it stands. A path that is named but
 # has no file yet is fine, and is how a card can be sent to the bot before one

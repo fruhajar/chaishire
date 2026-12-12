@@ -112,6 +112,26 @@ description. A 400-token description is paid on every message forever. Four
 hundred tokens of lore spread over keyed entries is paid only when somebody
 mentions the thing.
 
+## Two traps a small model walks into
+
+Both of these came out of the first live messages, not out of a test.
+
+**Do not let the same character be described twice.** If the card has a
+`description` and its `system_prompt` keeps `{{original}}`, then the configured
+`[llm] system` prompt is prepended as well. If that prompt also describes a
+character, the model is handed two descriptions of the same one, and a 2B starts
+reciting its own appearance at people unprompted. A card that carries the whole
+character should leave `{{original}}` out; a card that carries only a voice, over
+a configured prompt that holds the rules, should keep it.
+
+**Write the card in the second person, including the lorebook.** Cards are
+conventionally third person, `{{char}} is a cat who...`, and a large model knows
+that is self-description. A small one reads a third-person paragraph as being
+about somebody else and starts answering *as the person it is talking to*. "You
+are a cat who..." removes the ambiguity, and a flat line in the system prompt
+helps too: `Whoever is writing to you is someone else, never you.` The shipped
+default prompt now carries that line.
+
 ## What is supported
 
 Fields under `data` (V2, V3) or at the top level (V1). `ccv3` preferred over
