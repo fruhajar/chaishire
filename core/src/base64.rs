@@ -1,5 +1,6 @@
-//! Standard base64 encoding, which is all that is needed to put an image in a
-//! data URL. No crate for 20 lines, and the RFC 4648 vectors pin it down.
+//! Standard base64, which is all that is needed to put an image in a data URL
+//! and to read the JSON out of a character card. No crate for forty lines, and
+//! the RFC 4648 vectors pin it down.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -29,9 +30,41 @@ pub fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Whitespace is skipped, because a PNG text chunk written by one tool and read
+/// by another has line breaks in it as often as not. Anything else outside the
+/// alphabet is an error rather than a silently shorter answer.
+pub fn decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for c in text.bytes() {
+        if c.is_ascii_whitespace() || c == b'=' {
+            continue;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            // URL-safe input turns up in the wild, and accepting it costs two arms.
+            b'-' => 62,
+            b'_' => 63,
+            other => return Err(format!("not base64: byte {other:#04x}")),
+        };
+        acc = acc << 6 | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::encode;
+    use super::{decode, encode};
 
     #[test]
     fn rfc4648_vectors() {
@@ -42,6 +75,24 @@ mod tests {
         assert_eq!(encode(b"foob"), "Zm9vYg==");
         assert_eq!(encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn decoding_round_trips_and_refuses_rubbish() {
+        for case in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            assert_eq!(decode(&encode(case.as_bytes())).unwrap(), case.as_bytes());
+        }
+        let big: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(decode(&encode(&big)).unwrap(), big);
+        // line breaks inside a PNG text chunk are normal
+        assert_eq!(decode("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert_eq!(decode("Zm9vYmFy").unwrap(), b"foobar");
+        // url-safe alphabet, same bytes
+        assert_eq!(decode("/9j/4A==").unwrap(), decode("_9j_4A").unwrap());
+        assert!(decode("Zm9v!").is_err());
+        // a truncated group yields the bytes it completed, not an error: a torn
+        // chunk should still parse as far as it goes
+        assert_eq!(decode("Zm9vY").unwrap(), b"foo");
     }
 
     #[test]

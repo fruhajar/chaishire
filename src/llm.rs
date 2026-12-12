@@ -65,11 +65,34 @@ impl<'a> Llm<'a> {
     /// the prefix llama.cpp caches, and the prefix then belongs to one speaker
     /// rather than to the thread.
     pub fn chat_as(&self, block: &str, history: &[Turn], user: &str) -> Result<String, String> {
-        if block.trim().is_empty() {
-            return self.chat(history, user);
-        }
-        let system = format!("{}\n\n{}", self.cfg.system, block.trim());
-        self.complete(&system, &self.cfg.examples, history, user, None, "chat")
+        self.chat_with(block, "", history, user)
+    }
+
+    /// `persona` goes into the system turn, where it is stable per speaker.
+    /// `tail` goes after the conversation, immediately before the live message,
+    /// because it is the only thing here that changes from message to message:
+    /// put it at the front and every cached token after it is thrown away.
+    pub fn chat_with(
+        &self,
+        persona: &str,
+        tail: &str,
+        history: &[Turn],
+        user: &str,
+    ) -> Result<String, String> {
+        let system = if persona.trim().is_empty() {
+            self.cfg.system.clone()
+        } else {
+            format!("{}\n\n{}", self.cfg.system, persona.trim())
+        };
+        self.complete_tail(
+            &system,
+            &self.cfg.examples,
+            history,
+            user,
+            tail,
+            None,
+            "chat",
+        )
     }
 
     /// Exact prompt sizes come from the server that will prefill them.
@@ -99,7 +122,21 @@ impl<'a> Llm<'a> {
         temperature: Option<f32>,
         kind: &'static str,
     ) -> Result<String, String> {
-        let messages = messages(system, examples, history, user);
+        self.complete_tail(system, examples, history, user, "", temperature, kind)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_tail(
+        &self,
+        system: &str,
+        examples: &[Example],
+        history: &[Turn],
+        user: &str,
+        tail: &str,
+        temperature: Option<f32>,
+        kind: &'static str,
+    ) -> Result<String, String> {
+        let messages = messages_with(system, examples, history, user, tail);
 
         let mut req = json!({
             "model": self.cfg.model,
@@ -198,6 +235,19 @@ fn count_failure(metrics: Option<&Metrics>, kind: &'static str) {
 /// Examples go before history so the oldest thing the model sees is the register
 /// it should copy, and so trimming history never drops them.
 pub fn messages(system: &str, examples: &[Example], history: &[Turn], user: &str) -> Vec<Value> {
+    messages_with(system, examples, history, user, "")
+}
+
+/// `tail` is a second system message after the history and before the live
+/// question: the card's lorebook and its post-history instructions, which are
+/// the only parts of the prompt allowed to change per message.
+pub fn messages_with(
+    system: &str,
+    examples: &[Example],
+    history: &[Turn],
+    user: &str,
+    tail: &str,
+) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     for e in examples {
         out.push(json!({"role": "user", "content": e.user}));
@@ -205,6 +255,9 @@ pub fn messages(system: &str, examples: &[Example], history: &[Turn], user: &str
     }
     for t in history {
         out.push(json!({"role": t.role, "content": t.content}));
+    }
+    if !tail.trim().is_empty() {
+        out.push(json!({"role": "system", "content": tail.trim()}));
     }
     out.push(json!({"role": "user", "content": user}));
     out

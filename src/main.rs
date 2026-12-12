@@ -1,4 +1,4 @@
-use chaishire::{bot, config, crypt, llm, metrics, persona, rpc};
+use chaishire::{bot, config, crypt, llm, metrics, persona, rpc, signal};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,6 +9,7 @@ fn main() -> ExitCode {
     let mut once = false;
     let mut check = false;
     let mut keygen = false;
+    let mut apply = false;
     let mut export: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -16,11 +17,12 @@ fn main() -> ExitCode {
             "--once" => once = true,
             "--check" => check = true,
             "--keygen" => keygen = true,
+            "--apply-character" => apply = true,
             "--export-cards" => export = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!(
                     "chaishire [--config PATH] [--once] [--check] [--keygen] \
-                     [--export-cards DIR]"
+                     [--apply-character] [--export-cards DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -44,6 +46,16 @@ fn main() -> ExitCode {
 
     if let Some(dir) = export {
         return match export_cards(&path, &dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if apply {
+        return match apply_character(&path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[chai] {e}");
@@ -117,12 +129,25 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
         }
     };
     println!(
+        "  character    {}",
+        match &cfg.card {
+            Some(c) => format!("{} (from {})", c.summary(), cfg.character.card),
+            None => "off, using the prompt in [llm]".to_string(),
+        }
+    );
+    println!(
         "  database     {}",
         match crypt::load(&cfg.crypt) {
             Ok(Some(_)) => format!("sealed, key from {}", key_source(&cfg.crypt)),
+            // A systemd credential exists only inside the unit's own
+            // environment, so this check, run from a shell, cannot see one. The
+            // service can be perfectly happy while this line says it is not.
             Ok(None) if cfg.crypt.required => format!(
-                "NO KEY and crypt.required: start refused. chaishire --keygen writes {}",
-                cfg.crypt.key_file
+                "no key visible here. If {} is a LoadCredentialEncrypted unit, that is \
+                 expected: the credential is only in the service's environment, and \
+                 `systemctl --user show -p LoadCredentialEncrypted chaishire` is what \
+                 confirms it. Otherwise the start is refused and chaishire --keygen writes {}",
+                cfg.crypt.credential, cfg.crypt.key_file
             ),
             Ok(None) => "NOT ENCRYPTED (crypt.required = false)".to_string(),
             Err(e) => format!("key unusable: {e}"),
@@ -229,6 +254,42 @@ fn export_cards(path: &std::path::Path, dir: &std::path::Path) -> Result<(), Str
         "[chai] exported {done} card(s) in the clear into {}",
         dir.display()
     );
+    Ok(())
+}
+
+/// The Signal profile, from the card: the character's name and, when the card
+/// is a PNG, its art. One personality for the whole run means this is run once
+/// rather than per message, and it is deliberately a command and not a startup
+/// side effect: changing the account's public name and picture is not something
+/// a service restart should do behind anybody's back.
+fn apply_character(path: &std::path::Path) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    let card = cfg
+        .card
+        .as_ref()
+        .ok_or("no character card configured: set character.card")?;
+    let file = cfg.character.card.trim();
+    let is_png = std::fs::File::open(file)
+        .and_then(|mut f| {
+            let mut magic = [0u8; 8];
+            std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic)
+        })
+        .map(|magic| magic == *b"\x89PNG\r\n\x1a\n")
+        .unwrap_or(false);
+
+    let mut rpc = connect_waiting(&cfg.signal.socket)?;
+    let mut api = signal::Api {
+        rpc: &mut rpc,
+        account: cfg.signal.account.clone(),
+    };
+    api.set_profile(Some(&card.name), is_png.then_some(file))?;
+    println!("[chai] profile name set to {}", card.name);
+    if is_png {
+        println!("[chai] profile picture set from {file}");
+    } else {
+        println!("[chai] {file} is not a PNG, so the picture was left alone");
+    }
+    println!("[chai] everyone this account has messaged sees this");
     Ok(())
 }
 

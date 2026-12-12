@@ -127,6 +127,33 @@ retention_days = 14
 # Prefill is 50-150 tok/s here, so 4000 chars is 10-20s before the first word.
 summary_chars = 4000
 
+# The bot's own character, read from a Tavern character card (.card, .png with
+# the JSON in a text chunk, or .json). One personality for the whole run: there
+# is nothing to switch, which is what lets the system turn be assembled once at
+# startup and stay byte-identical for every message. On four cores that matters
+# more than it sounds: prefill is three to five times the cost of decode, so a
+# system prompt that moves is the most expensive thing a feature can do here.
+#
+# The card's description, personality and scenario become the system prompt,
+# with [llm] system as the base that {{original}} stands for. Its mes_example
+# blocks replace [[llm.examples]]. Its character_book entries and its
+# post_history_instructions are sent after the conversation instead of before
+# it, which is where the spec puts post-history and the only place a
+# per-message string can go without throwing away the cached prefix.
+#
+# Empty means the prompt below is used as it stands. deploy/setup.sh character
+# FILE installs one and applies its name and picture to the Signal profile.
+# See docs/character.md.
+[character]
+card = ""
+# Characters of lorebook entries sent with one message, lowest insertion_order
+# first, the budget cutting the tail.
+lore_chars = 1200
+# What {{user}} becomes. Deliberately not the sender's name: substituting
+# whoever is talking would make the system turn differ per speaker, and with it
+# every cached token after it.
+user_label = "the person you are talking to"
+
 # Encryption at rest. Everything the bot writes down is sealed with this key:
 # the message log, the analysis database, every persona and every card. Without
 # a key it refuses to start rather than write anybody's messages in the clear,

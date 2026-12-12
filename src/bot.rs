@@ -22,6 +22,9 @@ use std::time::Duration;
 /// answered ten minutes late is worse than none.
 const QUEUE_DEPTH: usize = 8;
 
+/// Heartbeat for the things that have to happen on time rather than cheaply.
+const TICK: Duration = Duration::from_secs(20);
+
 pub struct Bot<'a> {
     cfg: &'a Config,
     /// Shared with the reader loop in `run`. The lock is held only to write a
@@ -258,20 +261,30 @@ impl<'a> Bot<'a> {
         // for a thread that is waiting for it.
         std::thread::scope(move |scope| {
             scope.spawn(move || {
-                // Nothing for a while is when maintenance happens: the same
-                // worker answers messages, so a revision has to wait for a gap
-                // rather than make one.
+                // Two intervals, deliberately different. The heartbeat is short
+                // because a /stay that ended should say so while somebody is
+                // still in the room. Persona revisions are model calls on this
+                // same thread, so they wait for the room to have been quiet for
+                // idle_secs rather than for one gap between two messages.
                 let idle = Duration::from_secs(self.cfg.persona.idle_secs.max(30));
+                let mut last = std::time::Instant::now();
                 loop {
-                    match rx.recv_timeout(idle) {
+                    match rx.recv_timeout(TICK) {
                         Ok(inc) => {
+                            last = std::time::Instant::now();
                             let left = worker_waiting.fetch_sub(1, Ordering::SeqCst) - 1;
                             self.metrics.set("chai_queue_waiting", &[], left as f64);
                             if let Err(e) = self.handle(inc) {
                                 eprintln!("[chai] {e}");
                             }
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => self.maintain(),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.tick();
+                            if last.elapsed() >= idle {
+                                self.maintain();
+                                last = std::time::Instant::now();
+                            }
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
@@ -417,12 +430,34 @@ impl<'a> Bot<'a> {
         }
     }
 
+    /// Every TICK, and cheap by construction: no model calls, no disk sweeps.
+    /// Its one job is announcing a /stay that ran out, because expiry was lazy
+    /// before and a thread the bot had quietly stopped listening to looked
+    /// exactly like a thread it was ignoring.
+    fn tick(&mut self) {
+        let now = clock::now_ms();
+        let expired: Vec<Thread> = self
+            .staying
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for thread in expired {
+            self.staying.remove(&thread);
+            println!("[chai] {thread:?} stay expired");
+            if let Err(e) = self.say(&thread, "That is my while up. Name me if you want me.") {
+                eprintln!("[chai] {e}");
+            }
+        }
+        self.metrics
+            .set("chai_staying_threads", &[], self.staying.len() as f64);
+    }
+
     /// Runs when nothing has arrived for persona.idle_secs. One revision per
     /// pass, because a queue of messages waiting behind three model calls is
     /// worse than a persona that is a day out of date.
     fn maintain(&mut self) {
         let now = clock::now_ms();
-        self.staying.retain(|_, until| *until > now);
         let today = clock::local_date(now, self.offset_secs);
         if self.pruned_day != today {
             self.pruned_day = today;
@@ -807,9 +842,10 @@ impl<'a> Bot<'a> {
         let started = std::time::Instant::now();
         let metrics = Arc::clone(&self.metrics);
         let block = self.persona_block(inc);
+        let tail = self.character_tail(prompt);
         let result = Llm::new(&self.cfg.llm)
             .with_metrics(&metrics)
-            .chat_as(&block, &turns, prompt);
+            .chat_with(&block, &tail, &turns, prompt);
 
         if self.cfg.signal.typing_indicator {
             Api {
@@ -856,6 +892,11 @@ impl<'a> Bot<'a> {
             "usage" => commands::usage(&cfg.signal.trigger),
 
             "introduce" => commands::introduce(
+                self.cfg
+                    .card
+                    .as_ref()
+                    .map_or("Chaishire", |c| c.name.as_str()),
+                env!("CARGO_PKG_VERSION"),
                 llm.probe().ok().as_deref(),
                 &cfg.llm.url,
                 &hostname(),
@@ -968,9 +1009,14 @@ impl<'a> Bot<'a> {
                     Some(left) => format!("; staying {} more min", left / 60_000 + 1),
                     None => String::new(),
                 };
+                let character = match &self.cfg.card {
+                    Some(c) => format!("{} ({})", c.name, c.summary()),
+                    None => "the prompt in [llm]".to_string(),
+                };
                 format!(
-                    "model {backend}; {turns} turns of context here; log {log}; \
-                     search {searching}{analysis}{listening}"
+                    "chaishire {} as {character}; model {backend}; {turns} turns of context \
+                     here; log {log}; search {searching}{analysis}{listening}",
+                    env!("CARGO_PKG_VERSION")
                 )
             }
 
@@ -1229,6 +1275,19 @@ impl<'a> Bot<'a> {
             None => said.push("there was no log to scrub".to_string()),
         }
         format!("Done: {}.", said.join("; "))
+    }
+
+    /// The card's lorebook entries this message woke up, plus its post-history
+    /// line. Empty without a card, which is the shipped default.
+    fn character_tail(&self, prompt: &str) -> String {
+        match &self.cfg.card {
+            Some(c) => c.tail(
+                prompt,
+                self.cfg.character.lore_chars,
+                &self.cfg.character.user_label,
+            ),
+            None => String::new(),
+        }
     }
 
     /// The small persona for whoever is speaking, when that is switched on. An

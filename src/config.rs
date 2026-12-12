@@ -1,7 +1,8 @@
 use serde::Deserialize;
 
 // Re-exported so [store] and [search] stay part of this config's surface.
-pub use chaishire_core::config::{Crypt, LogScope, Persona, Search, Store};
+pub use chaishire_core::card;
+pub use chaishire_core::config::{Character, Crypt, LogScope, Persona, Search, Store};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -17,6 +18,12 @@ pub struct Config {
     pub persona: Persona,
     #[serde(default)]
     pub crypt: Crypt,
+    #[serde(default)]
+    pub character: Character,
+    /// The card itself, read once at startup. Not part of the file: it is what
+    /// the file points at.
+    #[serde(skip)]
+    pub card: Option<card::Character>,
     #[serde(default)]
     pub vision: Vision,
     #[serde(default)]
@@ -293,6 +300,24 @@ impl Config {
         cfg.persona.dir = expand(&cfg.persona.dir);
         cfg.persona.corpus_dir = expand(&cfg.persona.corpus_dir);
         cfg.crypt.key_file = expand(&cfg.crypt.key_file);
+        cfg.character.card = expand(&cfg.character.card);
+        // A card that will not load is a configuration error and not a warning:
+        // a bot running the wrong personality is worse than one that refuses to
+        // start, and the message says which file and why.
+        cfg.card = card::load(&cfg.character)?;
+        if let Some(c) = &cfg.card {
+            cfg.llm.system = c.system(&cfg.llm.system, &cfg.character.user_label);
+            if !c.examples.is_empty() {
+                cfg.llm.examples = c
+                    .examples
+                    .iter()
+                    .map(|(user, reply)| Example {
+                        user: user.clone(),
+                        reply: reply.clone(),
+                    })
+                    .collect();
+            }
+        }
         cfg.vision.attachments_dir = expand(&cfg.vision.attachments_dir);
         if cfg.vision.model.trim().is_empty() {
             // chaishire.service reads the same EnvironmentFile that starts the

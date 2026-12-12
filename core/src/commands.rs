@@ -158,12 +158,19 @@ pub fn unknown(name: &str) -> String {
 
 /// Deliberately not generated: asking a 0.8B to describe itself is what made it
 /// claim Google built it.
-pub fn introduce(model: Option<&str>, url: &str, host: &str, searching: bool) -> String {
+pub fn introduce(
+    name: &str,
+    version: &str,
+    model: Option<&str>,
+    url: &str,
+    host: &str,
+    searching: bool,
+) -> String {
     let model = model.unwrap_or("a local model (backend not answering)");
     format!(
-        "I am Chaishire, a Signal bot. I run {model} under llama.cpp on {host}, \
+        "I am {name}, a Signal bot. I run {model} under llama.cpp on {host}, \
          reached at {url}, so nothing you type here leaves the machine except {}. \
-         /usage lists what I can do.",
+         This is chaishire {version}. /usage lists what I can do.",
         if searching {
             "searches you ask for with /news or /fact-check"
         } else {
@@ -618,6 +625,8 @@ mod tests {
     #[test]
     fn introduce_states_what_it_runs() {
         let s = introduce(
+            "Chaishire",
+            "0.0.0-test",
             Some("qwen3.5-0.8b"),
             "http://127.0.0.1:8080",
             "laptop",
@@ -625,8 +634,16 @@ mod tests {
         );
         assert!(s.contains("qwen3.5-0.8b") && s.contains("laptop"));
         assert!(s.contains("nothing at all"));
-        assert!(introduce(None, "u", "h", true).contains("backend not answering"));
-        assert!(introduce(None, "u", "h", true).contains("/news"));
+        assert!(
+            s.contains("chaishire 0.0.0-test"),
+            "the version is the ask: {s}"
+        );
+        assert!(
+            introduce("Chaishire", "1.2.3", None, "u", "h", true).contains("backend not answering")
+        );
+        assert!(introduce("Chaishire", "1.2.3", None, "u", "h", true).contains("/news"));
+        // the card's name, when there is one
+        assert!(introduce("Dinah", "1.2.3", None, "u", "h", false).starts_with("I am Dinah,"));
     }
 }
 

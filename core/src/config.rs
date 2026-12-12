@@ -55,6 +55,38 @@ pub struct Search {
     pub timeout_secs: u64,
 }
 
+/// The bot's own character, read from a Tavern card. One personality for the
+/// whole run: there is nothing to switch, which is what lets the system turn be
+/// assembled once and stay byte-identical for every message.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Character {
+    /// A .card or .png with the JSON in a text chunk, or a .json card. Empty
+    /// means the prompt in [llm] is used as it stands.
+    #[serde(default)]
+    pub card: String,
+    /// Characters of lorebook entries sent with one message, before the
+    /// post-history line. Entries go in by insertion order and the budget cuts
+    /// the tail.
+    #[serde(default = "default_lore_chars")]
+    pub lore_chars: usize,
+    /// What `{{user}}` becomes. Deliberately not a sender's name: substituting
+    /// whoever is talking would make the system turn differ per speaker, and
+    /// with it every cached token after it.
+    #[serde(default = "default_user_label")]
+    pub user_label: String,
+}
+
+impl Default for Character {
+    fn default() -> Self {
+        Self {
+            card: String::new(),
+            lore_chars: default_lore_chars(),
+            user_label: default_user_label(),
+        }
+    }
+}
+
 /// Where the database key comes from, and whether running without one is
 /// allowed at all. Tried in order: the systemd credential, the environment,
 /// then the key file. The credential is the only one of the three that a stolen
@@ -246,6 +278,12 @@ fn default_persona_chunks() -> usize {
 }
 fn default_persona_attempts() -> usize {
     2
+}
+fn default_lore_chars() -> usize {
+    1200
+}
+fn default_user_label() -> String {
+    "the person you are talking to".into()
 }
 fn default_corpus_dir() -> String {
     "$HOME/.local/state/chaishire/corpus".into()

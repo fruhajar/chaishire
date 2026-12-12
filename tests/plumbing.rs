@@ -1187,3 +1187,77 @@ fn personas_are_off_until_someone_turns_them_on() {
         "an off switch is not a generation"
     );
 }
+
+/// One personality for the whole run, read from a card: the assembled system
+/// turn, the card's examples as real turns, and the lorebook arriving after the
+/// conversation rather than in front of it.
+#[test]
+fn a_character_card_becomes_the_prompt() {
+    let card = std::env::temp_dir().join(format!("chai-card-{}.json", std::process::id()));
+    std::fs::write(
+        &card,
+        r#"{"spec":"chara_card_v2","data":{
+            "name":"Testcat",
+            "description":"A test cat who is {{char}}.",
+            "personality":"Terse.",
+            "scenario":"{{user}} asks, {{char}} answers.",
+            "system_prompt":"{{original}} Stay in character.",
+            "post_history_instructions":"Answer as Testcat.",
+            "mes_example":"<START>\nYOU: knock knock\nTestcat: Who is not there.",
+            "character_book":{"entries":[
+                {"keys":["tram"],"content":"The night tram is the 91.","insertion_order":100},
+                {"keys":["never-mentioned"],"content":"UNRELATED-LORE","insertion_order":101}
+            ]}}}"#,
+    )
+    .unwrap();
+
+    let (llm_url, asked, _llm) = fake_llm("The 91, until morning.");
+    let (socket, _requests, _signal) = fake_signal(
+        "card",
+        self_note("chai when is the last tram", 1700000002000),
+    );
+    let extra = format!("\n[character]\ncard = \"{}\"", card.display());
+    let cfg = config_extra("card", &socket, &llm_url, &extra);
+    assert_eq!(cfg.card.as_ref().unwrap().name, "Testcat");
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let req = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the model was never asked");
+    let msgs = req["messages"].as_array().unwrap();
+    let system = msgs[0]["content"].as_str().unwrap();
+    assert!(system.contains("be brief Stay in character."), "{system}");
+    assert!(system.contains("A test cat who is Testcat."), "{system}");
+    assert!(system.contains("Testcat's personality: Terse."), "{system}");
+    assert!(
+        system.contains("Scenario: the person you are talking to asks, Testcat answers."),
+        "{system}"
+    );
+    assert!(
+        !system.contains("{{"),
+        "macros left unsubstituted: {system}"
+    );
+    // the card's example became a real pair of turns, before the live question
+    assert_eq!(msgs[1]["content"], "knock knock");
+    assert_eq!(msgs[2]["content"], "Who is not there.");
+    // the lorebook and post-history arrive after the conversation: the cached
+    // prefix in front of them is what stays the same between messages
+    let tail = msgs[msgs.len() - 2]["content"].as_str().unwrap();
+    assert_eq!(msgs[msgs.len() - 2]["role"], "system");
+    assert!(tail.contains("The night tram is the 91."), "{tail}");
+    assert!(
+        !tail.contains("UNRELATED-LORE"),
+        "unkeyed lore must stay out"
+    );
+    assert!(tail.ends_with("Answer as Testcat."), "{tail}");
+    // trigger_in_self is off by default, so the whole note is the question
+    assert_eq!(
+        msgs.last().unwrap()["content"],
+        "chai when is the last tram"
+    );
+
+    std::fs::remove_file(&card).ok();
+    let _ = std::fs::remove_dir_all(log_dir("card"));
+}

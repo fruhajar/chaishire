@@ -7,6 +7,7 @@
 #   ./setup.sh stop     stop all three, in dependency order
 #   ./setup.sh start    start all three again
 #   ./setup.sh units    reinstall the unit files after editing them
+#   ./setup.sh character  show the loaded card, or install one and apply it
 #   ./setup.sh model    show CHAI_MODEL, or set it and reload the backend
 #   ./setup.sh vision   same for the picture server, with an optional projector
 #   ./setup.sh account  set the Signal number in both places that hold it
@@ -132,8 +133,10 @@ CHAI_VISION_MMPROJ=$mmproj
 EOF
     echo "model: $model${vision:+, vision: $vision}"
     # Before the units start: chaishire refuses to run without a key rather
-    # than write anybody's messages in the clear.
-    cmd_key
+    # than write anybody's messages in the clear. A config this cannot parse
+    # stops the install here, which is better than enabling units that will
+    # crash-loop on the same error.
+    cmd_key || return 1
 
     install -m644 "$HERE"/*.service "$UNIT_DIR/"
     systemctl --user daemon-reload
@@ -167,7 +170,11 @@ cmd_key() {
     local bin="$HOME/.local/bin/chaishire"
     local conf="$CONF_DIR/chaishire.toml"
     [[ -x "$bin" ]] || { echo "no $bin yet: run setup.sh install" >&2; return 1; }
-    "$bin" --keygen --config "$conf"
+    if ! "$bin" --keygen --config "$conf"; then
+        echo "The config above could not be parsed, so no key was written and nothing was" >&2
+        echo "installed. Fix it, then: $0 key && $0 install" >&2
+        return 1
+    fi
     local key
     key="$(sed -n 's/^key_file = "\(.*\)"/\1/p' "$conf" | head -1)"
     key="${key/\$HOME/$HOME}"
@@ -175,11 +182,57 @@ cmd_key() {
     if [[ -f "$key" ]] && command -v systemd-creds >/dev/null 2>&1; then
         echo
         echo "To seal it to this machine's TPM instead of leaving it on the disk:"
-        echo "  systemd-creds encrypt --name=chai-db-key $key $CONF_DIR/chai-db-key.cred"
-        echo "then add to $UNIT_DIR/chaishire.service under [Service]:"
+        echo "  systemd-creds encrypt --with-key=tpm2 --name=chai-db-key $key $CONF_DIR/chai-db-key.cred"
+        echo "then uncomment this line in $UNIT_DIR/chaishire.service:"
         echo "  LoadCredentialEncrypted=chai-db-key:$CONF_DIR/chai-db-key.cred"
-        echo "and delete $key. docs/encryption.md explains what that buys."
+        echo "  systemctl --user daemon-reload && systemctl --user restart chaishire"
+        echo "and only then delete $key, having backed the hex up elsewhere."
+        echo "A user unit needs /dev/tpmrm0 readable: $USER must be in the tss group."
+        echo "docs/encryption.md explains what that buys and what it costs."
     fi
+}
+
+# The one personality, from a character card. The card is copied next to the
+# config so the unit never depends on a path in somebody's downloads, and the
+# Signal profile name and picture are set from it, once, because this bot has
+# one personality for the whole run.
+cmd_character() {
+    local src="${1:-}"
+    local conf="$CONF_DIR/chaishire.toml"
+    local bin="$HOME/.local/bin/chaishire"
+    if [[ -z "$src" ]]; then
+        "$bin" --check --config "$conf" | sed -n 's/^  character */character: /p'
+        return 0
+    fi
+    [[ -f "$src" ]] || { echo "no such file: $src" >&2; return 1; }
+    local dest="$CONF_DIR/character.card"
+    install -m600 "$src" "$dest"
+
+    # A backup first: this rewrites a live config, and a malformed one is a
+    # crash loop rather than a warning.
+    cp -f "$conf" "$conf.bak"
+    if grep -q '^\[character\]' "$conf"; then
+        awk -v dest="$dest" '
+            /^\[character\]/ { in_sec = 1; print; next }
+            /^\[/ {
+                if (in_sec && !done) { print "card = \"" dest "\""; done = 1 }
+                in_sec = 0; print; next
+            }
+            in_sec && /^card[[:space:]]*=/ { print "card = \"" dest "\""; done = 1; next }
+            { print }
+            END { if (in_sec && !done) print "card = \"" dest "\"" }
+        ' "$conf" > "$conf.tmp" && mv "$conf.tmp" "$conf"
+    else
+        printf '\n[character]\ncard = "%s"\n' "$dest" >> "$conf"
+    fi
+    if ! "$bin" --check --config "$conf" >/dev/null; then
+        mv -f "$conf.bak" "$conf"
+        echo "that card did not load, so the config was put back; run --check for why" >&2
+        return 1
+    fi
+    systemctl --user restart chaishire.service
+    "$bin" --apply-character --config "$conf"
+    "$bin" --check --config "$conf" | sed -n 's/^  character */character: /p'
 }
 
 # Cards out of the vault and into a directory, in the clear. Deliberately a
@@ -356,9 +409,10 @@ case "${1:-check}" in
     units)   cmd_units ;;
     update)  cmd_update ;;
     key)     cmd_key ;;
+    character) cmd_character "${2:-}" ;;
     cards)   cmd_cards "${2:-}" ;;
     model)   cmd_model "${2:-}" ;;
     vision)  shift || true; cmd_vision "$@" ;;
     account) cmd_account "${2:-}" ;;
-    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|key|cards [DIR]|model [REPO:QUANT]|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
+    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|key|character [CARD]|cards [DIR]|model [REPO:QUANT]|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
 esac

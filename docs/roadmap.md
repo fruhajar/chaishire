@@ -1,6 +1,6 @@
 # Roadmap
 
-Written 2026-12-11, at 0.9.0. Ordered by what unblocks what, not by what is most
+Written 2026-12-11 at 0.9.0, revised 2026-12-12 at 0.13.0. Ordered by what unblocks what, not by what is most
 interesting. Three large tracks were added on the day this was written and they
 sit at the end on purpose: each one depends on something smaller being finished
 first.
@@ -25,20 +25,25 @@ loses one of these is the wrong change.
   Anything else still needs an argument.
 - **Nothing the bot writes down is in the clear.** The log, the analysis
   database, the personas and the cards are sealed, and no key means no start.
+- **One personality, assembled once.** The bot has a single character for the
+  whole run, and the system turn is built at startup and does not move
+  afterwards. Anything that would make the front of the prompt differ per
+  message or per speaker is paying three to five times decode for it, which is
+  why lore goes in the tail and `{{user}}` is not a sender's name.
 
 ## In flight
 
 | Item | State |
 |---|---|
-| Vision pairing probe, abliterated weights against the stock projector | handed over, unrun |
+| 0.12.x on wonderland | deployed 2026-12-12, after a duplicate `[metrics]` table in the live config stopped the install |
+| The key sealed to the TPM | `systemd-creds encrypt` run on wonderland; unverified across a reboot, and the user unit needs `/dev/tpmrm0` reachable |
+| Dinah's card as the live personality | built and parsed, never yet loaded on the laptop |
+| Vision pairing probe, abliterated weights against the stock projector | handed over, still unrun |
 | End-to-end picture test through Signal, six cases | waiting on the probe |
 | Prompt token count for a real photo, to decide `-c 4096` | the one number never measured |
-| First CI run | pushed but never executed |
-| Metrics endpoint on the laptop | shipped, not switched on: no tailnet yet |
-| Personas | module, encrypted stores, revisions, corrections and `/forget me` landed at 0.11.0 and 0.12.0, off by default and never run against a real log |
+| What a card costs by `/tokenize` | measurable in one command on the laptop, never run |
 | `in_replies = true` measured on a real group | the number that decides whether a persona is affordable per message |
-| The key sealed to the TPM with systemd-creds | the unit ships the line commented; never run on wonderland |
-| Plaintext day files on wonderland migrating on first start with a key | written and tested here, unrun there |
+| Metrics endpoint | shipped, not switched on: no tailnet yet |
 
 ## A. Finish the monitoring loop
 
@@ -313,21 +318,62 @@ free since it is an HTTP endpoint either way.
 Most of this lands in figorch rather than here. Chaishire's share is the front,
 the confirmation, and the notification path.
 
+## F. The character from a card
+
+**Landed at 0.13.0.** `core/src/card.rs` reads a V1, V2 or V3 card out of a PNG
+text chunk (`ccv3` over `chara`) or a JSON file, and `[character] card` points at
+one. Its description, personality and scenario become the system prompt with
+`llm.system` as the base that `{{original}}` stands for, its `<START>` blocks
+become the demonstration turns, its name is what `/introduce` and `/status` say,
+and `chaishire --apply-character` sets the Signal profile name and picture from
+it. `deploy/setup.sh character FILE` does the whole installation, with a config
+backup and a rollback if the card does not load.
+
+The design decision that shapes the rest: one personality for the whole run, so
+the system turn is assembled once. The lorebook and `post_history_instructions`
+therefore go after the conversation rather than in front of it, which is both
+where the spec puts post-history and the only place a per-message string can go
+without discarding the cached prefix. `{{random}}` and `{{pick}}` are refused for
+the same reason. `docs/character.md` is the field mapping and the cost table.
+
+What is left: load Dinah on the laptop, measure her fixed cost with `/tokenize`,
+and see whether 400 tokens of character plus a keyed lorebook actually changes
+the replies. Until that is done this is machinery with no evidence behind it.
+
 ## Carried over, small, each cheap
 
-- DM access by shared group, crawly's `DM_ACCESS=members`.
-- `/fact-check` on a quoted message rather than only on typed text.
-- A tick loop so `/stay` expiring says so, instead of expiring lazily.
+- DM access by shared group, crawly's `DM_ACCESS=members`. Needs a `listGroups`
+  membership lookup with a cache, since it runs per declined DM.
+- `/fact-check` on a quoted message rather than only on typed text. Needs the
+  quote parsed out of the envelope, which `signal.rs` does not read yet.
 - Mention sending wired up, pending the `mention` versus `mentions` wire-format
   probe.
 - The logging re-evaluation already flagged: retention is the only bound on how
   far back a new group member can summarise, the log doubles as the corpus any
-  injection would mine, and deleted messages persist in it.
+  injection would mine, and deleted messages persist in it. The analysis
+  database makes this sharper rather than softer, because its retention is
+  longer on purpose.
+- ~~A tick loop so `/stay` expiring says so~~. Done at 0.13.0: the worker ticks
+  every twenty seconds and announces it, and the same loop gates the persona
+  revisions behind `idle_secs` of real quiet.
 
 ## Order, and why
 
-A and B first because they are nearly done. Then the small carried-over items,
-which remove surprises.
+**Next, in this order.** Everything on the laptop first, because every open
+question left is a number nobody has measured:
+
+1. Load Dinah's card on wonderland (`setup.sh character dinah.card`) and read
+   `/introduce` and `/status` back. One command, and it either works or says why.
+2. Measure the card's fixed cost with `/tokenize`, and the first reply's
+   `prompt_tokens` from the metrics endpoint. That is the number that decides
+   whether 400 tokens of character is the right size.
+3. Confirm the TPM-sealed key survives a reboot, which is the only thing
+   standing between "encrypted" and "encrypted against a stolen disk".
+4. Run the vision probe, finally, and the photo token count with it.
+5. Then `in_replies = true` in one group, with the metrics already running, which
+   makes track C's last question answerable.
+
+Then the small carried-over items, which remove surprises.
 
 E stage 1 can start whenever, and does not wait for the tailnet: a patch backend
 in figorch driving a local llama-server is a figorch change, testable by hand on
@@ -340,7 +386,13 @@ undone by reverting a commit: switching it on in a room with people in it. The
 code now makes that a single decision rather than a gradual drift, which is the
 most the code can do about it.
 
-Then D, which is mostly mechanical now that C has shown what belongs in a shared
-core: `Backend`, `Transcript`, `Counter` and the summariser are the shape, and
-the persona module is the first thing in core that crawly will deliberately not
-enable.
+D is **out of scope by decision, 2026-12-12**: no work goes into crawly from
+here. What survives of it is one-directional and costs nothing to keep: core
+stays free of this bot's config and event loop, and the character card is the
+shared format, so a card written for one bot loads in the other. If crawly ever
+wants the summariser or the persona module, it can take `chaishire-core` as a
+path dependency without anything changing on this side.
+
+Next after F is the carried-over list, because each item is small and removes a
+surprise, and then the measurements on the laptop, because every remaining
+question about cost is a number nobody has taken yet.

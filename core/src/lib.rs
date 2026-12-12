@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod base64;
+pub mod card;
 pub mod clock;
 pub mod commands;
 pub mod config;

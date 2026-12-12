@@ -61,7 +61,7 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | Command | Needs | What it does |
 |---|---|---|
 | `/usage` | nothing | lists these, generated from the command table |
-| `/introduce` | nothing | name, model id, host, and whether search is on |
+| `/introduce` | nothing | name, model id, host, version, and whether search is on |
 | `/joke [topic]` | model | one joke |
 | `/pun [topic]` | model | one pun, asked for as wordplay rather than as a joke |
 | `/news <topic>` | search | headlines, verbatim, no model in the path |
@@ -99,13 +99,41 @@ loop each time, and the widest injection surface the bot has, since nobody has
 to address it for its output to be steered. `stay_max_minutes = 0` disables the
 command outright.
 
-It lives in memory, so a restart leaves the bot summoned rather than listening,
-and expiry is noticed on the next message rather than announced, since there is
-no timer in the loop.
+It lives in memory, so a restart leaves the bot summoned rather than listening.
+Expiry is announced: the worker ticks every twenty seconds and says when its
+while is up, so a thread it has quietly stopped listening to no longer looks
+exactly like a thread it is ignoring.
+
+### The character, from a card
+
+The personality can come from a Tavern character card instead of from the config:
+
+```toml
+[character]
+card = "$HOME/.config/chaishire/character.card"
+```
+
+or `deploy/setup.sh character ~/dinah.card`, which also sets the Signal profile
+name and picture from it. The card's description, personality and scenario become
+the system prompt, its `<START>` blocks become the demonstration turns, and its
+name is what `/introduce` says.
+
+**One personality for the whole run.** There is no switching and no per-chat
+choice, which is the point: the system turn is assembled once at startup and
+stays byte-identical afterwards, so `--cache-reuse` keeps working. On four cores
+prefill is three to five times decode, and a prompt that moves is the most
+expensive thing a feature can do here.
+
+That is also why a card's `character_book` and `post_history_instructions` are
+sent *after* the conversation rather than in front of it. Lore depends on the
+message, so in front it would invalidate every cached token behind it; at the
+back, only the tail is re-read, and keyed entries cost nothing at all until
+somebody mentions the thing. [docs/character.md](docs/character.md) has the field
+mapping, what of the spec is supported, and how to measure what a card costs.
 
 ### Voice and length
 
-Two knobs, and the second one does most of the work.
+Two knobs when no card is loaded, and the second one does most of the work.
 
 `[llm] system` carries the character and, at the end where a small model weights
 it most, the rules: three sentences, plain text, and a short in-character line
@@ -787,7 +815,7 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test --workspace      # 99 tests
+cargo test --workspace      # 106 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
@@ -809,6 +837,13 @@ group that was never listed while an empty list still admits none, and `/forget
 me` scrubbing a seeded log and writing the exclusion through to disk. All of it
 runs against a sealed store, because the test config generates a key: the
 plaintext fallback is the path that is not covered.
+
+The card reader is tested against the shapes that exist in the wild: a V2 card in
+a PNG text chunk, `ccv3` winning over `chara` when both are there, V1 fields at
+the top level, a raw JSON card, a nickname overriding the name, and four kinds of
+rubbish each refused with a reason. A plumbing test then proves the whole path:
+the assembled system turn, the card's examples arriving as real turns, and a
+keyed lore entry turning up after the conversation rather than in front of it.
 
 The crypto is tested for the things that matter rather than for round tripping:
 a record does not open with another key, in another day, in another kind of file,

@@ -230,6 +230,23 @@ impl Api<'_> {
         }
     }
 
+    /// The account's own public profile. With one personality for the whole run
+    /// this is a setup step, not something that changes per message, and it is
+    /// visible to everyone the account has ever messaged.
+    pub fn set_profile(&mut self, name: Option<&str>, avatar: Option<&str>) -> Result<(), String> {
+        let mut params = json!({});
+        if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            params["givenName"] = Value::String(name.to_string());
+        }
+        if let Some(path) = avatar.map(str::trim).filter(|p| !p.is_empty()) {
+            params["avatar"] = Value::String(path.to_string());
+        }
+        if params.as_object().is_some_and(serde_json::Map::is_empty) {
+            return Err("nothing to set".into());
+        }
+        self.rpc.call("updateProfile", params).map(|_| ())
+    }
+
     /// Returns the sent timestamp, which also identifies the sync transcript
     /// our own other devices will see.
     pub fn send(&mut self, thread: &Thread, text: &str) -> Result<i64, String> {

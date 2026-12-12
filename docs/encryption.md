@@ -51,15 +51,34 @@ lost key is unreadable data, so clobbering it has to be a deliberate `rm`.
 systemd-creds encrypt --name=chai-db-key ~/.local/state/chaishire/db.key ~/.config/chaishire/chai-db-key.cred
 ```
 
-Then uncomment `LoadCredentialEncrypted=` in `chaishire.service`, reload, and
-delete the plaintext key file. From then on the key only exists in the TPM and in
-the running process, and a copy of the disk is a copy of ciphertext.
+Then uncomment `LoadCredentialEncrypted=` in `chaishire.service`,
+`systemctl --user daemon-reload`, restart, and delete the plaintext key file.
+From then on the key exists in the TPM and in the running process, and a copy of
+the disk is a copy of ciphertext.
+
+Three things to know, because this is a **user** unit and not a system one:
+
+- **The host key is not available to an unprivileged user.**
+  `/var/lib/systemd/credential.secret` is root-only, so an unprivileged
+  `systemd-creds encrypt` falls back to the TPM alone. That is the stronger
+  option anyway, and `--with-key=tpm2` asks for it explicitly.
+- **The TPM device has to be reachable by the user.** `/dev/tpmrm0` is usually
+  `root:tss` and mode 0660, so the account needs to be in the `tss` group or the
+  decrypt fails at startup with a permission error rather than a crypto one.
+  `journalctl --user -u chaishire -n 20` says which.
+- **`chaishire --check` from a shell will report no key, and be wrong.** A
+  credential only exists inside the unit's environment, so a check run from a
+  terminal cannot see it. `systemctl --user show -p LoadCredentialEncrypted
+  chaishire` is what confirms the wiring, and the service's own startup line in
+  the journal is what confirms the key.
 
 What that costs: the TPM is tied to the machine and to a measured boot state.
 Re-enrolling after a firmware change, a new machine or a restored image means
 decrypting the credential while the old state is still available, or starting the
 database again from nothing. **Back the hex key up somewhere else before sealing
-it**, or accept that the data is machine-bound on purpose.
+it**, or accept that the data is machine-bound on purpose. A firmware update
+that changes the measured boot state is the common way to find out which of
+those you chose.
 
 ## What is sealed, and how
 
