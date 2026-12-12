@@ -1039,6 +1039,12 @@ impl<'a> Bot<'a> {
                     Ok(id) => format!("{id} at {}", cfg.llm.url),
                     Err(e) => format!("unreachable ({e})"),
                 };
+                // Worth saying out loud: without it every size the persona
+                // builder reports is an estimate from character counts.
+                let counting = match llm.count_tokens("tokens") {
+                    Ok(_) => "exact",
+                    Err(_) => "estimated, no /tokenize",
+                };
                 let searching = if search.enabled() {
                     &cfg.search.url
                 } else {
@@ -1053,8 +1059,9 @@ impl<'a> Bot<'a> {
                     None => "the prompt in [llm]".to_string(),
                 };
                 format!(
-                    "chaishire {} as {character}; model {backend}; {turns} turns of context \
-                     here; log {log}; search {searching}{analysis}{listening}",
+                    "chaishire {} as {character}; model {backend}, token counts {counting}; \
+                     {turns} turns of context here; log {log}; \
+                     search {searching}{analysis}{listening}",
                     env!("CARGO_PKG_VERSION")
                 )
             }

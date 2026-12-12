@@ -5,6 +5,7 @@ use crate::http::post_json;
 use crate::metrics::Metrics;
 use crate::persona::Counter;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct Llm<'a> {
@@ -194,17 +195,52 @@ impl Backend for Llm<'_> {
     }
 }
 
+/// Exact counts when the backend offers them, characters when it does not.
+///
+/// `/tokenize` is llama.cpp's own endpoint rather than part of the OpenAI shape,
+/// and it is missing often enough to matter: an older build, a proxy in front,
+/// or llama.cpp in router mode, which forwards `/v1/...` to a child server and
+/// nothing else. A persona build used to fail outright in that case, because the
+/// sizing loop treats a counting error as fatal. Now it gets a worse number and
+/// says so once.
 impl Counter for Llm<'_> {
     fn count(&self, text: &str) -> Result<usize, String> {
-        Llm::count_tokens(self, text)
+        match Llm::count_tokens(self, text) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if !TOKENIZE_WARNED.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[chai] {}/tokenize did not answer ({e}); sizing by characters \
+                         instead, which is an estimate and wrong for non-latin scripts",
+                        self.cfg.url
+                    );
+                }
+                crate::persona::Chars.count(text)
+            }
+        }
     }
 }
+
+/// So the warning is one line in the journal and not one per call.
+static TOKENIZE_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Token counts come from the backend rather than being guessed here: llama.cpp
 /// reports what it actually prefilled, which is the number that explains a slow
 /// reply. `timings` is llama.cpp's own addition to the OpenAI shape, so a
 /// different backend simply leaves the rate gauge alone.
 fn record(metrics: Option<&Metrics>, kind: &'static str, v: &Value, secs: f64) {
+    // Printed whether or not metrics are on, because this is the only way to
+    // see what a prompt costs without a scrape target, and the fixed cost of a
+    // character card is exactly the question it answers.
+    if let (Some(p), Some(c)) = (
+        v["usage"]["prompt_tokens"].as_u64(),
+        v["usage"]["completion_tokens"].as_u64(),
+    ) {
+        match v["timings"]["predicted_per_second"].as_f64() {
+            Some(tps) => println!("[chai] {kind}: {p} prompt + {c} completion tok, {tps:.1} tok/s"),
+            None => println!("[chai] {kind}: {p} prompt + {c} completion tok"),
+        }
+    }
     let Some(m) = metrics else { return };
     m.incr("chai_llm_requests_total", &[("kind", kind)]);
     m.add("chai_llm_seconds_total", &[("kind", kind)], secs);

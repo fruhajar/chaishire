@@ -159,11 +159,33 @@ writing one. `description` plus `personality` plus `scenario` are paid on every
 single message. The examples are paid too, but they sit in the cached prefix, so
 they are paid once per conversation rather than once per message.
 
-`llama-server`'s `/tokenize` is how to measure it rather than guess:
+`llama-server`'s `/tokenize` is how to measure it rather than guess. It is a
+POST, and it does not exist on every build:
 
 ```sh
-curl -s localhost:8080/tokenize -d '{"content": "...the text..."}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["tokens"]))'
+curl -s http://127.0.0.1:8080/tokenize -H 'content-type: application/json' \
+  -d '{"content": "...the text..."}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["tokens"]))'
 ```
+
+If that 404s, the endpoint is not there: an older build, a proxy in front, or
+llama.cpp in router mode, which forwards `/v1/...` to a child server and nothing
+else. `curl -s http://127.0.0.1:8080/props` is the quick way to tell whether you
+are talking to a plain llama-server at all. `/status` reports `token counts
+exact` or `estimated, no /tokenize`.
+
+Either way nothing breaks: the persona builder falls back to a character
+estimate and says so once in the journal, and the sizes it reports become
+approximate.
+
+**The measurement that always works** is the model's own report. Every request
+now prints one line:
+
+```
+[chai] chat: 412 prompt + 38 completion tok, 12.5 tok/s
+```
+
+Send one message with the card loaded and that `prompt` number is the real fixed
+cost, tokenizer endpoint or not.
 
 As a rule of thumb for this hardware, 400 tokens of fixed character is
 comfortable, 1000 is noticeable on every reply, and anything beyond that belongs

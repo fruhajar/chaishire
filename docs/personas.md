@@ -101,7 +101,8 @@ material disagree with each other, and the 200 token one is the one that reaches
 a prompt.
 
 Sizes are counted by llama.cpp's `/tokenize`, so they are exact rather than
-estimated from characters. The builder asks, measures, asks again smaller, and
+estimated from characters, and when that endpoint is missing the builder falls
+back to a character estimate instead of failing. The builder asks, measures, asks again smaller, and
 cuts on a sentence boundary if the model will not come down. The budget holds
 either way, because 300 tokens where 200 was promised is 50 percent more prefill
 on every reply.

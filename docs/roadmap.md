@@ -44,7 +44,7 @@ appearance when two prompts describe it.
 | The database key | plaintext still on disk and the TPM copy works, so nothing was lost. **Still no copy off the machine**, which is the one thing left to do about it |
 | TPM key across a reboot | never tested, and the only way to find out costs nothing while a plaintext copy exists |
 | Dinah's card | the first version is live. The rewrite (second person, no collar, no `{{original}}`) is built and unverified on the device |
-| What a card costs by `/tokenize` | one command on the laptop, never run. The estimate is 402 tokens fixed |
+| What a card costs | `/tokenize` is **not on that build**, so sizing falls back to characters. Every request now prints `N prompt + M completion tok`, which answers it from one message |
 | Metrics endpoint | `listen = ":9099"` is not a bindable address, so it never came up. One character fixes it |
 | Vision | `vision.url` is set and the vision unit serves the abliterated 2B with no paired projector, so this is the pairing question running live and unobserved. Send it a picture |
 | End-to-end picture test through Signal, six cases | waiting on the above |

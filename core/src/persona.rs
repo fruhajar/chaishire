@@ -52,8 +52,9 @@ pub struct Budget {
 }
 
 /// Exact token counts, because the small persona has a budget it has to meet and
-/// characters are not tokens. llama.cpp serves `/tokenize`; `Chars` is for a
-/// caller with no backend to ask.
+/// characters are not tokens. llama.cpp serves `/tokenize` when it is not behind
+/// a proxy or in router mode; `Chars` is the fallback, and the bot's
+/// implementation drops to it rather than failing a build.
 pub trait Counter {
     fn count(&self, text: &str) -> Result<usize, String>;
 }
