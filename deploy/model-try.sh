@@ -297,13 +297,24 @@ for row in "${CANDIDATES[@]}"; do
     done
 
     if [[ -n "$id" ]]; then
-        rate=""
+        rates=""
         if [[ "$BENCH" == 1 && "$kind" == "text" ]]; then
-            rate=$(python3 "$HERE/bench.py" --url "http://127.0.0.1:$PORT" --tokens 60 2>/dev/null |
-                   sed -n 's/.*decode \([0-9.]*\) tok\/s.*/\1/p' | head -1)
+            # Both halves. Decode is what a reply costs; prefill is what the
+            # character, the lorebook and the history cost, and on four cores
+            # prefill is three to five times the larger number. A mixture of
+            # experts wins decode by its active count and gives most of that
+            # back on prefill, where a long prompt reaches every expert, so one
+            # number without the other picks the wrong model.
+            bench=$(python3 "$HERE/bench.py" --url "http://127.0.0.1:$PORT" --tokens 60 2>&1)
+            printf '\n--- bench ---\n%s\n' "$bench" >>"$log"
+            dec=$(sed -n 's/^decode  *\([0-9.]*\) tok\/s.*/\1/p' <<<"$bench" | head -1)
+            pre=$(sed -n 's/^prefill  *\([0-9.]*\) tok\/s.*/\1/p' <<<"$bench" | head -1)
+            [[ -n "$dec" ]] && rates="${dec} decode"
+            [[ -n "$pre" ]] && rates="${rates:+$rates, }${pre} prefill"
+            [[ -n "$rates" ]] && rates="$rates tok/s"
         fi
-        record "OK   $name  ${rate:+${rate} tok/s  }$repo"
-        echo "loaded: $id"
+        record "OK   $name  ${rates:+${rates}  }$repo"
+        echo "loaded: $id${rates:+  ($rates)}"
     else
         reason=$(grep -iE 'error|unsupported|unknown|failed|no space|not found|404' "$log" |
                  tail -2 | tr '\n' ' ')
