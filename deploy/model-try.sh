@@ -36,6 +36,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT=18080
 TIMEOUT=3600          # a 20 GB pull on a home line is an hour, not a minute
 CTX=512               # the load test does not need a real context
+BENCH_CTX=2048        # but the prefill measurement sends ~900 tokens, and a
+                      # context smaller than the prompt is an HTTP 400
 BENCH=0
 KEEP_RUNNING=0
 ALL=0
@@ -267,6 +269,8 @@ for row in "${CANDIDATES[@]}"; do
     echo "$repo"
     echo "$note"
     log="$LOGS/$name.log"
+    ctx="$CTX"
+    [[ "$BENCH" == 1 ]] && ctx="$BENCH_CTX"
     mmproj=(--no-mmproj)
     [[ "$kind" == "vision" ]] && mmproj=()
     # A path is a file somebody already fetched; a name is for llama.cpp to go
@@ -281,7 +285,7 @@ for row in "${CANDIDATES[@]}"; do
     # No mlock: this is a load test, not a deployment, and locking 20 GB while
     # the desktop is up is its own failure mode.
     llama-server "${source_args[@]}" --jinja --reasoning off "${mmproj[@]+"${mmproj[@]}"}" \
-        -c "$CTX" -t 4 -lm mmap --host 127.0.0.1 --port "$PORT" >"$log" 2>&1 &
+        -c "$ctx" -t 4 -lm mmap --host 127.0.0.1 --port "$PORT" >"$log" 2>&1 &
     pid=$!
 
     id=""
@@ -305,13 +309,19 @@ for row in "${CANDIDATES[@]}"; do
             # experts wins decode by its active count and gives most of that
             # back on prefill, where a long prompt reaches every expert, so one
             # number without the other picks the wrong model.
-            bench=$(python3 "$HERE/bench.py" --url "http://127.0.0.1:$PORT" --tokens 60 2>&1)
+            weights=()
+            [[ "$gb" =~ ^[0-9.]+$ ]] && weights=(--weights-gb "$gb")
+            bench=$(python3 "$HERE/bench.py" --url "http://127.0.0.1:$PORT" \
+                    --tokens 60 "${weights[@]+"${weights[@]}"}" 2>&1)
             printf '\n--- bench ---\n%s\n' "$bench" >>"$log"
             dec=$(sed -n 's/^decode  *\([0-9.]*\) tok\/s.*/\1/p' <<<"$bench" | head -1)
             pre=$(sed -n 's/^prefill  *\([0-9.]*\) tok\/s.*/\1/p' <<<"$bench" | head -1)
             [[ -n "$dec" ]] && rates="${dec} decode"
             [[ -n "$pre" ]] && rates="${rates:+$rates, }${pre} prefill"
             [[ -n "$rates" ]] && rates="$rates tok/s"
+        fi
+        if [[ "$BENCH" == 1 && "$kind" == "text" && -z "$rates" ]]; then
+            record "WARN $name  loaded, but the bench measured nothing: see $log"
         fi
         record "OK   $name  ${rates:+${rates}  }$repo"
         echo "loaded: $id${rates:+  ($rates)}"

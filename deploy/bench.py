@@ -105,6 +105,10 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=300)
     ap.add_argument("--prompt", default=PROMPT)
     ap.add_argument("--skip-prefill", action="store_true")
+    # Decode reads the resident weights once per token, so the effective
+    # bandwidth below is only meaningful against the file actually loaded.
+    ap.add_argument("--weights-gb", type=float, default=2.73,
+                    help="GB of weights resident, for the bandwidth estimate")
     args = ap.parse_args()
 
     payload, sampler = ask(args.url, args.prompt, args.tokens)
@@ -112,8 +116,12 @@ def main() -> int:
         return 1
 
     t = payload.get("timings") or {}
+    if not t:
+        print("no timings in the response: this build does not report them, "
+              "so there is nothing to measure")
+        return 1
     mhz, temp = sampler.mhz, sampler.temp
-    weights_gb = 2.73  # Qwen3.5-4B Q4_K_M; adjust if you change models.
+    weights_gb = args.weights_gb
     decode = t.get("predicted_per_second", 0.0)
     print(f"model       {payload.get('model', '?')}")
     print(f"decode      {decode:.1f} tok/s ({t.get('predicted_n', 0)} tokens)")
@@ -126,7 +134,8 @@ def main() -> int:
         # Decode is bandwidth-bound: every token reads the whole model.
         print(f"bandwidth   ~{decode * weights_gb:.0f} GB/s effective "
               f"(dual-channel DDR4-3200 should reach 35-40)")
-    reply = payload["choices"][0]["message"].get("content", "")
+    choice = (payload.get("choices") or [{}])[0]
+    reply = (choice.get("message") or {}).get("content") or ""
     print(f"reply       {len(reply)} chars, starts: {reply[:60]!r}")
 
     if args.skip_prefill:
@@ -135,6 +144,10 @@ def main() -> int:
           "measure it):")
     long_payload, _ = ask(args.url, FILLER, 8)
     if long_payload is None:
+        # Nearly always the context: the filler is ~900 tokens and a server
+        # started with -c 512 refuses it rather than truncating.
+        print("prefill    not measured; if that was a 400, the server's "
+              "context is smaller than the 900-token prompt")
         return 1
     lt = long_payload.get("timings") or {}
     n = lt.get("prompt_n", 0)
