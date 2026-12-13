@@ -955,8 +955,12 @@ impl<'a> Bot<'a> {
                 self.say_to(inc, &reply)
             }
             Err(e) => {
+                // The journal gets the real error; the room gets a sentence. A
+                // backend that is still loading a model is the common case, and
+                // "connect 127.0.0.1:8080: Connection refused (os error 111)"
+                // in front of nine people is not an answer.
                 eprintln!("[chai] llm: {e}");
-                self.say_to(inc, &format!("(chaishire: {e})"))
+                self.say_to(inc, &backend_excuse(&e))
             }
         }
     }
@@ -1794,6 +1798,28 @@ impl<'a> Bot<'a> {
     }
 }
 
+/// What to say out loud when the model could not be reached. Plain language for
+/// the three failures that actually happen, and the raw error for anything else,
+/// because an unknown fault is worth seeing even in a chat.
+fn backend_excuse(err: &str) -> String {
+    let low = err.to_ascii_lowercase();
+    if low.contains("connection refused") || low.contains("no such file") {
+        return "my model is not running just now. Give it a minute: it is probably still \
+                loading."
+            .to_string();
+    }
+    if low.contains("timed out") || low.contains("timeout") {
+        return "that took longer than I am allowed to wait. Ask me something smaller, or \
+                ask again."
+            .to_string();
+    }
+    if low.contains("only a thinking trace") {
+        return "I thought about it until I ran out of room and said nothing. Ask again."
+            .to_string();
+    }
+    format!("(chaishire: {err})")
+}
+
 /// PNG or, as far as this is concerned, JPEG. Signal avatars are one or the
 /// other and the vision server only needs the data URL to be honest.
 fn sniff(bytes: &[u8]) -> &'static str {
@@ -1871,7 +1897,26 @@ fn truncate(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_trigger;
+    use super::{backend_excuse, strip_trigger};
+
+    /// The bot answers in rooms with other people in them, so a backend fault
+    /// has to read as a sentence. The journal keeps the original.
+    #[test]
+    fn backend_failures_are_said_in_words() {
+        let refused = backend_excuse("connect 127.0.0.1:8080: Connection refused (os error 111)");
+        assert!(refused.contains("not running just now"), "{refused}");
+        assert!(
+            !refused.contains("111"),
+            "no errno in a group chat: {refused}"
+        );
+        assert!(backend_excuse("read timed out").contains("longer than I am allowed"));
+        assert!(
+            backend_excuse("model returned only a thinking trace; raise max_tokens")
+                .contains("ran out of room")
+        );
+        // anything unrecognised is worth seeing as it is
+        assert!(backend_excuse("bad reply: expected value").starts_with("(chaishire: "));
+    }
 
     #[test]
     fn trigger_forms() {
