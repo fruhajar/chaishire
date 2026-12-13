@@ -5,6 +5,7 @@
 #   ./deploy/model-try.sh --list               # every candidate, and what is cached
 #   ./deploy/model-try.sh --probe              # which repos exist, no download
 #   ./deploy/model-try.sh --files REPO         # the GGUF file names and sizes in a repo
+#   ./deploy/model-try.sh --new [DAYS]         # decensored GGUF repos published lately
 #   ./deploy/model-try.sh --add /path/to.gguf  # a file you fetched yourself
 #   ./deploy/model-try.sh                      # fetch and load-test the core set
 #   ./deploy/model-try.sh --all                # every candidate, which is a lot of GB
@@ -67,20 +68,25 @@ CANDIDATES=(
     "qwen3.5-4b-q4|mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF:Q4_K_M|2.7|text|4B|extra|twice the parameters, same architecture"
 
     # Small active count, big model. The interesting direction.
-    "lfm2.5-8b-a1b-q4|mradermacher/Huihui-LFM2.5-8B-A1B-abliterated-GGUF:Q4_K_M|5.2|text|1.5B|core|8B of knowledge at 1.5B of decode; needs a build that knows lfm2moe"
+    "lfm2.5-8b-a1b-q4|mradermacher/Huihui-LFM2.5-8B-A1B-abliterated-GGUF:Q4_K_M|5.2|text|1.5B|extra|FAST AND UNUSABLE: 24 tok/s, but its template has no enable_thinking, so it thinks past 500 tokens and answers nothing"
     "lfm2.5-8b-a1b-q8|mradermacher/Huihui-LFM2.5-8B-A1B-abliterated-GGUF:Q8_0|9.0|text|1.5B|extra|cheap to run at Q8, so worth seeing what Q4 costs"
     "granite4-tiny-q4|mradermacher/Huihui-granite-4.0-h-tiny-abliterated-GGUF:Q4_K_M|4.2|text|1B|core|7B total, 1B active, hybrid mamba (granitemoehybrid)"
+    "minicpm5-15b-a2.5b|nokeepai/MiniCPM5-15B-A2.5B-Unbound-GGUF:Q4_K_M|9.1|text|2.5B|core|15B total, 2.5B active, and its template honours enable_thinking"
     "ling-mini-2-q4|mradermacher/Huihui-Ling-mini-2.0-abliterated-GGUF:Q4_K_M|9.9|text|1.4B|core|16B total, 1.4B active (bailingmoe2)"
     "gpt-oss-20b-heretic|mradermacher/gpt-oss-20b-heretic-GGUF:MXFP4_MOE|12.1|text|3.6B|core|21B total; MXFP4 is how it was trained, so this quant is the real weights"
     "gemma4-26b-a4b-qat|huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_K|16.8|text|4B|core|quantisation-aware trained, so 4 bits costs far less than usual; can do pictures too"
     "qwen3.6-35b-a3b|mradermacher/Huihui-Qwen3.6-35B-A3B-abliterated-GGUF:IQ4_XS|18.9|text|3B|core|the 20 GB one that has been failing to download"
     "ornith-1.5-35b-a3b|mradermacher/Huihui-Ornith-1.5-35B-A3B-abliterated-GGUF:IQ4_XS|19.4|text|3B|extra|same shape as the Qwen A3B, different tuning, MIT"
     "inkling-2-mini|huihui-ai/Huihui-Inkling-2-Mini-abliterated-GGUF:UD-IQ4_XS|15.7|text|~3B|extra|128 experts, 8 per token; a brand new architecture, so expect the load test to decide it"
+    "inkling-2-mini-unbound|nokeepai/Inkling-2-Mini-Unbound-GGUF:v3.1-Q4_K_M|17.8|text|~3B|extra|the same architecture decensored by nokeepai, projector included"
 
     # Other families at 4B and under, for a straight comparison against Qwen.
     "gemma3-4b-heretic|mradermacher/gemma-3-4b-it-heretic-GGUF:Q4_K_M|2.5|text|4B|core|Heretic rather than huihui abliteration, same size class"
     "gemma4-e4b-qat|huihui-ai/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_K|5.3|text|4B|extra|MatFormer, quantisation-aware trained, pictures included"
-    "nanbeige4.1-3b|mradermacher/Nanbeige4.1-3B-heretic-GGUF:Q4_K_M|2.4|text|3B|extra|a 3B that is not a Qwen derivative"
+    "nanbeige4.3-3b|mradermacher/Nanbeige4.3-3B-Abliterated-Arete-GGUF:Q4_K_M|2.6|text|3B|extra|a 3B that is not a Qwen derivative"
+    "lfm3-1.7b-heretic|mradermacher/LFM3-1.7B-heretic-GGUF:Q8_0|1.8|text|1.7B|core|Liquid's October model; Q8 because 1.8 GB resident is cheaper than the quantisation question"
+    "lfm3-1.7b-looped|mradermacher/LFM3-1.7B-Looped-Abliterated-GGUF:Q8_0|2.1|text|1.7B|extra|days old, looped layers, experimental by construction"
+    "lfm2.5-vl-3b-heretic|saidutta69/LFM2.5-VL-3B-heretic:Q4_K_M|1.7|vision|3B|extra|Liquid's VL decensored, projector in the same repo"
     "phi4-mini-reasoning|mradermacher/Phi-4-mini-reasoning-heretic-GGUF:Q4_K_M|2.5|text|4B|extra|Microsoft lineage; reasoning tuning may fight the persona"
     "lfm2.5-2.6b|mradermacher/LFM-2.5-2.6B-heretic-GGUF:Q4_K_M|1.7|text|2.6B|extra|the small Liquid, for the floor of what is usable"
     "minicpm5-2b|mradermacher/Huihui-MiniCPM5-2B-abliterated-GGUF:Q4_K_M|1.6|text|2B|extra|on-device tuning, long context"
@@ -98,6 +104,13 @@ CANDIDATES=(
     "minicpm-v-4.6-heretic|mradermacher/MiniCPM-V-4.6-heretic-GGUF:Q4_K_M|0.5|vision|1B|extra|tiny; the projector is larger than the model"
 )
 
+# How this list is kept current, which is not by guessing repo names. Searching
+# by who does the abliteration (huihui-ai, heretic-org and the mradermacher
+# mirrors) misses anything decensored by a fourth party, and that is how the
+# whole LFM3 family went unnoticed for a month. Ask the index instead: --new
+# queries Hugging Face for GGUF repos tagged heretic, abliterated or uncensored
+# and created lately, whoever made them.
+#
 # Deliberately not candidates, so the next person does not re-check them:
 #   Qwen4-35B-A3B abliterated   Q4_K_M is 36.6 GB and even IQ4_XS is 31.7 GB.
 #                               Newer than 3.6 and the same 3B active, but it
@@ -106,9 +119,19 @@ CANDIDATES=(
 #   GLM-5.3, DeepSeek-V4-Flash, Mistral-Large-4-1T-A52B abliterated
 #                               hundreds of GB, and A52B active besides.
 #   Qwen3.5-122B-A10B           10B active is four cores' worth of nothing.
+#   Qwen4-35B-A3B-Unbound       nokeepai's decensoring is well regarded and the
+#                               shape is right, but Q4_K_M is 37 GB across two
+#                               files. Same wall as every other Qwen4 build.
+#
+# One thing no benchmark here reports, and it decided a model: whether the chat
+# template defines enable_thinking. A hybrid reasoner whose template has no such
+# switch cannot be quietened, and on four cores it spends the whole token budget
+# thinking and answers nothing. Check before fetching:
+#   curl -s https://huggingface.co/BASE_MODEL/raw/main/chat_template.jinja |
+#       grep -c enable_thinking
 
 usage() {
-    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -120,6 +143,8 @@ while [[ $# -gt 0 ]]; do
         --only)         ONLY="${2:-}"; shift 2 ;;
         --add)          EXTRA+=("custom|${2:-}|?|text|?|core|from the command line"); shift 2 ;;
         --files)        FILES="${2:-}"; shift 2 ;;
+        --new)          if [[ -n "${2:-}" && "$2" != -* ]]; then NEWEST="$2"; shift 2
+                        else NEWEST=14; shift; fi ;;
         --bench)        BENCH=1; shift ;;
         --keep-running) KEEP_RUNNING=1; shift ;;
         --port)         PORT="${2:-}"; shift 2 ;;
@@ -179,6 +204,14 @@ if [[ -n "${LIST:-}" ]]; then
     exit 0
 fi
 
+# What has been published lately, by anyone. Three tags because the community
+# uses them interchangeably, deduplicated, newest first. This is a reading list
+# and not a candidate list: most of it is too large, a fine-tune of a fine-tune,
+# or somebody's quant of a quant. Check one with --files, add it with --add.
+if [[ -n "${NEWEST:-}" ]]; then
+    python3 -I "$HERE/hf-new.py" "$NEWEST"
+    exit 0
+fi
 # The GGUF file names inside a repo, for fetching one with a downloader that
 # resumes. llama.cpp's -hf is not that: on a slow link a dropped connection can
 # mean starting the 20 GB again, which is three failures in one evening.

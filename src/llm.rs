@@ -178,7 +178,13 @@ impl<'a> Llm<'a> {
             .ok_or_else(|| format!("no content in reply: {}", &body[..body.len().min(300)]))?;
         let out = strip_thinking(text);
         if out.is_empty() {
-            return Err("model returned only a thinking trace; raise max_tokens".into());
+            // Not always the budget: a template with no enable_thinking of its
+            // own ignores the kwarg, and then no setting here can stop it.
+            return Err(
+                "model returned only a thinking trace; raise max_tokens, or check \
+                        whether this model's chat template honours enable_thinking"
+                    .into(),
+            );
         }
         Ok(out)
     }

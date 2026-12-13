@@ -876,6 +876,7 @@ still downloading, forever.
 deploy/model-try.sh --list          # candidates, sizes, active params, what is cached
 deploy/model-try.sh --probe         # which repos exist, no bytes transferred
 deploy/model-try.sh --files REPO    # the GGUF file names inside one, with sizes
+deploy/model-try.sh --new 14        # decensored GGUF repos published in a fortnight
 deploy/model-try.sh --bench         # fetch, load, and measure the core set
 deploy/model-try.sh --all --bench   # every candidate, which is a lot of GB
 deploy/model-try.sh --only lfm      # one family, by substring
@@ -890,6 +891,17 @@ bigger model on this laptop is a mixture of experts with a small active count: a
 sorted by download size but annotated with active parameters, and it spans
 Qwen, Gemma, Granite, Liquid, Ling, Phi, MiniCPM, Nanbeige and gpt-oss, because
 Qwen was the family we happened to start with and not the only one that fits.
+
+**Check the chat template before fetching a hybrid reasoner.** Nothing in the
+bench reports it, and it disqualified the fastest model in the list. LFM2.5-8B-A1B
+decodes at 24 tok/s and is unusable here: its template defines no
+`enable_thinking`, so the `[llm] enable_thinking = false` setting is silently
+ignored, the model thinks past 500 tokens and the reply is empty. One line says
+whether a model can be quietened:
+
+```sh
+curl -s https://huggingface.co/BASE_MODEL/raw/main/chat_template.jinja | grep -c enable_thinking
+```
 
 The candidates are split into a core set, which is what a plain run fetches, and
 extras behind `--all` or `--only`. A few models are listed with their reason for
