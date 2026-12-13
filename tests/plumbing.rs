@@ -616,6 +616,7 @@ fn group_answers_only_when_mentioned() {
         "method": "receive",
         "params": {"envelope": {
             "sourceNumber": "+420999888777",
+            "sourceName": "Petra",
             "timestamp": 1700000005000i64,
             "dataMessage": {
                 "timestamp": 1700000005000i64,
@@ -641,8 +642,9 @@ fn group_answers_only_when_mentioned() {
     let msgs = req["messages"].as_array().unwrap();
     assert_eq!(
         msgs.last().unwrap()["content"],
-        "do the trams run late?",
-        "the mention placeholder must not reach the model"
+        "Petra: do the trams run late?",
+        "in a group the model has to know who is talking, and the placeholder \
+         addressing the bot is not content"
     );
     let mut sent = None;
     while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
@@ -767,10 +769,14 @@ fn star_allows_any_group_it_is_added_to() {
     let req = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("a mention in any group should reach the model with allow_groups = [*]");
-    assert_eq!(
-        req["messages"].as_array().unwrap().last().unwrap()["content"],
-        "ping"
-    );
+    // The speaker is named even when Signal sent no profile name, which falls
+    // back to the tail of the id: ugly, and still better than a room full of
+    // unattributed voices.
+    let said = req["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(said.ends_with(": ping"), "{said}");
     let mut sent = None;
     while let Ok(r) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
         if r["method"] == "send" {
@@ -1027,8 +1033,10 @@ fn staying_answers_without_being_named() {
         );
     }
     assert!(
-        prompts.contains(&"what about the trams?".to_string()),
-        "{prompts:?}"
+        prompts
+            .iter()
+            .any(|p| p.ends_with(": what about the trams?")),
+        "a group message reaches the model with its speaker named: {prompts:?}"
     );
     assert!(
         !prompts.contains(&"still there?".to_string()),

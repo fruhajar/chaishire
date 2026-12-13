@@ -112,6 +112,27 @@ description. A 400-token description is paid on every message forever. Four
 hundred tokens of lore spread over keyed entries is paid only when somebody
 mentions the thing.
 
+## In a group, say who is talking
+
+The bot labels every group message with its sender before the model sees it,
+`Petra: do the trams run late?`, and renders other people's `@mentions` as
+names instead of deleting them. Both of those are recent, and both came from
+reading actual replies rather than from reasoning about prompts.
+
+What it looked like without them: in a room where several people were talking in
+character, the bot answered **as one of them**. Not incoherently, fluently, in
+the first person, continuing somebody else's part. The cause was mundane. Signal
+sends a mention as a `U+FFFC` placeholder plus a list of ids, chaishire deleted
+every placeholder, so `@Jerry, you came to confront me and then didn't` arrived
+as `, you came to confront me and then didn't`, with no speaker label anywhere in
+the prompt. A model handed that has no way to know it is a third party, and the
+most likely continuation is to be Jerry.
+
+If you write a card for a group, say the same thing in its system prompt: several
+people talk here, every message starts with who wrote it, none of them are you,
+reply as yourself only and never continue somebody else's part. It is the one
+instruction a multi-party room needs and a one-to-one chat never does.
+
 ## A guide, not a script
 
 The description is read as instructions for *this* reply, so a list of traits

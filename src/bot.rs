@@ -60,6 +60,10 @@ pub struct Bot<'a> {
     /// Local date of the last corpus sweep, so retention runs daily rather than
     /// on every idle tick.
     pruned_day: String,
+    /// Sender id to the name Signal attached, from every message seen. Signal
+    /// sends mentions as ids with no names, so without this a mention of
+    /// somebody renders as the tail of a uuid.
+    seen_names: HashMap<String, String>,
 }
 
 impl<'a> Bot<'a> {
@@ -174,6 +178,7 @@ impl<'a> Bot<'a> {
             vault,
             corpus,
             pruned_day: String::new(),
+            seen_names: HashMap::new(),
         };
         if let Some(v) = &bot.vault {
             bot.metrics.set("chai_personas", &[], v.count() as f64);
@@ -333,6 +338,14 @@ impl<'a> Bot<'a> {
     /// Everything after an envelope has been parsed: logging, the accept rules,
     /// the reply. Runs on the worker in `run` and inline in `run_once`.
     fn handle(&mut self, inc: Incoming) -> Result<(), String> {
+        if let Some(name) = inc
+            .sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            self.seen_names.insert(inc.sender.clone(), name.to_string());
+        }
         // Logged before anything else, including threads the bot stays quiet
         // in: that is the whole point of a window /summarize can look back over.
         if let Some(store) = self.store.as_mut()
@@ -543,6 +556,16 @@ impl<'a> Bot<'a> {
         }
     }
 
+    /// What to call somebody: the config first, then whatever Signal has called
+    /// them in this room, then the tail of their id.
+    fn name_of(&self, id: &str) -> String {
+        commands::display_name(
+            id,
+            self.seen_names.get(id).map(String::as_str),
+            &self.cfg.names,
+        )
+    }
+
     /// Minutes left of a /stay here, if any. Expiry is lazy: there is no timer,
     /// so it is noticed on the next message.
     fn staying_until(&self, thread: &Thread) -> Option<i64> {
@@ -558,7 +581,7 @@ impl<'a> Bot<'a> {
         // text still goes through mention stripping so a placeholder never
         // reaches the model.
         if self.staying_until(&inc.thread).is_some() && !inc.from_own_device {
-            let text = crate::signal::strip_mentions(&inc.text);
+            let text = self.with_mentions(inc);
             let stripped = strip_trigger(&text, &s.trigger);
             return Some(stripped.unwrap_or(text));
         }
@@ -619,7 +642,7 @@ impl<'a> Bot<'a> {
                     );
                     return None;
                 }
-                let text = crate::signal::strip_mentions(&inc.text);
+                let text = self.with_mentions(inc);
                 // An @mention is the message being addressed to the bot, so it
                 // replaces the trigger word rather than adding to it.
                 if self.mentions_us(inc) {
@@ -633,6 +656,27 @@ impl<'a> Bot<'a> {
                 strip_trigger(&text, &s.trigger)
             }
         }
+    }
+
+    /// The message with mentions as names: its own dropped, since that is the
+    /// address, and everybody else's kept, since in a room with several people
+    /// talking they are most of what the message means.
+    fn with_mentions(&self, inc: &Incoming) -> String {
+        if inc.mentions.is_empty() {
+            return inc.text.clone();
+        }
+        let names: Vec<Option<String>> = inc
+            .mentions
+            .iter()
+            .map(|m| {
+                if self.mentions_one(m) {
+                    None
+                } else {
+                    Some(self.name_of(m))
+                }
+            })
+            .collect();
+        crate::signal::render_mentions(&inc.text, &names)
     }
 
     /// None when there is nothing to look at, or vision is off.
@@ -867,6 +911,14 @@ impl<'a> Bot<'a> {
             return self.say_to(inc, &reply);
         }
 
+        // In a group the model cannot tell who is talking, and the samples that
+        // made this obvious had it answering as whoever the previous message
+        // addressed. One label fixes it, and it costs nothing in cache terms
+        // because it is the last turn either way.
+        let said = match &inc.thread {
+            Thread::Group(_) => format!("{}: {}", self.name_of(&inc.sender), prompt),
+            _ => prompt.to_string(),
+        };
         let turns: Vec<Turn> = self
             .history
             .get(&inc.thread)
@@ -878,7 +930,7 @@ impl<'a> Bot<'a> {
         let tail = self.character_tail(prompt);
         let result = Llm::new(&self.cfg.llm)
             .with_metrics(&metrics)
-            .chat_with(&block, &tail, &turns, prompt);
+            .chat_with(&block, &tail, &turns, &said);
 
         if self.cfg.signal.typing_indicator {
             Api {
@@ -896,7 +948,9 @@ impl<'a> Bot<'a> {
                     truncate(&reply, 120),
                     started.elapsed().as_secs_f32()
                 );
-                self.remember(&inc.thread, prompt, &reply);
+                // The label goes into history too, or the thread loses track of
+                // who said what two turns later.
+                self.remember(&inc.thread, &said, &reply);
                 self.metrics.incr("chai_replies_total", &[("path", "chat")]);
                 self.say_to(inc, &reply)
             }

@@ -176,6 +176,49 @@ fn mention_ids(msg: &Value) -> Vec<String> {
 
 /// Signal puts U+FFFC where a mention sits in the body, so the model would
 /// otherwise be asked about an object replacement character.
+/// Mentions put back as names, in order: Signal sends one `U+FFFC` placeholder
+/// per mention and the mentions in order, so the i-th placeholder is the i-th
+/// name. No offset arithmetic, which is just as well, because Signal's `start`
+/// is in UTF-16 units.
+///
+/// `None` drops that placeholder, which is what the bot's own mention gets: it
+/// is the address rather than part of the message. Everybody else's has to stay,
+/// and deleting them was a real bug: "@Jerry, you came to confront me" reached
+/// the model as ", you came to confront me", which in a room where several
+/// people are talking reads as being addressed, and the model answered as
+/// Jerry.
+pub fn render_mentions(text: &str, names: &[Option<String>]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut nth = 0;
+    for ch in text.chars() {
+        if ch == '\u{FFFC}' {
+            if let Some(Some(name)) = names.get(nth) {
+                out.push('@');
+                out.push_str(name);
+            }
+            nth += 1;
+            continue;
+        }
+        out.push(ch);
+    }
+    collapse(&out)
+}
+
+/// Runs of spaces left behind by a dropped placeholder.
+fn collapse(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        let space = ch == ' ' || ch == '\t';
+        if space && last_space {
+            continue;
+        }
+        last_space = space;
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
 pub fn strip_mentions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_space = false;
@@ -433,6 +476,23 @@ mod tests {
             }}
         });
         assert_eq!(parse_envelope(&env, ME).unwrap().thread, Thread::SelfNote);
+    }
+
+    #[test]
+    fn mentions_come_back_as_names_in_order() {
+        let text = "\u{FFFC} is right about \u{FFFC}, as usual";
+        let names = [None, Some("Jerry".to_string())];
+        assert_eq!(
+            render_mentions(text, &names),
+            "is right about @Jerry, as usual",
+            "the bot's own mention is the address; everybody else's is content"
+        );
+        // more placeholders than names: the extras go rather than panic
+        assert_eq!(
+            render_mentions("\u{FFFC} and \u{FFFC}", &[Some("A".into())]),
+            "@A and"
+        );
+        assert_eq!(render_mentions("no mentions here", &[]), "no mentions here");
     }
 
     #[test]

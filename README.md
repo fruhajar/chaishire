@@ -343,6 +343,20 @@ setting. Cards use the SillyTavern V2
 shape, which is what crawly's `tavern.rs` reads, and
 `deploy/setup.sh cards DIR` is how one gets out in the clear.
 
+### Who is talking
+
+In a group the model is told who wrote the message: every group turn reaches it
+as `Name: text`, and other people's `@mentions` are rendered as `@Name` rather
+than deleted. Without that it answered **as** other people, fluently and in the
+first person, because Signal sends a mention as a placeholder character plus a
+list of ids, and deleting the placeholder left a message that addressed nobody in
+a room where several people were talking in character.
+
+Names come from Signal's own profile name, remembered per sender as messages
+arrive, with `[names]` overriding and the tail of the identifier as the last
+resort. The label is the last turn in the prompt, so it costs nothing in cached
+prefix.
+
 Transcripts are rendered with names, not identifiers: `[names]` in the config
 wins, then whatever display name Signal attached to the sender, then the last
 four characters of the identifier. That order matters because with phone number
@@ -849,7 +863,7 @@ list, the three choices of listen address, the scrape config and the queries.
 ## Tests
 
 ```sh
-cargo test --workspace      # 109 tests
+cargo test --workspace      # 114 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
