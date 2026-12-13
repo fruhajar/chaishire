@@ -105,11 +105,18 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=300)
     ap.add_argument("--prompt", default=PROMPT)
     ap.add_argument("--skip-prefill", action="store_true")
+    ap.add_argument("--no-warmup", action="store_true")
     # Decode reads the resident weights once per token, so the effective
     # bandwidth below is only meaningful against the file actually loaded.
     ap.add_argument("--weights-gb", type=float, default=2.73,
                     help="GB of weights resident, for the bandwidth estimate")
     args = ap.parse_args()
+
+    # One throwaway request first. The first completion after a load pays for
+    # graph allocation and whatever pages the weights still owe, and on a 19 GB
+    # model that cost lands entirely on the measurement.
+    if not args.no_warmup:
+        ask(args.url, "Say ok.", 4)
 
     payload, sampler = ask(args.url, args.prompt, args.tokens)
     if payload is None:

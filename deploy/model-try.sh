@@ -321,9 +321,14 @@ for row in "${CANDIDATES[@]}"; do
             printf '\n--- bench ---\n%s\n' "$bench" >>"$log"
             dec=$(sed -n 's/^decode  *\([0-9.]*\) tok\/s.*/\1/p' <<<"$bench" | head -1)
             pre=$(sed -n 's/^prefill  *\([0-9.]*\) tok\/s.*/\1/p' <<<"$bench" | head -1)
+            # The clock during the request, because two runs of this script
+            # once disagreed by a factor of four and nothing in the summary
+            # said whether the cores were busy with something else.
+            mhz=$(sed -n 's/^cpu  *avg \([0-9]*\) MHz.*/\1/p' <<<"$bench" | head -1)
             [[ -n "$dec" ]] && rates="${dec} decode"
             [[ -n "$pre" ]] && rates="${rates:+$rates, }${pre} prefill"
             [[ -n "$rates" ]] && rates="$rates tok/s"
+            [[ -n "$mhz" ]] && rates="${rates:+$rates at }${mhz} MHz"
         fi
         if [[ "$BENCH" == 1 && "$kind" == "text" && -z "$rates" ]]; then
             record "WARN $name  loaded, but the bench measured nothing: see $log"
