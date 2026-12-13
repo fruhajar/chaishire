@@ -112,9 +112,21 @@ description. A 400-token description is paid on every message forever. Four
 hundred tokens of lore spread over keyed entries is paid only when somebody
 mentions the thing.
 
-## Three traps a small model walks into
+## Four traps a small model walks into
 
-All three came out of live messages, not out of a test.
+All four came out of live messages, not out of a test.
+
+**Write the card the way you want the replies written.** A model copies the
+register of the text that describes it, so a card full of long clauses and
+abstract phrasing comes back as long broken clauses. Short, complete, plain
+sentences in the card produce short, plain sentences in the chat.
+
+**And do not ask a 2B to be mysterious.** "Speaks in riddles", "answers
+sideways", "non-answers": at this size those do not produce mystery, they
+produce sentences that nearly parse. If the character needs an edge, put it in
+behaviour the model can actually execute, like teasing or brevity or refusing to
+explain a joke, and let the system prompt say plainly that being clear matters
+more than being mysterious.
 
 **Nothing quotable belongs in the paid fields.** A distinctive line in
 `description` is read by a 2B as something to say, and it will say it, in reply
