@@ -19,12 +19,7 @@ a group already shares with itself, deleted after `retention_days`.
 
 A persona is a different object. It is about a person rather than a conversation.
 It is inferred rather than quoted. It outlives the retention window, because it
-is derived from messages that are themselves deleted on schedule. And nobody
-asked for it.
-
-That is why the group is told. Not as a courtesy, and not in a README nobody in
-the group will ever read: the bot says it in the room, once, before the first
-persona in that room exists.
+is derived from messages that are themselves deleted on schedule.
 
 ## Where the data lives
 
@@ -91,10 +86,6 @@ and was deliberately made less so.
 - **Nothing in the clear on disk.** Every record is sealed, and personas need the
   key: if there is no key there is no vault, rather than a profile of somebody
   written out in plain text.
-- **The subject can correct it.** `/persona correct <what is wrong>` is kept on
-  the record and carried into every later revision, and the person's own words
-  outrank anything inferred about them. A correction that is forgotten at the
-  next rebuild is not a correction.
 
 ## Shape
 
