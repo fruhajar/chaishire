@@ -192,6 +192,39 @@ The group sees `Built yours from 412 messages in 94s`, and the asker gets the
 text. `/persona` in a one-to-one chat says to ask in the group instead, because a
 persona belongs to a room and the bot would not know which one.
 
+## How collection starts, and how to make it build
+
+**Collection is automatic and passive.** It begins the moment
+`persona.enabled = true` and the service restarts, with no command and no
+announcement from the bot. Every message that arrives is filed under its
+sender's tag if all of these hold: it is a group thread, it is not from the
+bot's own device, it has text, it is not a slash command, the thread is logged
+by `store.scope`, and that sender has not said `/forget me`. No model is
+involved, so it keeps collecting while the backend is down.
+
+**Building is not automatic.** In a chat the only trigger is the person
+themselves running `/persona refresh`, which is the right rule there and useless
+for getting started, since nothing exists until somebody thinks to ask.
+`auto_update` only revises personas that already exist.
+
+So there is an operator trigger, on the machine, with the key:
+
+```sh
+chaishire --build-personas      # everybody the database has enough of
+chaishire --personas            # what came out
+chaishire --export-cards ~/cards
+```
+
+It builds for anybody with at least `min_messages` lines and revises anybody who
+already has a persona and has said something since, skipping the rest. One
+person per room, or one per person when `across_groups` is on. Each build is
+several model calls over months of messages, so it is minutes per person, and
+the bot answers nothing while the model is busy with it.
+
+What it does not change: nobody ever sees anybody else's persona over Signal.
+Building from data the operator already holds and showing it to a third party
+are different acts, and only the first one is what this does.
+
 ## Reading them, as the person who runs the bot
 
 Nobody can see anybody else's over Signal. That is enforced in code and not by

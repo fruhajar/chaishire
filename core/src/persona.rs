@@ -16,6 +16,7 @@
 
 use crate::backend::{Backend, Transcript};
 use crate::commands::chunk_lines;
+use crate::config::Persona as PersonaCfg;
 use crate::crypt::{self, Key, digest};
 use crate::signal::Thread;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,21 @@ pub struct Budget {
     pub max_chunks: usize,
     /// Tries per size before the text is cut to fit instead of asked again.
     pub attempts: usize,
+}
+
+/// The build and revision budget from config, in one place because three
+/// callers want it: the command, the idle pass and the operator's own run.
+pub fn budget(cfg: &PersonaCfg) -> Budget {
+    Budget {
+        sizes: Sizes {
+            large: cfg.large_tokens,
+            medium: cfg.medium_tokens,
+            small: cfg.small_tokens,
+        },
+        chunk_chars: cfg.chunk_chars,
+        max_chunks: cfg.max_chunks,
+        attempts: cfg.attempts,
+    }
 }
 
 /// Exact token counts, because the small persona has a budget it has to meet and

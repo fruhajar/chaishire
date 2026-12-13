@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let mut set_name: Option<String> = None;
     let mut set_about: Option<String> = None;
     let mut personas = false;
+    let mut build_personas = false;
     let mut export: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -24,12 +25,13 @@ fn main() -> ExitCode {
             "--set-name" => set_name = args.next(),
             "--set-about" => set_about = args.next(),
             "--personas" => personas = true,
+            "--build-personas" => build_personas = true,
             "--export-cards" => export = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!(
                     "chaishire [--config PATH] [--once] [--check] [--keygen] \
                      [--apply-character] [--set-name NAME] [--set-about TEXT] \
-                     [--personas] [--export-cards DIR]"
+                     [--personas] [--build-personas] [--export-cards DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -53,6 +55,16 @@ fn main() -> ExitCode {
 
     if let Some(about) = set_about {
         return match describe_self(&path, &about) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if build_personas {
+        return match build_all_personas(&path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[chai] {e}");
@@ -258,6 +270,148 @@ fn make_key(path: &std::path::Path) -> Result<(), String> {
             key_path.display()
         );
     }
+    Ok(())
+}
+
+/// Build or revise a persona for everybody the analysis database has enough of.
+///
+/// In a chat the only trigger is the person themselves asking, which is the
+/// right rule there and useless for getting started: nothing exists until
+/// somebody thinks to ask. This is the operator's own run, on the machine, with
+/// the key, over data already held. It still never shows one person's persona to
+/// another, which is the part that matters.
+///
+/// Each build is several model calls over months of somebody's messages, so this
+/// is minutes per person and the bot answers nothing while it runs.
+fn build_all_personas(path: &std::path::Path) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    if !cfg.persona.enabled {
+        return Err("personas are off (persona.enabled = false)".into());
+    }
+    let key = std::sync::Arc::new(
+        crypt::load(&cfg.crypt)?.ok_or("no database key here; see docs/encryption.md")?,
+    );
+    let vault = persona::Vault::open(
+        std::path::Path::new(&cfg.persona.dir),
+        std::sync::Arc::clone(&key),
+    )?;
+    let corpus = chaishire::corpus::Corpus::open(
+        std::path::Path::new(&cfg.persona.corpus_dir),
+        key,
+        cfg.persona.corpus_retention_days,
+    )?;
+    let offset = chaishire::clock::local_offset_secs();
+    let llm = llm::Llm::new(&cfg.llm);
+    let budget = persona::budget(&cfg.persona);
+    let now = chaishire::clock::now_ms();
+    let from = now - cfg.persona.window_days.max(1) * 86_400_000;
+
+    // One job per person per room, or one per person when identities are
+    // tracked across rooms. Without the dedup the same person would be built
+    // once for every room they talk in, from the same merged material.
+    let mut jobs: Vec<(String, String)> = Vec::new(); // (room key, subject)
+    for tag in corpus.tags(None)? {
+        let room = if cfg.persona.across_groups {
+            persona::EVERY_ROOM.to_string()
+        } else {
+            tag.group.clone()
+        };
+        if !jobs.iter().any(|(r, s)| *r == room && *s == tag.subject) {
+            jobs.push((room, tag.subject));
+        }
+    }
+    if jobs.is_empty() {
+        println!("[chai] nothing collected yet, so there is nobody to compact");
+        return Ok(());
+    }
+    println!("[chai] {} person(s) in the analysis database", jobs.len());
+
+    let mut built = 0;
+    let mut revised = 0;
+    for (room, subject) in jobs {
+        let display = corpus
+            .tags_of(&subject)?
+            .iter()
+            .find_map(|t| corpus.display(t).ok().flatten())
+            .unwrap_or_else(|| subject.chars().take(8).collect());
+        let previous = vault.load(&room, &subject)?;
+
+        let lines = if cfg.persona.across_groups {
+            corpus.lines_for_subject(&subject, from, now, offset)?
+        } else {
+            corpus.lines(
+                &chaishire::corpus::Tag {
+                    group: room.clone(),
+                    subject: subject.clone(),
+                },
+                from,
+                now,
+                offset,
+            )?
+        };
+
+        match previous {
+            Some(previous) => {
+                let since = previous.updated_ms.max(previous.built_ms);
+                let newer: Vec<String> = if cfg.persona.across_groups {
+                    corpus.lines_for_subject(&subject, since, now, offset)?
+                } else {
+                    corpus.lines(
+                        &chaishire::corpus::Tag {
+                            group: room.clone(),
+                            subject: subject.clone(),
+                        },
+                        since,
+                        now,
+                        offset,
+                    )?
+                };
+                if newer.is_empty() {
+                    println!("  {display}: nothing new, left alone");
+                    continue;
+                }
+                print!("  {display}: revising from {} new line(s)... ", newer.len());
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                match persona::update(&llm, &llm, &previous, &newer, None, &budget) {
+                    Ok(p) => {
+                        vault.save(&p)?;
+                        println!("revision {}, {} tokens", p.revisions, p.tokens[2]);
+                        revised += 1;
+                    }
+                    Err(e) => println!("failed: {e}"),
+                }
+            }
+            None => {
+                if lines.len() < cfg.persona.min_messages {
+                    println!(
+                        "  {display}: {} line(s), below the {} minimum",
+                        lines.len(),
+                        cfg.persona.min_messages
+                    );
+                    continue;
+                }
+                print!("  {display}: building from {} line(s)... ", lines.len());
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                let subj = persona::Subject {
+                    id: &subject,
+                    display: &display,
+                };
+                match persona::build(&llm, &llm, &subj, &room, &lines, &budget) {
+                    Ok(p) => {
+                        vault.save(&p)?;
+                        println!("{} tokens", p.tokens[2]);
+                        built += 1;
+                    }
+                    Err(e) => println!("failed: {e}"),
+                }
+            }
+        }
+    }
+    println!(
+        "[chai] {built} built, {revised} revised. --personas lists them, --export-cards writes the cards out"
+    );
     Ok(())
 }
 

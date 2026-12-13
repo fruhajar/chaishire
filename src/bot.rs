@@ -540,20 +540,8 @@ impl<'a> Bot<'a> {
         }
     }
 
-    /// The build and revision budget, from config, in one place because three
-    /// call sites want it.
     fn budget(&self) -> persona::Budget {
-        let cfg = &self.cfg.persona;
-        persona::Budget {
-            sizes: persona::Sizes {
-                large: cfg.large_tokens,
-                medium: cfg.medium_tokens,
-                small: cfg.small_tokens,
-            },
-            chunk_chars: cfg.chunk_chars,
-            max_chunks: cfg.max_chunks,
-            attempts: cfg.attempts,
-        }
+        persona::budget(&self.cfg.persona)
     }
 
     /// What to call somebody: the config first, then whatever Signal has called
