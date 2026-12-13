@@ -240,6 +240,14 @@ fn record(metrics: Option<&Metrics>, kind: &'static str, v: &Value, secs: f64) {
             Some(tps) => println!("[chai] {kind}: {p} prompt + {c} completion tok, {tps:.1} tok/s"),
             None => println!("[chai] {kind}: {p} prompt + {c} completion tok"),
         }
+        // A reply cut off at the ceiling reads exactly like a model that cannot
+        // finish a sentence, which is a different problem with a different fix.
+        if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+            eprintln!(
+                "[chai] {kind}: the reply was CUT at max_tokens ({c}), not finished. Raise \
+                 llm.max_tokens or shorten what you asked for"
+            );
+        }
     }
     let Some(m) = metrics else { return };
     m.incr("chai_llm_requests_total", &[("kind", kind)]);
