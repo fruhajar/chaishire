@@ -668,25 +668,6 @@ impl Vault {
         Ok(oldest)
     }
 
-    /// Whether this group has been told. Written before the first persona in it
-    /// exists, which is the only ordering that makes the announcement mean
-    /// anything.
-    pub fn announced(&self, group: &str) -> bool {
-        self.dir
-            .join(format!("announced-{}", digest(group)))
-            .exists()
-    }
-
-    pub fn mark_announced(&self, group: &str) -> Result<(), String> {
-        let gd = digest(group);
-        crypt::write_sealed(
-            &self.key,
-            &self.dir.join(format!("announced-{gd}")),
-            &Self::aad("announced", &gd, &gd),
-            group.as_bytes(),
-        )
-    }
-
     /// Every persona, for an export or a count that needs their contents.
     pub fn all(&self) -> Result<Vec<Persona>, String> {
         let mut out = Vec::new();
@@ -1138,10 +1119,6 @@ mod tests {
             v.due(now, 7 * 86_400_000).unwrap().map(|d| d.group),
             Some("GROUP-THREE".to_string())
         );
-
-        assert!(!v.announced("GROUP-ONE"));
-        v.mark_announced("GROUP-ONE").unwrap();
-        assert!(v.announced("GROUP-ONE") && !v.announced("GROUP-TWO"));
 
         // /forget me reaches every group, and nobody else's
         assert_eq!(v.forget("UUID-ONE-HERE").unwrap(), 3);

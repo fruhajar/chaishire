@@ -1128,6 +1128,13 @@ impl<'a> Bot<'a> {
             None => (args.trim().to_ascii_lowercase(), ""),
         };
         let refresh = matches!(verb.as_str(), "refresh" | "rebuild" | "build" | "now");
+        // The terms are printed when asked for rather than used as a gate.
+        // Telling a room is the operator's to do here, out of band, and a bot
+        // that insisted on doing it itself was the wrong shape: see
+        // docs/personas.md.
+        if matches!(verb.as_str(), "terms" | "notice" | "why") {
+            return Err(commands::persona_notice(cfg.across_groups));
+        }
         let correcting = matches!(verb.as_str(), "correct" | "wrong" | "fix");
         if correcting && note.is_empty() {
             return Err(
@@ -1186,15 +1193,6 @@ impl<'a> Bot<'a> {
                 )),
                 "Noted, and the correction stands for every later revision.".to_string(),
             ));
-        }
-        // Disclosure before the first persona in a room exists, enforced here
-        // rather than described in a README: the group is told, and the next
-        // /persona refresh is what builds.
-        if !vault.announced(group) {
-            vault
-                .mark_announced(group)
-                .map_err(|e| format!("(personas: {e})"))?;
-            return Err(commands::persona_notice(cfg.across_groups));
         }
         let Some(store) = self.store.as_ref() else {
             return Err("there is no message log, so there is nothing to compact.".to_string());

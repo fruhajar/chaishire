@@ -879,11 +879,19 @@ SearXNG, so `/news` and `/fact-check` have never run against a live instance.
 
 ## Where it goes next
 
-[docs/roadmap.md](docs/roadmap.md) holds the plan: finishing the monitoring loop,
-settling the vision model with numbers, personas compacted out of the group logs,
-sharing modules with signal-bot-crawly, and figorch driving a dedicated local
-coding model with cargo as the oracle. It opens with the five things a change is
-not allowed to break.
+Six things a change here is not allowed to break, which is the short version of
+the plan. A helper and not an assistant: it answers when named and stays quiet
+otherwise. Inference stays local, because four cores and no GPU is what the voice
+and the length limits are tuned around. One-to-one messages do not reach the
+disk. Nothing the bot writes down is in the clear. Nothing identifying leaves in
+telemetry, enforced by static label values rather than by care. And one
+personality, assembled once at startup, since a prompt that moves per message is
+the most expensive thing a feature can do on this hardware.
+
+What is actually next is measurement rather than code: the vision pairing
+question settled with a real photo, what a character card costs per message, and
+whether a 200-token persona in every reply is affordable. The per-request
+`N prompt + M completion tok` line answers the middle one from a single message.
 
 The seam for iteration 2 is still open: `llm.rs` is the only file that knows where
 inference happens, and it takes a URL. Pointing the phone's front model at a local

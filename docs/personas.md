@@ -75,8 +75,11 @@ and was deliberately made less so.
   as a one-to-one message. The group sees that something was built and nothing of
   what it says. If that private message cannot be delivered, the text is not
   printed in the room as a fallback. There is no way to look at somebody else's.
-- **Announced before the first one.** The first `/persona refresh` in a room
-  prints the notice and builds nothing. The second builds.
+- **The terms are printed on request, not as a gate.** `/persona terms` says what
+  is kept, for how long, with what scope, and how to get out. Telling a room is
+  deliberately the operator's job here and not something the bot does on its own:
+  a bot that posts unprompted into every group it is in, because a config flag
+  changed, is the wrong shape. `/persona refresh` builds on the first call.
 - **`/forget me` is real.** It deletes every persona of that sender in every
   group, removes their messages from the log day files, and adds them to an
   exclusion list the log writer consults on every append. Not a flag on a row:

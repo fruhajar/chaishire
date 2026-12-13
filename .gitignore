@@ -3,3 +3,4 @@ chaishire.toml
 *.sock
 __pycache__/
 *.pyc
+docs/roadmap.md
