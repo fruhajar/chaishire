@@ -110,6 +110,9 @@ fn fake_signal_closing(
             let result = if method == "listAccounts" {
                 r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
                     .to_string()
+            } else if method == "getAvatar" {
+                // The PNG magic, base64, which is all the sniffing needs.
+                r#"{"data":"iVBORw0KGgo="}"#.to_string()
             } else {
                 r#"{"timestamp":1700000000999}"#.to_string()
             };
@@ -1351,4 +1354,82 @@ fn a_card_sent_to_note_to_self_installs() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(log_dir("install"));
+}
+
+/// Its own picture, described by the vision model rather than guessed at.
+#[test]
+fn it_can_look_at_its_own_profile_picture() {
+    // The vision server speaks the same API as the chat one, so the chat fake
+    // stands in for it.
+    let (vision_url, looked, _vision) = fake_llm("A lilac cat, grinning, on a dark background.");
+    let (llm_url, asked, _llm) = fake_llm("the chat model must not be asked");
+    let (socket, requests, _signal) = fake_signal("avatar", self_note("/avatar", 1700000070000));
+    let extra = format!("\n[vision]\nurl = \"{vision_url}\"\nmodel = \"fake-vlm\"");
+    let cfg = config_extra("avatar", &socket, &llm_url, &extra);
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let seen = looked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the vision model was never shown anything");
+    let content = seen["messages"][0]["content"].clone();
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.contains("your own profile picture"), "{text}");
+    let url = content[1]["image_url"]["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("data:image/png;base64,iVBORw0KGgo"),
+        "{url}"
+    );
+
+    let mut reply = String::new();
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            reply = req["params"]["message"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert_eq!(reply, "A lilac cat, grinning, on a dark background.");
+    assert!(
+        asked
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "looking at a picture is not a job for the chat model"
+    );
+    let _ = std::fs::remove_dir_all(log_dir("avatar"));
+}
+
+/// And post it, which is a file on the wire rather than a sentence.
+#[test]
+fn it_can_post_its_own_profile_picture() {
+    let (llm_url, _asked, _llm) = fake_llm("never asked");
+    let (socket, requests, _signal) =
+        fake_signal("avatarpost", self_note("/avatar show", 1700000071000));
+    // signal-cli reads attachments from its own directory, so the bot writes
+    // there; in a test that is wherever the log already is.
+    let extra = format!(
+        "\n[vision]\nattachments_dir = \"{}\"",
+        log_dir("avatarpost").display()
+    );
+    let cfg = config_extra("avatarpost", &socket, &llm_url, &extra);
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+
+    let mut sent = None;
+    while let Ok(req) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
+        if req["method"] == "send" {
+            sent = Some(req["params"].clone());
+            break;
+        }
+    }
+    let sent = sent.expect("nothing was sent");
+    let path = sent["attachments"][0].as_str().expect("no attachment");
+    assert!(path.ends_with(".png"), "{path}");
+    assert!(
+        !std::path::Path::new(path).exists(),
+        "the file should be gone once it has been sent"
+    );
+    assert_eq!(sent["message"], "", "the picture is the message");
+    let _ = std::fs::remove_dir_all(log_dir("avatarpost"));
 }

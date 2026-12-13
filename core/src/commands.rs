@@ -81,6 +81,12 @@ pub const COMMANDS: &[Spec] = &[
         hidden: false,
     },
     Spec {
+        name: "avatar",
+        args: "[show|me|@someone]",
+        help: "describe a profile picture, mine by default; show posts mine here",
+        hidden: false,
+    },
+    Spec {
         name: "persona",
         args: "[refresh|correct <what is wrong>]",
         help: "what I have gathered about you in this group",
@@ -130,6 +136,7 @@ pub fn split(text: &str) -> Option<(String, String)> {
         "shut" | "hush" | "quiet" => "shut",
         "pun" | "puns" | "wordplay" => "pun",
         "persona" | "profile" => "persona",
+        "avatar" | "picture" | "pfp" => "avatar",
         "character" | "card" => "character",
         "forget" => "forget",
         other => return Some((other.to_string(), tail.to_string())),
@@ -340,6 +347,17 @@ pub fn summary_prompt(label: &str, transcript: &str) -> String {
          discussed, in at most six short sentences of plain text. No markdown, no bullet points. \
          Say who said what where it matters. Use only what is in the transcript: if something is \
          unclear, leave it out rather than guessing.\n---\n{transcript}\n---"
+    )
+}
+
+/// What a profile picture shows. `whose` is a name rather than an identifier,
+/// and "your own" when the bot is looking at itself, because a model told to
+/// describe "a picture of +420..." starts answering about phone numbers.
+pub fn avatar_prompt(whose: &str) -> String {
+    format!(
+        "This is {whose} profile picture on Signal. Say what is in it in at most three short \
+         sentences of plain text: who or what is shown, the setting, the colours, anything \
+         written in it. Describe only what is visible. No markdown."
     )
 }
 

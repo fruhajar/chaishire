@@ -760,6 +760,12 @@ impl<'a> Bot<'a> {
         }
     }
 
+    /// Whether one mention is this account.
+    fn mentions_one(&self, m: &str) -> bool {
+        m == self.cfg.signal.account
+            || (!self.uuid.is_empty() && m.eq_ignore_ascii_case(&self.uuid))
+    }
+
     fn mentions_us(&self, inc: &Incoming) -> bool {
         let account = &self.cfg.signal.account;
         inc.mentions
@@ -846,6 +852,11 @@ impl<'a> Bot<'a> {
             let reply = self.dispatch(inc, &name, &args);
             self.metrics
                 .incr("chai_replies_total", &[("path", "command")]);
+            // A command that already answered, by sending a picture of its own:
+            // an empty string here must not go out as an empty message.
+            if reply.is_empty() {
+                return Ok(());
+            }
             if self.cfg.signal.typing_indicator {
                 Api {
                     rpc: &mut self.rpc.lock().expect("rpc lock"),
@@ -976,6 +987,8 @@ impl<'a> Bot<'a> {
                 ),
             },
 
+            "avatar" => self.avatar_cmd(inc, args),
+
             "persona" => self.persona_cmd(inc, args),
 
             "forget" => self.forget_cmd(inc, args),
@@ -1067,6 +1080,115 @@ impl<'a> Bot<'a> {
             }
 
             other => commands::unknown(other),
+        }
+    }
+
+    /// A profile picture: described by the vision model, or posted into the chat
+    /// when asked to show it.
+    ///
+    /// Whose it may be is the decision here. Its own, the asker's, or somebody
+    /// they @mentioned, which is itself proof that person is in the room. Never
+    /// an arbitrary identifier, because "describe this uuid's picture" is a
+    /// lookup tool and this is a cat in a group chat.
+    fn avatar_cmd(&mut self, inc: &Incoming, args: &str) -> String {
+        let want = args.trim().to_ascii_lowercase();
+        let mine = if self.uuid.is_empty() {
+            self.cfg.signal.account.clone()
+        } else {
+            self.uuid.clone()
+        };
+        if matches!(want.as_str(), "show" | "post" | "send" | "yours") {
+            return self.post_own_avatar(inc, &mine);
+        }
+
+        // A mention is the only way to name somebody else, and it also means
+        // they are here.
+        let named = inc.mentions.iter().find(|m| !self.mentions_one(m)).cloned();
+        let (who, whose) = match (named, want.as_str()) {
+            (Some(id), _) => (
+                id.clone(),
+                format!("{}'s", commands::display_name(&id, None, &self.cfg.names)),
+            ),
+            (None, "me" | "mine" | "my") => (inc.sender.clone(), "your".to_string()),
+            (None, _) => (mine, "your own".to_string()),
+        };
+
+        let bytes = {
+            let got = Api {
+                rpc: &mut self.rpc.lock().expect("rpc lock"),
+                account: self.cfg.signal.account.clone(),
+            }
+            .avatar(Some(&who), None);
+            match got {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => return "there is no picture on that profile.".to_string(),
+                Err(e) => {
+                    return format!("I cannot get that picture ({e}). Not everybody has one.");
+                }
+            }
+        };
+        let mime = sniff(&bytes);
+
+        let metrics = Arc::clone(&self.metrics);
+        let vision = Vision::new(&self.cfg.vision).with_metrics(&metrics);
+        if !vision.enabled() {
+            return "I cannot see pictures: vision.url is not set.".to_string();
+        }
+        if self.vision_model.is_none() {
+            match vision.model_id() {
+                Ok(id) => self.vision_model = Some(id),
+                Err(e) => return format!("(vision: asking what it serves: {e})"),
+            }
+        }
+        let model = self.vision_model.clone().unwrap_or_default();
+        match vision.look_with(&commands::avatar_prompt(&whose), &model, &bytes, mime) {
+            Ok(text) => text,
+            Err(e) => format!("(vision: {e})"),
+        }
+    }
+
+    /// Its own picture, into the chat. Through a file because that is how
+    /// signal-cli takes attachments, written where the daemon can read it and
+    /// deleted as soon as it has gone.
+    fn post_own_avatar(&mut self, inc: &Incoming, mine: &str) -> String {
+        let bytes = {
+            let got = Api {
+                rpc: &mut self.rpc.lock().expect("rpc lock"),
+                account: self.cfg.signal.account.clone(),
+            }
+            .avatar(Some(mine), None);
+            match got {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => return "I have no picture to show.".to_string(),
+                Err(e) => return format!("I cannot reach my own picture ({e})."),
+            }
+        };
+        let ext = if sniff(&bytes) == "image/png" {
+            "png"
+        } else {
+            "jpg"
+        };
+        let path = std::path::Path::new(&self.cfg.vision.attachments_dir)
+            .join(format!("avatar-out-{}.{ext}", std::process::id()));
+        if let Err(e) = write_private(&path, &bytes) {
+            return format!("I could not prepare it: {e}");
+        }
+        let sent = Api {
+            rpc: &mut self.rpc.lock().expect("rpc lock"),
+            account: self.cfg.signal.account.clone(),
+        }
+        .send_file(&inc.thread, "", &path.to_string_lossy());
+        let _ = std::fs::remove_file(&path);
+        match sent {
+            Ok(ts) => {
+                self.own_sent.push_back(ts);
+                while self.own_sent.len() > 64 {
+                    self.own_sent.pop_front();
+                }
+                // The picture is the reply, so dispatch has nothing to add.
+                String::new()
+            }
+            Err(e) => format!("I could not send it ({e})."),
         }
     }
 
@@ -1615,6 +1737,16 @@ impl<'a> Bot<'a> {
             self.own_sent.pop_front();
         }
         Ok(())
+    }
+}
+
+/// PNG or, as far as this is concerned, JPEG. Signal avatars are one or the
+/// other and the vision server only needs the data URL to be honest.
+fn sniff(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "image/jpeg"
     }
 }
 

@@ -380,13 +380,26 @@ impl<'a> Vision<'a> {
         mime: &str,
         hint: &str,
     ) -> Result<String, String> {
-        if !self.enabled() {
-            return Err("no vision backend: set vision.url".into());
-        }
         let mut text = self.cfg.prompt.clone();
         if !hint.trim().is_empty() {
             text.push_str("\n\nWhat came with it: ");
             text.push_str(hint.trim());
+        }
+        self.look_with(&text, model, image, mime)
+    }
+
+    /// The same, with the question in full rather than the configured prompt
+    /// plus a hint. For pictures that are not an attachment somebody sent, where
+    /// "what came with it" is the wrong frame.
+    pub fn look_with(
+        &self,
+        text: &str,
+        model: &str,
+        image: &[u8],
+        mime: &str,
+    ) -> Result<String, String> {
+        if !self.enabled() {
+            return Err("no vision backend: set vision.url".into());
         }
         let data_url = format!("data:{mime};base64,{}", crate::base64::encode(image));
         let req = json!({

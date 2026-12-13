@@ -237,6 +237,54 @@ impl Api<'_> {
         }
     }
 
+    /// A message with a file attached, by path, because that is how signal-cli
+    /// takes them. The caller writes the file somewhere the daemon can read and
+    /// deletes it afterwards: nothing here keeps it.
+    pub fn send_file(&mut self, thread: &Thread, text: &str, path: &str) -> Result<i64, String> {
+        let mut params = self.target(thread);
+        params["message"] = Value::String(text.to_string());
+        params["attachments"] = json!([path]);
+        let res = self.rpc.call("send", params)?;
+        Ok(res.get("timestamp").and_then(Value::as_i64).unwrap_or(0))
+    }
+
+    /// Somebody's profile picture, or a group's, as signal-cli has it. Comes
+    /// back base64 in `data`, or as a bare string on older daemons.
+    ///
+    /// Nothing is written to disk: the bytes go straight to the vision model.
+    /// A profile picture is the one thing about a person that Signal hands to
+    /// everyone they talk to, which is why asking for it is reasonable, and the
+    /// caller still decides whose it is allowed to be.
+    pub fn avatar(
+        &mut self,
+        profile: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let params = match (profile, group) {
+            (Some(p), _) => json!({"profile": p}),
+            (None, Some(g)) => json!({"groupId": g}),
+            (None, None) => return Err("nobody to look up".into()),
+        };
+        let res = self.rpc.call("getAvatar", params)?;
+        let data = res
+            .get("data")
+            .and_then(Value::as_str)
+            .or_else(|| res.as_str())
+            .ok_or("no picture in the reply")?;
+        crate::base64::decode(data)
+    }
+
+    /// The account's "about" line, and optionally the emoji beside it. A
+    /// deliberate command for the same reason as the name: it is what everyone
+    /// the account has messaged sees.
+    pub fn set_about(&mut self, about: &str, emoji: Option<&str>) -> Result<(), String> {
+        let mut params = json!({"about": about.trim()});
+        if let Some(e) = emoji.map(str::trim).filter(|e| !e.is_empty()) {
+            params["aboutEmoji"] = Value::String(e.to_string());
+        }
+        self.rpc.call("updateProfile", params).map(|_| ())
+    }
+
     /// The account's profile name. Only ever from a deliberate command: a card
     /// does not get to decide who owns the number, and this is also the way
     /// back from one that did.

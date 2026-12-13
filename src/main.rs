@@ -11,6 +11,7 @@ fn main() -> ExitCode {
     let mut keygen = false;
     let mut apply = false;
     let mut set_name: Option<String> = None;
+    let mut set_about: Option<String> = None;
     let mut personas = false;
     let mut export: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -21,13 +22,14 @@ fn main() -> ExitCode {
             "--keygen" => keygen = true,
             "--apply-character" => apply = true,
             "--set-name" => set_name = args.next(),
+            "--set-about" => set_about = args.next(),
             "--personas" => personas = true,
             "--export-cards" => export = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!(
                     "chaishire [--config PATH] [--once] [--check] [--keygen] \
-                     [--apply-character] [--set-name NAME] [--personas] \
-                     [--export-cards DIR]"
+                     [--apply-character] [--set-name NAME] [--set-about TEXT] \
+                     [--personas] [--export-cards DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -41,6 +43,16 @@ fn main() -> ExitCode {
 
     if keygen {
         return match make_key(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[chai] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(about) = set_about {
+        return match describe_self(&path, &about) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[chai] {e}");
@@ -358,6 +370,21 @@ fn export_cards(path: &std::path::Path, dir: &std::path::Path) -> Result<(), Str
         "[chai] exported {done} card(s) in the clear into {}",
         dir.display()
     );
+    Ok(())
+}
+
+/// The account's "about" line, the one under the name in a Signal profile.
+/// Through the daemon for the same reason as the name, and a separate command
+/// because it is what everyone the account has messaged sees.
+fn describe_self(path: &std::path::Path, about: &str) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
+    let mut rpc = connect_waiting(&cfg.signal.socket)?;
+    signal::Api {
+        rpc: &mut rpc,
+        account: cfg.signal.account.clone(),
+    }
+    .set_about(about, None)?;
+    println!("[chai] profile about set to {about:?}");
     Ok(())
 }
 

@@ -73,6 +73,7 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/stay [minutes]` | nothing | answer this thread without being named, for a bounded while |
 | `/shut` | nothing | stop staying |
 | `/reset` | nothing | forgets the thread's context, leaves the log alone |
+| `/avatar [show\|me\|@someone]` | vision | describes a profile picture, its own by default; `show` posts its own into the chat |
 | `/status` | nothing | backend, context, log days, search |
 
 Three commands are deliberately not in `/usage`. `/character` is owner-only.
@@ -266,6 +267,23 @@ One honest caveat about group logging: Signal does not give a new member the
 conversation from before they joined, but this log does, so somebody added to a
 group today can `/summarize 2d` and read yesterday. `retention_days` is the only
 bound on that. Lower it, or keep the bot out of groups where that matters.
+
+### Profile pictures
+
+Signal hands the bot's account every profile picture of everyone it talks to,
+which is why `/avatar` is reasonable and why what it will look at is narrow: its
+own, the asker's with `/avatar me`, or somebody they `@mention`, which is itself
+proof that person is in the room. Never a bare identifier, because "describe this
+uuid's picture" is a lookup tool and this is a cat in a group chat. The bytes go
+from signal-cli straight to the vision model without touching disk.
+
+`/avatar show` posts its own picture into the chat instead of describing it. That
+one does use a file, because signal-cli takes attachments by path, written where
+the daemon can read it and deleted as soon as it has gone.
+
+Setting the account's own profile is deliberate and separate, never a side effect
+of a card or a message: `chaishire --apply-character` takes the picture from the
+card art, `--set-name NAME` the name, and `--set-about TEXT` the line underneath.
 
 ### Encryption at rest
 
