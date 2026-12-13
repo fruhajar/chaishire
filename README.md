@@ -156,7 +156,11 @@ when the message is a gesture rather than a question.
 `[[llm.examples]]` is the part that actually lands, and it has one trap: the
 model cannot tell an example from a real earlier turn. An example that mentions
 a bridge will get answered about that bridge later, to a message about something
-else. Demonstrate the shape, never a subject. A model this small copies a
+else, which is not hypothetical: a tram and a bridge in the examples put trams
+and bridges in unrelated replies until they were taken out, and two unrelated
+models did it identically. Demonstrate the shape, never a subject. A character
+card with any `mes_example` replaces this list entirely, so the same rule
+applies there and that is the copy that matters. A model this small copies a
 register it has been shown far more reliably than one it has been told about, so
 two or three demonstrations of the shape you want (a one-line answer to
 affection, a direct answer to a real question, a flat admission of not knowing)

@@ -165,9 +165,9 @@ Dinah's paid fields went from 194 to 270 doing this. The trade is worth it,
 because 194 tokens recited into every reply is worse than 270 that mostly sit
 quiet.
 
-## Four traps a small model walks into
+## Five traps a small model walks into
 
-All four came out of live messages, not out of a test.
+All five came out of live messages, not out of a test.
 
 **Write the card the way you want the replies written.** A model copies the
 register of the text that describes it, so a card full of long clauses and
@@ -203,6 +203,17 @@ character, the model is handed two descriptions of the same one, and a 2B starts
 reciting its own appearance at people unprompted. A card that carries the whole
 character should leave `{{original}}` out; a card that carries only a voice, over
 a configured prompt that holds the rules, should keep it.
+
+**The examples must not be about anything.** `mes_example` goes into the prompt
+as real user and assistant turns, sitting immediately before the conversation,
+and a small model cannot tell a demonstration from something said five minutes
+ago. An example about a tram and an example about a bridge produced replies
+about trams and bridges for days, to messages about neither, and two completely
+different models produced the same ones, which is how the examples were finally
+identified as the source rather than the weights. Demonstrate the shape and
+never the subject: being asked who you are, being thanked, being asked to check
+something, being asked something you do not know. A card's examples replace
+`[llm] examples` entirely when it has any, so this is the only set that matters.
 
 **Write the card in the second person, including the lorebook.** Cards are
 conventionally third person, `{{char}} is a cat who...`, and a large model knows

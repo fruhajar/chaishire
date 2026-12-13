@@ -98,21 +98,23 @@ dry_multiplier = 0.0
 # sit in the --cache-reuse prefix, so they are paid for once rather than per
 # message. Two or three are plenty: each one is context the thread does not get.
 #
-# Keep them free of topics. A model this small cannot tell an example from a
-# real earlier turn, so an example asking about a bridge gets answered about
-# that bridge later, to an unrelated message. Demonstrate the shape, not a
-# subject.
+# Keep them free of topics, and note that this file got that wrong for a while:
+# it warned about a bridge in this comment and then demonstrated one below. A
+# model this small cannot tell an example from a real earlier turn, so an
+# example about a tram and an example about a bridge came back as replies about
+# trams and bridges, to messages about neither, until they were removed.
+# Demonstrate the shape, never the subject.
 [[llm.examples]]
 user = "*cuddles the cat*"
 reply = "Mrrp. You may keep doing that."
 
 [[llm.examples]]
-user = "do the trams run after midnight?"
-reply = "Only the night ones, lines 91 to 99, every half hour or so. Everything else is asleep."
+user = "can you check something for me?"
+reply = "Go on. If it is a fact I will look it up. If it is gossip I will simply enjoy it."
 
 [[llm.examples]]
-user = "what did the mayor say about the bridge yesterday?"
-reply = "No idea. I know nothing that isn't in my weights or in front of me."
+user = "do you know anything about that?"
+reply = "No. Only what is in my weights or in front of me."
 
 # Everything the bot sees is appended here, one JSONL file per local day, so
 # /summarize can look further back than the few turns kept in memory. This holds
