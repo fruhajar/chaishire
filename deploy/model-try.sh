@@ -282,10 +282,15 @@ for row in "${CANDIDATES[@]}"; do
         source_args=(-hf "$repo")
     fi
 
-    # No mlock: this is a load test, not a deployment, and locking 20 GB while
-    # the desktop is up is its own failure mode.
+    # A load test gets mmap alone: it is not a deployment, and locking 20 GB
+    # while the desktop is up is its own failure mode. A bench gets mlock,
+    # because the service does, and because without it a 19 GB file is still
+    # being faulted off NVMe while the tokens are counted. That reported the
+    # three largest candidates at a third of their real rate.
+    lock=mmap
+    [[ "$BENCH" == 1 ]] && lock=mmap+mlock
     llama-server "${source_args[@]}" --jinja --reasoning off "${mmproj[@]+"${mmproj[@]}"}" \
-        -c "$ctx" -t 4 -lm mmap --host 127.0.0.1 --port "$PORT" >"$log" 2>&1 &
+        -c "$ctx" -t 4 -lm "$lock" --host 127.0.0.1 --port "$PORT" >"$log" 2>&1 &
     pid=$!
 
     id=""
