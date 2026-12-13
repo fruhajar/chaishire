@@ -2,21 +2,13 @@
 # Fetch candidate models and prove each one loads, one at a time, outside
 # systemd.
 #
-# Why this exists: the service runs llama-server with Restart=always, so a model
-# that downloads 20 GB and then exits because the build does not know its
-# architecture looks exactly like a model that is still downloading, forever. In
-# the foreground, with the port polled and the process watched, the difference
-# takes one line to see.
-#
-# Everything lands in llama.cpp's own cache, so a model that passes here starts
-# instantly under `setup.sh model` afterwards.
-#
-#   ./deploy/model-try.sh --list               # the candidates, and what is cached
+#   ./deploy/model-try.sh --list               # every candidate, and what is cached
 #   ./deploy/model-try.sh --probe              # which repos exist, no download
 #   ./deploy/model-try.sh --files REPO         # the GGUF file names and sizes in a repo
 #   ./deploy/model-try.sh --add /path/to.gguf  # a file you fetched yourself
-#   ./deploy/model-try.sh                      # fetch and load-test, smallest first
-#   ./deploy/model-try.sh --only 4b            # just the ones whose name matches
+#   ./deploy/model-try.sh                      # fetch and load-test the core set
+#   ./deploy/model-try.sh --all                # every candidate, which is a lot of GB
+#   ./deploy/model-try.sh --only lfm           # just the ones whose name matches
 #   ./deploy/model-try.sh --add someone/Their-GGUF:Q4_K_M
 #   ./deploy/model-try.sh --bench              # also measure tok/s on what loads
 #
@@ -25,6 +17,15 @@
 #
 #   systemd-inhibit --what=idle:sleep --why='fetching models' \
 #       ./deploy/model-try.sh --bench 2>&1 | tee ~/model-try.log
+#
+# Why this exists: the service runs llama-server with Restart=always, so a model
+# that downloads 20 GB and then exits because the build does not know its
+# architecture looks exactly like a model that is still downloading, forever. In
+# the foreground, with the port polled and the process watched, the difference
+# takes one line to see.
+#
+# Everything lands in llama.cpp's own cache, so a model that passes here starts
+# instantly under `setup.sh model` afterwards.
 #
 # It writes target/model-try/summary.txt as it goes, so the morning only needs
 # that one file. The bot does not answer while it runs: the backend it talks to
@@ -37,21 +38,72 @@ TIMEOUT=3600          # a 20 GB pull on a home line is an hour, not a minute
 CTX=512               # the load test does not need a real context
 BENCH=0
 KEEP_RUNNING=0
+ALL=0
 ONLY=""
 EXTRA=()
 
-# name|repo:quant|approx GB|kind|note
-# Kind matters: a vision model has to load its projector, so --no-mmproj would
-# hide the only interesting failure.
+# name|repo:quant|approx GB|kind|active params|set|note
+#
+# Sorted into the list by what decides speed on this laptop, which is active
+# parameters, not total ones and not the file size. Four cores with no usable
+# GPU put dense models over about 4B into one or two tokens a second, so the way
+# to a bigger model here is a mixture of experts with a small active count: a
+# 1.5B-active 8B model decodes like a 1.5B and answers like an 8B.
+#
+# File size only has to clear 31 GB of RAM, which is a separate and much looser
+# limit. The two together are why Qwen was the whole list before: it was the
+# first family we tried, not the only one that fits.
+#
+# set: core is tonight's run, extra needs --all or --only. Kind matters because
+# a vision model has to load its projector, so --no-mmproj would hide the only
+# interesting failure.
 CANDIDATES=(
-    "qwen3.5-2b-q4|mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF:Q4_K_M|1.5|text|the one that has been working"
-    "qwen3.5-2b-q8|mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF:Q8_0|2.2|text|same weights, less quantisation damage"
-    "qwen3.5-4b-q4|mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF:Q4_K_M|2.7|text|twice the parameters, same architecture"
-    "qwen3.5-4b-q8|mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF:Q8_0|4.3|text|the one to beat, probably"
-    "qwen3.5-35b-a3b|mradermacher/Huihui-Qwen3.5-35B-A3B-abliterated-GGUF:Q4_K_M|20|text|3B active, a generation this build runs"
-    "qwen3.6-35b-a3b|mradermacher/Huihui-Qwen3.6-35B-A3B-abliterated-GGUF:Q4_K_M|20|text|newer, and the one that got stuck"
-    "qwen3vl-4b-uncensored|mradermacher/Qwen3-VL-4B-Instruct-Uncensored-abliterated-GGUF:Q4_K_M|2.8|vision|abliterated projector and all"
+    # The baseline to beat, and the one that has been answering.
+    "qwen3.5-4b-q8|mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF:Q8_0|4.3|text|4B|core|the one to beat"
+    "qwen3.5-2b-q4|mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF:Q4_K_M|1.5|text|2B|extra|where this started"
+    "qwen3.5-2b-q8|mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF:Q8_0|2.2|text|2B|extra|same weights, less quantisation damage"
+    "qwen3.5-4b-q4|mradermacher/Huihui-Qwen3.5-4B-abliterated-GGUF:Q4_K_M|2.7|text|4B|extra|twice the parameters, same architecture"
+
+    # Small active count, big model. The interesting direction.
+    "lfm2.5-8b-a1b-q4|mradermacher/Huihui-LFM2.5-8B-A1B-abliterated-GGUF:Q4_K_M|5.2|text|1.5B|core|8B of knowledge at 1.5B of decode; needs a build that knows lfm2moe"
+    "lfm2.5-8b-a1b-q8|mradermacher/Huihui-LFM2.5-8B-A1B-abliterated-GGUF:Q8_0|9.0|text|1.5B|extra|cheap to run at Q8, so worth seeing what Q4 costs"
+    "granite4-tiny-q4|mradermacher/Huihui-granite-4.0-h-tiny-abliterated-GGUF:Q4_K_M|4.2|text|1B|core|7B total, 1B active, hybrid mamba (granitemoehybrid)"
+    "ling-mini-2-q4|mradermacher/Huihui-Ling-mini-2.0-abliterated-GGUF:Q4_K_M|9.9|text|1.4B|core|16B total, 1.4B active (bailingmoe2)"
+    "gpt-oss-20b-heretic|mradermacher/gpt-oss-20b-heretic-GGUF:MXFP4_MOE|12.1|text|3.6B|core|21B total; MXFP4 is how it was trained, so this quant is the real weights"
+    "gemma4-26b-a4b-qat|huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_K|16.8|text|4B|core|quantisation-aware trained, so 4 bits costs far less than usual; can do pictures too"
+    "qwen3.6-35b-a3b|mradermacher/Huihui-Qwen3.6-35B-A3B-abliterated-GGUF:IQ4_XS|18.9|text|3B|core|the 20 GB one that has been failing to download"
+    "ornith-1.5-35b-a3b|mradermacher/Huihui-Ornith-1.5-35B-A3B-abliterated-GGUF:IQ4_XS|19.4|text|3B|extra|same shape as the Qwen A3B, different tuning, MIT"
+    "inkling-2-mini|huihui-ai/Huihui-Inkling-2-Mini-abliterated-GGUF:UD-IQ4_XS|15.7|text|~3B|extra|128 experts, 8 per token; a brand new architecture, so expect the load test to decide it"
+
+    # Other families at 4B and under, for a straight comparison against Qwen.
+    "gemma3-4b-heretic|mradermacher/gemma-3-4b-it-heretic-GGUF:Q4_K_M|2.5|text|4B|core|Heretic rather than huihui abliteration, same size class"
+    "gemma4-e4b-qat|huihui-ai/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_K|5.3|text|4B|extra|MatFormer, quantisation-aware trained, pictures included"
+    "nanbeige4.1-3b|mradermacher/Nanbeige4.1-3B-heretic-GGUF:Q4_K_M|2.4|text|3B|extra|a 3B that is not a Qwen derivative"
+    "phi4-mini-reasoning|mradermacher/Phi-4-mini-reasoning-heretic-GGUF:Q4_K_M|2.5|text|4B|extra|Microsoft lineage; reasoning tuning may fight the persona"
+    "lfm2.5-2.6b|mradermacher/LFM-2.5-2.6B-heretic-GGUF:Q4_K_M|1.7|text|2.6B|extra|the small Liquid, for the floor of what is usable"
+    "minicpm5-2b|mradermacher/Huihui-MiniCPM5-2B-abliterated-GGUF:Q4_K_M|1.6|text|2B|extra|on-device tuning, long context"
+    "neohorse-4b|mradermacher/Huihui-NeoHorse-1-4B-abliterated-GGUF:Q4_K_M|2.7|text|4B|extra|agentic tuning at 4B"
+
+    # Dense and over 4B: in RAM comfortably, probably too slow to chat with.
+    # Here because --bench is cheaper than arguing about it.
+    "granite4.1-8b|mradermacher/IBM-granite-4.1-8b-heretic-GGUF:Q4_K_M|5.1|text|8B|extra|dense 8B: expect two tokens a second, measure it anyway"
+    "gemma3-12b-heretic|mradermacher/gemma-3-12b-it-heretic-GGUF:IQ4_XS|6.6|text|12B|extra|dense 12B, the slowest thing worth measuring"
+
+    # Pictures. The vision backend is a separate unit on port 8090.
+    "qwen3vl-4b-uncensored|mradermacher/Qwen3-VL-4B-Instruct-Uncensored-abliterated-GGUF:Q4_K_M|2.8|vision|4B|core|abliterated projector and all"
+    "qwen3vl-2b-heretic|mradermacher/Qwen-3-VL-2B-Instruct-heretic-GGUF:Q4_K_M|1.1|vision|2B|extra|half the size, for when chat and vision share the cores"
+    "granite-vision-4b|mradermacher/granite-vision-4.1-4b-heretic-GGUF:Q4_K_M|2.1|vision|4B|extra|document-oriented, so a different kind of description"
+    "minicpm-v-4.6-heretic|mradermacher/MiniCPM-V-4.6-heretic-GGUF:Q4_K_M|0.5|vision|1B|extra|tiny; the projector is larger than the model"
 )
+
+# Deliberately not candidates, so the next person does not re-check them:
+#   Qwen4-35B-A3B abliterated   Q4_K_M is 36.6 GB and even IQ4_XS is 31.7 GB.
+#                               Newer than 3.6 and the same 3B active, but it
+#                               does not fit in 31 GB of RAM. Nothing to do
+#                               about that on this machine.
+#   GLM-5.3, DeepSeek-V4-Flash, Mistral-Large-4-1T-A52B abliterated
+#                               hundreds of GB, and A52B active besides.
+#   Qwen3.5-122B-A10B           10B active is four cores' worth of nothing.
 
 usage() {
     sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -62,8 +114,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --list)         LIST=1; shift ;;
         --probe)        PROBE=1; shift ;;
+        --all)          ALL=1; shift ;;
         --only)         ONLY="${2:-}"; shift 2 ;;
-        --add)          EXTRA+=("custom|${2:-}|?|text|from the command line"); shift 2 ;;
+        --add)          EXTRA+=("custom|${2:-}|?|text|?|core|from the command line"); shift 2 ;;
         --files)        FILES="${2:-}"; shift 2 ;;
         --bench)        BENCH=1; shift ;;
         --keep-running) KEEP_RUNNING=1; shift ;;
@@ -76,14 +129,24 @@ done
 
 CANDIDATES+=("${EXTRA[@]+"${EXTRA[@]}"}")
 
+# --only names what to run and overrides the set, because naming a model is
+# already saying you want it.
 wanted() {
-    [[ -z "$ONLY" ]] && return 0
-    [[ "$1" == *"$ONLY"* ]]
+    if [[ -n "$ONLY" ]]; then
+        [[ "$1" == *"$ONLY"* ]]
+        return
+    fi
+    [[ "$ALL" == 1 || "$2" == core ]]
 }
 
 # Smallest first: a quick answer on the 4B is worth more than a 20 GB download
 # finishing first, and if the disk runs out the cheap ones are already done.
 mapfile -t CANDIDATES < <(printf '%s\n' "${CANDIDATES[@]}" | sort -t'|' -k3 -g)
+
+# Where llama.cpp keeps what it fetches. Reported rather than assumed, because
+# builds disagree about it and an empty cache directory sent us chasing a
+# download that was landing somewhere else.
+CACHES=("${LLAMA_CACHE:-$HOME/.cache/llama.cpp}" "$HOME/.cache/huggingface")
 
 # llama.cpp mangles repo names into its cache file names differently between
 # builds, so this looks for the distinctive part rather than guessing the whole.
@@ -101,12 +164,16 @@ cached_mark() {
 }
 
 if [[ -n "${LIST:-}" ]]; then
-    printf '%-24s %-6s %-7s %-7s %s\n' NAME GB KIND CACHE REPO
+    printf '%-24s %-6s %-7s %-7s %-6s %-7s %s\n' NAME GB ACTIVE KIND SET CACHE REPO
+    total=0
     for row in "${CANDIDATES[@]}"; do
-        IFS='|' read -r name repo gb kind note <<<"$row"
-        printf '%-24s %-6s %-7s %-7s %s\n    %s\n' \
-            "$name" "$gb" "$kind" "$(cached_mark "$repo")" "$repo" "$note"
+        IFS='|' read -r name repo gb kind active set note <<<"$row"
+        printf '%-24s %-6s %-7s %-7s %-6s %-7s %s\n    %s\n' \
+            "$name" "$gb" "$active" "$kind" "$set" "$(cached_mark "$repo")" "$repo" "$note"
+        [[ "$set" == core ]] && total=$(awk -v t="$total" -v g="$gb" 'BEGIN{print t+g}')
     done
+    echo
+    echo "core set: $total GB if none of it is cached. --all adds the rest."
     exit 0
 fi
 
@@ -114,13 +181,19 @@ fi
 # resumes. llama.cpp's -hf is not that: on a slow link a dropped connection can
 # mean starting the 20 GB again, which is three failures in one evening.
 if [[ -n "${FILES:-}" ]]; then
-    curl -s --max-time 20 "https://huggingface.co/api/models/${FILES%%:*}" |
-        tr ',' '\n' | sed -n 's/.*"rfilename":"\([^"]*\.gguf\)".*/\1/p' | sort
+    curl -s --max-time 20 "https://huggingface.co/api/models/${FILES%%:*}?blobs=true" |
+        python3 -I -c 'import json,sys
+d = json.load(sys.stdin)
+for s in d.get("siblings", []):
+    f = s.get("rfilename", "")
+    if f.endswith(".gguf"):
+        print("%8.1f GB  %s" % ((s.get("size") or 0) / 1e9, f))' | sort -k3
     echo
     echo "Fetch one with resume, on whatever network is fast:"
     echo "  curl -L -C - -o NAME.gguf https://huggingface.co/${FILES%%:*}/resolve/main/NAME.gguf"
     echo "Then use the file directly, no download:"
     echo "  deploy/setup.sh model /path/to/NAME.gguf"
+    echo "A name like part1of2 means the rest belong beside it in one directory."
     exit 0
 fi
 
@@ -128,7 +201,7 @@ fi
 # which is how to check a name before committing a night to it.
 if [[ -n "${PROBE:-}" ]]; then
     for row in "${CANDIDATES[@]}"; do
-        IFS='|' read -r name repo gb kind note <<<"$row"
+        IFS='|' read -r name repo gb kind active set note <<<"$row"
         code=$(curl -sI -o /dev/null -w '%{http_code}' --max-time 10 \
                "https://huggingface.co/${repo%%:*}")
         case "$code" in
@@ -142,11 +215,6 @@ if [[ -n "${PROBE:-}" ]]; then
     echo "A quant inside an existing repo can still be absent; the load test is what proves it."
     exit 0
 fi
-
-# Where llama.cpp keeps what it fetches. Reported rather than assumed, because
-# builds disagree about it and an empty cache directory sent us chasing a
-# download that was landing somewhere else.
-CACHES=("${LLAMA_CACHE:-$HOME/.cache/llama.cpp}" "$HOME/.cache/huggingface")
 
 command -v llama-server >/dev/null || { echo "no llama-server in PATH" >&2; exit 1; }
 
@@ -191,11 +259,11 @@ record() {
 }
 
 for row in "${CANDIDATES[@]}"; do
-    IFS='|' read -r name repo gb kind note <<<"$row"
+    IFS='|' read -r name repo gb kind active set note <<<"$row"
     [[ -n "$name" ]] || continue
-    wanted "$name" || continue
+    wanted "$name" "$set" || continue
 
-    say "$name ($gb GB, $kind) at $(date '+%H:%M')"
+    say "$name ($gb GB, $active active, $kind) at $(date '+%H:%M')"
     echo "$repo"
     echo "$note"
     log="$LOGS/$name.log"

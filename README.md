@@ -869,11 +869,28 @@ exits on an architecture the build does not know looks exactly like one that is
 still downloading, forever.
 
 ```sh
-deploy/model-try.sh --list          # candidates, sizes, and what is already cached
+deploy/model-try.sh --list          # candidates, sizes, active params, what is cached
 deploy/model-try.sh --probe         # which repos exist, no bytes transferred
 deploy/model-try.sh --files REPO    # the GGUF file names inside one, with sizes
-deploy/model-try.sh --bench         # fetch, load, and measure what survives
+deploy/model-try.sh --bench         # fetch, load, and measure the core set
+deploy/model-try.sh --all --bench   # every candidate, which is a lot of GB
+deploy/model-try.sh --only lfm      # one family, by substring
 ```
+
+**What decides whether a model runs here is active parameters.** Four cores with
+no usable GPU put dense models over about 4B into one or two tokens a second,
+which is unusable for chat whatever the file size says. The file only has to
+clear 31 GB of RAM, and that is the looser of the two limits. So the way to a
+bigger model on this laptop is a mixture of experts with a small active count: a
+1.5B-active 8B model decodes like a 1.5B and answers like an 8B. The list is
+sorted by download size but annotated with active parameters, and it spans
+Qwen, Gemma, Granite, Liquid, Ling, Phi, MiniCPM, Nanbeige and gpt-oss, because
+Qwen was the family we happened to start with and not the only one that fits.
+
+The candidates are split into a core set, which is what a plain run fetches, and
+extras behind `--all` or `--only`. A few models are listed with their reason for
+being excluded instead, Qwen4-35B-A3B among them: it is newer than 3.6 with the
+same 3B active, but even IQ4_XS is 31.7 GB and will not fit in memory.
 
 **On a slow link, fetch it yourself.** llama.cpp's `-hf` has restarted a 20 GB
 download from zero often enough to matter, so get the file name from `--files`,
@@ -891,7 +908,7 @@ re-downloading. `model-try.sh --add /path/to.gguf` load-tests one the same way.
 ## Tests
 
 ```sh
-cargo test --workspace      # 114 tests
+cargo test --workspace      # 115 tests
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
