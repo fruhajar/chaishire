@@ -112,6 +112,38 @@ description. A 400-token description is paid on every message forever. Four
 hundred tokens of lore spread over keyed entries is paid only when somebody
 mentions the thing.
 
+## A guide, not a script
+
+The description is read as instructions for *this* reply, so a list of traits
+becomes a checklist to satisfy every time: the character arrives in every
+message and the answer arrives in none. Four moves fix that, and they are worth
+more than any amount of trimming.
+
+**Give dispositions a condition.** "You tease people" fires on every turn.
+"When somebody is being sentimental at you, you deflect with one dry line" fires
+when somebody is being sentimental. A disposition with no trigger is an
+instruction.
+
+**Say that most replies are plain.** Nothing else stops a small model from
+garnishing. One sentence in the description and one in the system prompt: most
+replies are just the answer, with none of the character showing, and the
+character is in how little is said rather than in decoration.
+
+**Show the voice, do not describe it.** `mes_example` is imitated far more
+reliably than an adjective is followed, and it sits in the cached prefix, so it
+is the cheapest part of the card per message. Make the first example a
+completely plain factual answer with no character in it at all: that is the
+common case, and it needs demonstrating more than the flourishes do.
+
+**Keep the personality field to a line.** It renders as "NAME's personality:
+..." immediately after the description, which makes it a second list in the same
+breath. One short line of register, or nothing.
+
+That costs tokens: conditional dispositions are longer than adjectives, and
+Dinah's paid fields went from 194 to 270 doing this. The trade is worth it,
+because 194 tokens recited into every reply is worse than 270 that mostly sit
+quiet.
+
 ## Four traps a small model walks into
 
 All four came out of live messages, not out of a test.
