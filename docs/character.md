@@ -112,9 +112,24 @@ description. A 400-token description is paid on every message forever. Four
 hundred tokens of lore spread over keyed entries is paid only when somebody
 mentions the thing.
 
-## Two traps a small model walks into
+## Three traps a small model walks into
 
-Both of these came out of the first live messages, not out of a test.
+All three came out of live messages, not out of a test.
+
+**Nothing quotable belongs in the paid fields.** A distinctive line in
+`description` is read by a 2B as something to say, and it will say it, in reply
+after reply. An appearance detail, a catchphrase, a signature quote: each one
+came back as recitation until it was taken out. Three rounds of this on one card
+before the pattern was obvious, so take it as a rule: the description says how
+the character behaves, in plain declarative sentences, and contains no line
+anybody would want to repeat.
+
+Where a signature line can live instead: a `character_book` entry keyed on the
+words that would make it apt, so it is in the prompt only in the conversation it
+fits; or `mes_example`, where it is shown once as something already said rather
+than offered as material. Two sentences in the system prompt help as well, and
+cost almost nothing: do not describe your own appearance unless asked, and do not
+quote yourself or reuse set phrases.
 
 **Do not let the same character be described twice.** If the card has a
 `description` and its `system_prompt` keeps `{{original}}`, then the configured
