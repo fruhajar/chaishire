@@ -231,7 +231,13 @@ cmd_character() {
         return 1
     fi
     systemctl --user restart chaishire.service
-    "$bin" --apply-character --config "$conf"
+    # The picture is cosmetic and the upload talks to Signal's servers, so a
+    # failure here must not look like the character failing to install. It is
+    # already installed by this point.
+    if ! "$bin" --apply-character --config "$conf"; then
+        echo "the character is installed; only the profile picture did not go up." >&2
+        echo "retry that alone with: $bin --apply-character --config $conf" >&2
+    fi
     "$bin" --check --config "$conf" | sed -n 's/^  character */character: /p'
 }
 
