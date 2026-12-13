@@ -49,6 +49,9 @@ else
     echo "no env file"
 fi
 
+grep -q '^CHAI_MODEL_ARGS=' "$CONF_DIR/env" 2>/dev/null ||
+    echo "CHAI_MODEL_ARGS missing: run setup.sh install, or llama-server starts with no model"
+
 section "backends"
 for port in 8080 8090 8088; do
     code="$(curl -s -m 4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/health" 2>/dev/null)"

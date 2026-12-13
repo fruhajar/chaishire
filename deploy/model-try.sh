@@ -13,6 +13,8 @@
 #
 #   ./deploy/model-try.sh --list               # the candidates, and what is cached
 #   ./deploy/model-try.sh --probe              # which repos exist, no download
+#   ./deploy/model-try.sh --files REPO         # the GGUF file names and sizes in a repo
+#   ./deploy/model-try.sh --add /path/to.gguf  # a file you fetched yourself
 #   ./deploy/model-try.sh                      # fetch and load-test, smallest first
 #   ./deploy/model-try.sh --only 4b            # just the ones whose name matches
 #   ./deploy/model-try.sh --add someone/Their-GGUF:Q4_K_M
@@ -62,6 +64,7 @@ while [[ $# -gt 0 ]]; do
         --probe)        PROBE=1; shift ;;
         --only)         ONLY="${2:-}"; shift 2 ;;
         --add)          EXTRA+=("custom|${2:-}|?|text|from the command line"); shift 2 ;;
+        --files)        FILES="${2:-}"; shift 2 ;;
         --bench)        BENCH=1; shift ;;
         --keep-running) KEEP_RUNNING=1; shift ;;
         --port)         PORT="${2:-}"; shift 2 ;;
@@ -104,6 +107,20 @@ if [[ -n "${LIST:-}" ]]; then
         printf '%-24s %-6s %-7s %-7s %s\n    %s\n' \
             "$name" "$gb" "$kind" "$(cached_mark "$repo")" "$repo" "$note"
     done
+    exit 0
+fi
+
+# The GGUF file names inside a repo, for fetching one with a downloader that
+# resumes. llama.cpp's -hf is not that: on a slow link a dropped connection can
+# mean starting the 20 GB again, which is three failures in one evening.
+if [[ -n "${FILES:-}" ]]; then
+    curl -s --max-time 20 "https://huggingface.co/api/models/${FILES%%:*}" |
+        tr ',' '\n' | sed -n 's/.*"rfilename":"\([^"]*\.gguf\)".*/\1/p' | sort
+    echo
+    echo "Fetch one with resume, on whatever network is fast:"
+    echo "  curl -L -C - -o NAME.gguf https://huggingface.co/${FILES%%:*}/resolve/main/NAME.gguf"
+    echo "Then use the file directly, no download:"
+    echo "  deploy/setup.sh model /path/to/NAME.gguf"
     exit 0
 fi
 
@@ -184,10 +201,18 @@ for row in "${CANDIDATES[@]}"; do
     log="$LOGS/$name.log"
     mmproj=(--no-mmproj)
     [[ "$kind" == "vision" ]] && mmproj=()
+    # A path is a file somebody already fetched; a name is for llama.cpp to go
+    # and get.
+    if [[ "$repo" == /* ]]; then
+        source_args=(-m "$repo")
+        [[ -f "$repo" ]] || { record "FAIL $name  no such file: $repo"; continue; }
+    else
+        source_args=(-hf "$repo")
+    fi
 
     # No mlock: this is a load test, not a deployment, and locking 20 GB while
     # the desktop is up is its own failure mode.
-    llama-server -hf "$repo" --jinja --reasoning off "${mmproj[@]+"${mmproj[@]}"}" \
+    llama-server "${source_args[@]}" --jinja --reasoning off "${mmproj[@]+"${mmproj[@]}"}" \
         -c "$CTX" -t 4 -lm mmap --host 127.0.0.1 --port "$PORT" >"$log" 2>&1 &
     pid=$!
 

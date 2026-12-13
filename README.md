@@ -860,6 +860,34 @@ not a convention: message text, sender ids and group names are never static
 strings, so none of them can reach a counter. `docs/monitoring.md` has the metric
 list, the three choices of listen address, the scrape config and the queries.
 
+## Trying models
+
+`deploy/model-try.sh` fetches candidates and proves each one loads, one at a
+time, outside systemd. That last part is the point: the service runs
+llama-server with `Restart=always`, so a model that downloads 20 GB and then
+exits on an architecture the build does not know looks exactly like one that is
+still downloading, forever.
+
+```sh
+deploy/model-try.sh --list          # candidates, sizes, and what is already cached
+deploy/model-try.sh --probe         # which repos exist, no bytes transferred
+deploy/model-try.sh --files REPO    # the GGUF file names inside one, with sizes
+deploy/model-try.sh --bench         # fetch, load, and measure what survives
+```
+
+**On a slow link, fetch it yourself.** llama.cpp's `-hf` has restarted a 20 GB
+download from zero often enough to matter, so get the file name from `--files`,
+pull it with something that resumes, and hand the path over:
+
+```sh
+curl -L -C - -o model.gguf https://huggingface.co/OWNER/REPO/resolve/main/NAME.gguf
+deploy/setup.sh model /home/chaishire/models/model.gguf
+```
+
+The unit takes `-m` for a path and `-hf` for a repo spec, decided by
+`setup.sh`, so a file fetched on a fast network elsewhere is usable without
+re-downloading. `model-try.sh --add /path/to.gguf` load-tests one the same way.
+
 ## Tests
 
 ```sh

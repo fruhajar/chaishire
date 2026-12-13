@@ -15,8 +15,13 @@ EnvironmentFile=%h/.config/chaishire/env
 # --swa-full: Qwen3.5 uses sliding-window attention, and llama.cpp refuses
 # prefix reuse without the full window. Costs KV memory, saves a re-prefill
 # of the whole thread on every message.
+# $CHAI_MODEL_ARGS rather than -hf ${CHAI_MODEL}: unbraced, so systemd splits it
+# into words, which is what lets it be either "-hf repo:QUANT" or "-m /path.gguf".
+# A file fetched by hand on a fast network is otherwise unusable here, and on a
+# slow one llama.cpp's own fetch has restarted from zero often enough to matter.
+# setup.sh writes it; `setup.sh install` after an update is what creates it.
 ExecStart=/usr/bin/env llama-server \
-    -hf ${CHAI_MODEL} \
+    $CHAI_MODEL_ARGS \
     --jinja \
     --reasoning off \
     --metrics \

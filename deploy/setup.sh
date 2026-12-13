@@ -122,6 +122,8 @@ cmd_install() {
     cat > "$CONF_DIR/env" <<EOF
 SIGNAL_ACCOUNT=$acct
 CHAI_MODEL=$model
+# What llama-server is actually passed: -hf for a repo, -m for a local file.
+CHAI_MODEL_ARGS=$(model_args "$model")
 # The SearXNG instance /news and /fact-check search, read by search-proxy.
 SEARXNG_UPSTREAM=$upstream
 # A vision-capable repo for llama-vision.service, e.g.
@@ -344,6 +346,15 @@ cmd_account() {
 
 # Rewrites one key in place rather than appending, because a second
 # KEY= line further down wins and the first one is what everything greps for.
+# A repo spec goes to llama.cpp's own fetcher; a path is a file somebody already
+# has. Both end up as the words the unit passes through.
+model_args() {
+    case "$1" in
+        /*) printf -- '-m %s' "$1" ;;
+        *)  printf -- '-hf %s' "$1" ;;
+    esac
+}
+
 set_env() {
     local key="$1" val="$2"
     if grep -q "^$key=" "$CONF_DIR/env"; then
@@ -376,7 +387,12 @@ cmd_model() {
         return 0
     fi
     [[ -f "$CONF_DIR/env" ]] || { echo "no $CONF_DIR/env, run install first" >&2; return 1; }
+    if [[ "$want" == /* && ! -f "$want" ]]; then
+        echo "no such file: $want" >&2
+        return 1
+    fi
     set_env CHAI_MODEL "$want"
+    set_env CHAI_MODEL_ARGS "$(model_args "$want")"
     systemctl --user restart llama-server.service
     wait_model 8080
 }
