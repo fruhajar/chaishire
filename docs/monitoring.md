@@ -41,7 +41,7 @@ downgrade, which is the right failure.
 | `chai_declined_total{rule}` | which accept rule is doing the declining |
 | `chai_commands_total{command}` | which commands people actually use |
 | `chai_replies_total{path}` | chat, command or picture |
-| `chai_llm_tokens_total{kind,direction}` | token usage, split prompt and completion, chat and task and vision |
+| `chai_llm_tokens_total{kind,direction}` | token usage: `prompt` sent, `cached` of those never evaluated, and `completion`. Prompt minus cached is the prefill actually paid |
 | `chai_llm_seconds_total{kind}` | time spent waiting on the model |
 | `chai_llm_tokens_per_second{kind}` | the decode rate the backend reported last |
 | `chai_llm_requests_total{kind}` | denominator for the two above |

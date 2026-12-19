@@ -234,18 +234,37 @@ static TOKENIZE_WARNED: AtomicBool = AtomicBool::new(false);
 /// reports what it actually prefilled, which is the number that explains a slow
 /// reply. `timings` is llama.cpp's own addition to the OpenAI shape, so a
 /// different backend simply leaves the rate gauge alone.
+/// One line per request. `usage.prompt_tokens` is the size of the prompt, not the
+/// work: llama-server skips the prefix it already holds, and says how much in
+/// `timings.cache_n` (reused) and `timings.prompt_n` (evaluated). Without the
+/// split, a character evaluated once per server lifetime looks like one paid for
+/// on every message.
+pub fn usage_line(kind: &str, v: &Value) -> Option<String> {
+    let p = v["usage"]["prompt_tokens"].as_u64()?;
+    let c = v["usage"]["completion_tokens"].as_u64()?;
+    let split = match (
+        v["timings"]["cache_n"].as_u64(),
+        v["timings"]["prompt_n"].as_u64(),
+    ) {
+        (Some(hit), Some(eval)) => format!(" ({hit} cached, {eval} evaluated)"),
+        _ => String::new(),
+    };
+    let rate = v["timings"]["predicted_per_second"]
+        .as_f64()
+        .map(|tps| format!(", {tps:.1} tok/s"))
+        .unwrap_or_default();
+    Some(format!(
+        "[chai] {kind}: {p} prompt{split} + {c} completion tok{rate}"
+    ))
+}
+
 fn record(metrics: Option<&Metrics>, kind: &'static str, v: &Value, secs: f64) {
     // Printed whether or not metrics are on, because this is the only way to
     // see what a prompt costs without a scrape target, and the fixed cost of a
     // character card is exactly the question it answers.
-    if let (Some(p), Some(c)) = (
-        v["usage"]["prompt_tokens"].as_u64(),
-        v["usage"]["completion_tokens"].as_u64(),
-    ) {
-        match v["timings"]["predicted_per_second"].as_f64() {
-            Some(tps) => println!("[chai] {kind}: {p} prompt + {c} completion tok, {tps:.1} tok/s"),
-            None => println!("[chai] {kind}: {p} prompt + {c} completion tok"),
-        }
+    if let Some(line) = usage_line(kind, v) {
+        println!("{line}");
+        let c = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
         // A reply cut off at the ceiling reads exactly like a model that cannot
         // finish a sentence, which is a different problem with a different fix.
         if v["choices"][0]["finish_reason"].as_str() == Some("length") {
@@ -258,6 +277,16 @@ fn record(metrics: Option<&Metrics>, kind: &'static str, v: &Value, secs: f64) {
     let Some(m) = metrics else { return };
     m.incr("chai_llm_requests_total", &[("kind", kind)]);
     m.add("chai_llm_seconds_total", &[("kind", kind)], secs);
+    // Prompt tokens are what was sent; cached ones were never evaluated. The
+    // difference is the prefill actually paid, and the character card is
+    // supposed to live entirely in the cached part.
+    if let Some(n) = v["timings"]["cache_n"].as_f64() {
+        m.add(
+            "chai_llm_tokens_total",
+            &[("kind", kind), ("direction", "cached")],
+            n,
+        );
+    }
     for (field, direction) in [
         ("prompt_tokens", "prompt"),
         ("completion_tokens", "completion"),
@@ -449,7 +478,8 @@ impl<'a> Vision<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Example, Turn, messages, strip_thinking};
+    use super::{Example, Turn, messages, strip_thinking, usage_line};
+    use serde_json::json;
 
     #[test]
     fn examples_come_before_history_as_real_turns() {
@@ -495,6 +525,25 @@ mod tests {
 
     /// The model's chat template, not llama.cpp, is what refuses a second system
     /// message, so this is pinned where it is easy to break by accident.
+    #[test]
+    fn usage_line_shows_what_the_cache_saved() {
+        let v = json!({
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 40},
+            "timings": {"cache_n": 1150, "prompt_n": 50, "predicted_per_second": 21.5}
+        });
+        assert_eq!(
+            usage_line("chat", &v).unwrap(),
+            "[chai] chat: 1200 prompt (1150 cached, 50 evaluated) + 40 completion tok, 21.5 tok/s"
+        );
+        // A backend that reports no timings gets the plain line, not a guess.
+        let bare = json!({"usage": {"prompt_tokens": 9, "completion_tokens": 3}});
+        assert_eq!(
+            usage_line("task", &bare).unwrap(),
+            "[chai] task: 9 prompt + 3 completion tok"
+        );
+        assert!(usage_line("chat", &json!({})).is_none());
+    }
+
     #[test]
     fn the_tail_rides_in_the_last_user_turn() {
         use super::messages_with;
