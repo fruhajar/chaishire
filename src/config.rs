@@ -209,9 +209,15 @@ pub struct Llm {
     /// repeat_penalty. 0 is off; 0.8 is a reasonable setting.
     #[serde(default)]
     pub dry_multiplier: f32,
-    /// User+assistant pairs kept per thread, oldest dropped first.
+    /// At most this many user+assistant pairs per thread. Past it, the history
+    /// is cut back to half in one go rather than by one turn per message, so the
+    /// server's cached copy of it stays valid between cuts.
     #[serde(default = "default_history_turns")]
     pub history_turns: usize,
+    /// The same, in tokens as the model counts them: a few long messages hit
+    /// this before eight short ones hit the turn cap. 0 is no token limit.
+    #[serde(default = "default_history_tokens")]
+    pub history_tokens: usize,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     /// Qwen3.5 and friends think by default; off is what you want for chat latency.
@@ -276,6 +282,9 @@ fn default_repeat_last_n() -> i32 {
 }
 fn default_history_turns() -> usize {
     8
+}
+fn default_history_tokens() -> usize {
+    2400
 }
 fn default_timeout() -> u64 {
     180

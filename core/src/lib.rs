@@ -16,6 +16,7 @@ pub mod config;
 pub mod consent;
 pub mod corpus;
 pub mod crypt;
+pub mod history;
 pub mod http;
 pub mod metrics;
 pub mod persona;

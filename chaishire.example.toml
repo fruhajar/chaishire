@@ -74,7 +74,12 @@ nothing beyond it."""
 task_temperature = 0.2
 
 max_tokens = 200
-history_turns = 8             # user+assistant pairs kept per thread
+# How much of a thread the model sees. Past either limit the history is cut back
+# to half at once, not by one turn per message: between cuts it only grows at the
+# end, so the server's cached copy of it stays valid and each reply pays for its
+# own new turn. The token limit is what catches a few long pasted messages.
+history_turns = 8             # user+assistant pairs, at most
+history_tokens = 2400         # as the model counts them; 0 for no limit
 timeout_secs = 180
 enable_thinking = false       # thinking traces cost 10-30s of silence on this hardware
 

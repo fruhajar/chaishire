@@ -49,6 +49,12 @@ fn fake_llm_opts(
 
             let payload = if head.starts_with("GET /v1/models") {
                 r#"{"data":[{"id":"qwen3.5-4b"}]}"#.to_string()
+            } else if head.starts_with("POST /tokenize") {
+                // One fabricated token per four bytes, which is all a history
+                // budget needs to see.
+                let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let n = req["content"].as_str().map_or(0, |c| c.len().div_ceil(4));
+                format!(r#"{{"tokens":{:?}}}"#, vec![1; n])
             } else if head.starts_with("GET /metrics") {
                 // A counter that never moves: one prime per run, then quiet.
                 "llamacpp:n_decode_total 0\n".to_string()

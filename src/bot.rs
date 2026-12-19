@@ -4,6 +4,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::corpus::{Corpus, Reply, Tag};
 use crate::crypt::{self, Key};
+use crate::history::History;
 use crate::llm::{Llm, Turn, Vision};
 use crate::metrics::Metrics;
 use crate::persona;
@@ -31,7 +32,7 @@ pub struct Bot<'a> {
     /// Shared with the reader loop in `run`. The lock is held only to write a
     /// request or read a line, never across a model call.
     rpc: Arc<Mutex<Rpc>>,
-    history: HashMap<Thread, VecDeque<Turn>>,
+    history: HashMap<Thread, History>,
     /// Timestamps of our own sends, so their sync transcripts are not answered.
     own_sent: VecDeque<i64>,
     /// None when logging is off or the directory could not be opened; /summarize
@@ -955,7 +956,7 @@ impl<'a> Bot<'a> {
         let turns: Vec<Turn> = self
             .history
             .get(&inc.thread)
-            .map(|h| h.iter().cloned().collect())
+            .map(|h| h.turns().cloned().collect())
             .unwrap_or_default();
         let started = std::time::Instant::now();
         let metrics = Arc::clone(&self.metrics);
@@ -1116,7 +1117,7 @@ impl<'a> Bot<'a> {
             }
 
             "status" => {
-                let turns = self.history.get(&inc.thread).map_or(0, VecDeque::len);
+                let turns = self.history.get(&inc.thread).map_or(0, History::len);
                 let log = match &self.store {
                     Some(s) => format!(
                         "{} day(s), {} day retention, {}",
@@ -1765,17 +1766,41 @@ impl<'a> Bot<'a> {
     }
 
     fn remember(&mut self, thread: &Thread, prompt: &str, reply: &str) {
+        use crate::persona::Counter;
+        // Counted once, when the turn arrives, by the server that will read it;
+        // /tokenize is a loopback call measured in milliseconds.
+        let llm = Llm::new(&self.cfg.llm);
+        let size = |text: &str| {
+            llm.count(text)
+                .or_else(|_| persona::Chars.count(text))
+                .unwrap_or(0)
+        };
+        let (asked, answered) = (size(prompt), size(reply));
+        let (turns, tokens) = (self.cfg.llm.history_turns * 2, self.cfg.llm.history_tokens);
         let h = self.history.entry(thread.clone()).or_default();
-        h.push_back(Turn {
-            role: "user",
-            content: prompt.to_string(),
-        });
-        h.push_back(Turn {
-            role: "assistant",
-            content: reply.to_string(),
-        });
-        while h.len() > self.cfg.llm.history_turns * 2 {
-            h.pop_front();
+        h.push(
+            Turn {
+                role: "user",
+                content: prompt.to_string(),
+            },
+            asked,
+        );
+        h.push(
+            Turn {
+                role: "assistant",
+                content: reply.to_string(),
+            },
+            answered,
+        );
+        let cut = h.trim(turns, tokens);
+        if cut > 0 {
+            println!(
+                "[chai] {thread:?}: history cut by {cut} turns to {} ({} tok); the next reply \
+                 reads it once and the ones after hit the cache",
+                h.len(),
+                h.tokens()
+            );
+            self.metrics.incr("chai_history_cuts_total", &[]);
         }
     }
 
