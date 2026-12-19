@@ -77,6 +77,11 @@ def lint(card: dict) -> list[str]:
             out.append(f"{field}: has a quotation; a quotable line in a paid field gets recited")
         if re.search(r"\{\{char\}\}\s+(is|has|was)\b", text):
             out.append(f"{field}: third person; a small model reads it as somebody else")
+    phrases = ((d.get("extensions") or {}).get("chaishire") or {}).get("catchphrases") or []
+    sent_always = " ".join(d.get(f, "") for f in PAID + ("system_prompt", "mes_example")).lower()
+    for phrase in phrases:
+        if phrase.strip().lower().rstrip(".!?") in sent_always:
+            out.append(f"catchphrase {phrase!r} is also in a field sent every message: it will be recited")
     if "{{original}}" in d.get("system_prompt", "") and d.get("description", "").strip():
         out.append("system_prompt keeps {{original}} beside a description: the character is described twice")
     for i, block in enumerate(d.get("mes_example", "").split("<START>")[1:], 1):
@@ -98,6 +103,10 @@ def show(card: dict) -> None:
         print(f"\n## {field}")
         print(d.get(field, ""))
     entries = (d.get("character_book") or {}).get("entries", [])
+    phrases = ((d.get("extensions") or {}).get("chaishire") or {}).get("catchphrases") or []
+    print(f"\n## catchphrases ({len(phrases)}), offered now and then in the live turn")
+    for p in phrases:
+        print(f"- {p}")
     print(f"\n## character_book ({len(entries)} entries)")
     for e in entries:
         print(f"- {e.get('keys')}: {e.get('content')}")

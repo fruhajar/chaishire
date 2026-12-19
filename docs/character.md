@@ -254,6 +254,32 @@ are a cat who..." removes the ambiguity, and a flat line in the system prompt
 helps too: `Whoever is writing to you is someone else, never you.` The shipped
 default prompt now carries that line.
 
+## Catchphrases, now and then
+
+A signature line in the description is recited in every reply; that is the
+first trap below, and three rounds of live messages proved it. But a character
+without its lines is flatter than it should be. So a card can carry them apart
+from everything that is sent with every message, in its own extension:
+
+```json
+"extensions": { "chaishire": { "catchphrases": ["I'm everywhere and nowhere."] } }
+```
+
+Other front ends ignore the namespace, so the card stays portable. Chaishire
+offers one in the live turn when a thread has gone `catchphrase_gap` replies
+without one, and then only with `catchphrase_chance`, taking them in turn. The
+offer is permission, not an order: *if it fits naturally, you may use this once;
+if not, leave it out.* A phrase the model uses on its own counts as a use, so
+the gap restarts either way. With the defaults (5 and 0.35) that is an offer
+about one reply in eight, and fewer uses than that, because the model declines
+the ones that do not fit.
+
+Because the offer rides in the live turn, it never touches the cached prefix.
+`deploy/card.py lint` warns when a catchphrase also appears in a field that is
+sent with every message, since there it would be recited anyway.
+`chai_catchphrase_offers_total` and `chai_catchphrase_uses_total` say how it is
+going.
+
 ## What is supported
 
 Every Tavern format in use:

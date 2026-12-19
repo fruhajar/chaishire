@@ -181,6 +181,13 @@ lore_chars = 1200
 # whoever is talking would make the system turn differ per speaker, and with it
 # every cached token after it.
 user_label = "the person you are talking to"
+# A card's catchphrases (extensions.chaishire.catchphrases) are offered in the
+# live turn now and then, never written into the system turn, where a phrase is
+# recited in every reply. After catchphrase_gap replies in a thread without one,
+# each reply has catchphrase_chance of an offer, and the model still decides
+# whether it fits. One reply in eight or so, by default.
+catchphrase_gap = 5
+catchphrase_chance = 0.35
 
 # Encryption at rest. Everything the bot writes down is sealed with this key:
 # the message log, the analysis database, every persona and every card. Without

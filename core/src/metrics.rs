@@ -86,6 +86,21 @@ const DESCS: &[Desc] = &[
         help: "Persona revisions done while the worker was idle",
     },
     Desc {
+        name: "chai_history_cuts_total",
+        kind: "counter",
+        help: "Times a thread's history was cut back to half its limits",
+    },
+    Desc {
+        name: "chai_catchphrase_offers_total",
+        kind: "counter",
+        help: "Replies that were offered one of the card's catchphrases",
+    },
+    Desc {
+        name: "chai_catchphrase_uses_total",
+        kind: "counter",
+        help: "Replies that used a catchphrase, offered or not",
+    },
+    Desc {
         name: "chai_queue_waiting",
         kind: "gauge",
         help: "Messages queued behind the one being answered",
@@ -195,7 +210,9 @@ impl Metrics {
     }
 }
 
-fn described(name: &str) -> bool {
+/// Whether a metric has its HELP and TYPE lines. Public so a test can hold
+/// every call site to it.
+pub fn described(name: &str) -> bool {
     DESCS.iter().any(|d| d.name == name)
 }
 

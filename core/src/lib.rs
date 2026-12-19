@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod base64;
 pub mod card;
+pub mod catchphrase;
 pub mod charx;
 pub mod clock;
 pub mod commands;

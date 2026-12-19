@@ -81,6 +81,13 @@ pub struct Character {
     /// wildcard and a group can never do it.
     #[serde(default)]
     pub owners: Vec<String>,
+    /// Replies in a thread, at least, between two of the card's catchphrases.
+    #[serde(default = "default_catchphrase_gap")]
+    pub catchphrase_gap: usize,
+    /// Once the gap has passed, the chance per reply that one is offered. The
+    /// model still decides whether it fits, so the real rate is lower again.
+    #[serde(default = "default_catchphrase_chance")]
+    pub catchphrase_chance: f32,
 }
 
 impl Default for Character {
@@ -90,8 +97,17 @@ impl Default for Character {
             lore_chars: default_lore_chars(),
             user_label: default_user_label(),
             owners: Vec::new(),
+            catchphrase_gap: default_catchphrase_gap(),
+            catchphrase_chance: default_catchphrase_chance(),
         }
     }
+}
+
+fn default_catchphrase_gap() -> usize {
+    5
+}
+fn default_catchphrase_chance() -> f32 {
+    0.35
 }
 
 /// Where the database key comes from, and whether running without one is

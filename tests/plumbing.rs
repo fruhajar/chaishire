@@ -1111,6 +1111,47 @@ fn a_caption_less_voice_note_is_declined_not_sent() {
     let _ = std::fs::remove_dir_all(log_dir("voice"));
 }
 
+/// A catchphrase is offered in the live turn and never written into the
+/// system turn, where it would be recited in every reply and break the cache.
+#[test]
+fn a_catchphrase_is_offered_in_the_live_turn_only() {
+    let card = std::env::temp_dir().join(format!("chai-phrase-{}.json", std::process::id()));
+    std::fs::write(
+        &card,
+        r#"{"spec":"chara_card_v2","data":{"name":"Testcat","description":"You are a test cat.",
+            "extensions":{"chaishire":{"catchphrases":["Mrrp, as ever."]}}}}"#,
+    )
+    .unwrap();
+    let notes = vec![self_note("hello there", 1700000060000)];
+    let (llm_url, asked, _llm) = fake_llm("answered");
+    let (socket, _requests, _signal) = fake_signal_closing("phrase", notes, Some(1));
+    // A gap of nothing and a certain chance, so the first reply gets the offer.
+    let extra = format!(
+        "\n[character]\ncard = \"{}\"\ncatchphrase_gap = 0\ncatchphrase_chance = 1.0\n",
+        card.display()
+    );
+    let cfg = config_extra("phrase", &socket, &llm_url, &extra);
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let _ = Bot::new(&cfg, rpc).run();
+
+    let req = asked
+        .recv_timeout(std::time::Duration::from_millis(500))
+        .expect("a reply");
+    let messages = req["messages"].as_array().unwrap();
+    let last = messages.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains("\"Mrrp, as ever.\""), "{last}");
+    assert!(last.contains("If it does not fit, leave it out"), "{last}");
+    assert!(
+        last.ends_with("hello there"),
+        "the message itself comes last: {last}"
+    );
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(!system.contains("Mrrp"), "never in the cached system turn");
+    let _ = std::fs::remove_file(&card);
+    let _ = std::fs::remove_dir_all(log_dir("phrase"));
+}
+
 /// The character goes into the server's cache before anyone speaks, through
 /// the same request shape as a reply, so the reply's prefix matches it.
 #[test]
@@ -1486,4 +1527,41 @@ fn it_can_post_its_own_profile_picture() {
     );
     assert_eq!(sent["message"], "", "the picture is the message");
     let _ = std::fs::remove_dir_all(log_dir("avatarpost"));
+}
+
+/// Every metric the source increments or sets is in the registry. An
+/// undescribed one is a debug panic in the worker thread, which hangs a test
+/// rather than failing it, and in a release build exports a series with no HELP
+/// or TYPE. Two of them shipped that way before this test existed.
+#[test]
+fn every_metric_in_the_source_is_described() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (mut missing, mut seen) = (Vec::new(), 0);
+    for dir in ["src", "core/src"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for call in [".incr(\"", ".add(\"", ".set(\""] {
+                for piece in text.split(call).skip(1) {
+                    let name = piece.split('"').next().unwrap_or("");
+                    if !name.starts_with("chai_") {
+                        continue;
+                    }
+                    seen += 1;
+                    if !chaishire::metrics::described(name) {
+                        missing.push(format!("{}: {name}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    // A scan that matched nothing would pass, so it has to have seen the real ones.
+    assert!(
+        seen > 20,
+        "only {seen} metric call sites found; the scan is broken"
+    );
+    assert!(missing.is_empty(), "undescribed metrics: {missing:?}");
 }

@@ -79,6 +79,10 @@ pub struct Character {
     pub lore: Vec<Lore>,
     /// Regex entries, which cannot be evaluated here; reported, not hidden.
     pub skipped_regex: usize,
+    /// From `extensions.chaishire.catchphrases`, offered now and then by
+    /// `catchphrase::Rhythm` rather than written into any field that is sent
+    /// with every message.
+    pub catchphrases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -256,10 +260,22 @@ pub fn from_json(json: &str) -> Result<Character, String> {
         },
         lore,
         skipped_regex,
+        catchphrases: data["extensions"]["chaishire"]["catchphrases"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|p| resolve_once(p.trim(), seed))
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
-fn fnv(text: &str) -> u64 {
+/// FNV-1a, for seeds: fast, stable across runs, and nothing security-relevant.
+pub fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
@@ -555,6 +571,12 @@ impl Character {
         self.macros(&out, user_label)
     }
 
+    /// `{{char}}`, `{{user}}` and the legacy forms, for text that does not go
+    /// through `system` or `tail`, such as a catchphrase.
+    pub fn fill(&self, text: &str, user_label: &str) -> String {
+        self.macros(text, user_label)
+    }
+
     fn macros(&self, text: &str, user_label: &str) -> String {
         let mut out = text.to_string();
         for (from, to) in [
@@ -585,6 +607,9 @@ impl Character {
             self.lore.len(),
             if self.lore.len() == 1 { "y" } else { "ies" }
         ));
+        if !self.catchphrases.is_empty() {
+            line.push_str(&format!(", {} catchphrase(s)", self.catchphrases.len()));
+        }
         if self.skipped_regex > 0 {
             line.push_str(&format!(
                 " ({} regex entr{} skipped: no regex engine here)",
@@ -897,6 +922,20 @@ mod tests {
         let tail = c.tail("nothing relevant", 1000, "you");
         assert_eq!(tail, "Always here.");
         assert!(!c.tail("a mat", 1000, "you").contains("Never"));
+    }
+
+    #[test]
+    fn catchphrases_come_from_the_cards_own_extension() {
+        let c = from_json(
+            r#"{"data":{"name":"N","extensions":{"chaishire":{"catchphrases":
+                ["Meow.", "  ", "{{reverse:olleh}}"]}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.catchphrases,
+            vec!["Meow.".to_string(), "hello".to_string()]
+        );
+        assert!(c.summary().contains("2 catchphrase(s)"));
     }
 
     #[test]

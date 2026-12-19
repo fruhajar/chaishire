@@ -1,4 +1,5 @@
 use crate::card as persona_card;
+use crate::catchphrase::{self, Rhythm};
 use crate::clock;
 use crate::commands;
 use crate::config::Config;
@@ -33,6 +34,8 @@ pub struct Bot<'a> {
     /// request or read a line, never across a model call.
     rpc: Arc<Mutex<Rpc>>,
     history: HashMap<Thread, History>,
+    /// When each thread last heard a catchphrase, and which comes next.
+    rhythm: HashMap<Thread, Rhythm>,
     /// Timestamps of our own sends, so their sync transcripts are not answered.
     own_sent: VecDeque<i64>,
     /// None when logging is off or the directory could not be opened; /summarize
@@ -173,6 +176,7 @@ impl<'a> Bot<'a> {
             cfg,
             rpc: Arc::new(Mutex::new(rpc)),
             history: HashMap::new(),
+            rhythm: HashMap::new(),
             own_sent: VecDeque::new(),
             store,
             offset_secs,
@@ -961,7 +965,7 @@ impl<'a> Bot<'a> {
         let started = std::time::Instant::now();
         let metrics = Arc::clone(&self.metrics);
         let block = self.persona_block(inc);
-        let tail = self.character_tail(prompt);
+        let tail = self.character_tail(prompt, &inc.thread);
         let result = Llm::new(&self.cfg.llm)
             .with_metrics(&metrics)
             .chat_with(&block, &tail, &turns, &said);
@@ -985,6 +989,7 @@ impl<'a> Bot<'a> {
                 // The label goes into history too, or the thread loses track of
                 // who said what two turns later.
                 self.remember(&inc.thread, &said, &reply);
+                self.heard_reply(&inc.thread, &reply);
                 self.metrics.incr("chai_replies_total", &[("path", "chat")]);
                 self.say_to(inc, &reply)
             }
@@ -1662,14 +1667,45 @@ impl<'a> Bot<'a> {
 
     /// The card's lorebook entries this message woke up, plus its post-history
     /// line. Empty without a card, which is the shipped default.
-    fn character_tail(&self, prompt: &str) -> String {
-        match &self.cfg.card {
-            Some(c) => c.tail(
-                prompt,
-                self.cfg.character.lore_chars,
-                &self.cfg.character.user_label,
-            ),
-            None => String::new(),
+    fn character_tail(&mut self, prompt: &str, thread: &Thread) -> String {
+        let Some(card) = &self.cfg.card else {
+            return String::new();
+        };
+        let ch = &self.cfg.character;
+        let mut tail = card.tail(prompt, ch.lore_chars, &ch.user_label);
+        if card.catchphrases.is_empty() {
+            return tail;
+        }
+        let rhythm = self.rhythm.entry(thread.clone()).or_insert_with(|| {
+            // Seeded per thread and per run, so two rooms do not keep step.
+            let seed = clock::now_ms() as u64 ^ persona_card::fnv(&format!("{thread:?}"));
+            Rhythm::new(seed, ch.catchphrase_gap)
+        });
+        if let Some(phrase) = rhythm.offer(
+            &card.catchphrases,
+            ch.catchphrase_gap,
+            ch.catchphrase_chance,
+        ) {
+            let line = catchphrase::hint(&card.fill(phrase, &ch.user_label));
+            tail = if tail.is_empty() {
+                line
+            } else {
+                format!("{tail}\n\n{line}")
+            };
+            self.metrics.incr("chai_catchphrase_offers_total", &[]);
+        }
+        tail
+    }
+
+    /// Counts the reply against the thread's catchphrase gap.
+    fn heard_reply(&mut self, thread: &Thread, reply: &str) {
+        let Some(card) = &self.cfg.card else {
+            return;
+        };
+        if let Some(rhythm) = self.rhythm.get_mut(thread)
+            && rhythm.heard(reply, &card.catchphrases)
+        {
+            self.metrics.incr("chai_catchphrase_uses_total", &[]);
         }
     }
 

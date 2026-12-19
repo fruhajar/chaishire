@@ -42,6 +42,8 @@ downgrade, which is the right failure.
 | `chai_commands_total{command}` | which commands people actually use |
 | `chai_replies_total{path}` | chat, command or picture |
 | `chai_llm_tokens_total{kind,direction}` | token usage: `prompt` sent, `cached` of those never evaluated, and `completion`. Prompt minus cached is the prefill actually paid |
+| `chai_history_cuts_total` | times a thread's history was cut back to half its limits; between cuts the history only grows, so the cache holds |
+| `chai_catchphrase_offers_total`, `chai_catchphrase_uses_total` | how often the card's catchphrases are offered, and how often one is actually said |
 | `chai_llm_seconds_total{kind}` | time spent waiting on the model |
 | `chai_llm_tokens_per_second{kind}` | the decode rate the backend reported last |
 | `chai_llm_requests_total{kind}` | denominator for the two above |
