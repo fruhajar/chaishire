@@ -28,6 +28,19 @@ checks that it loads, restarts the service, and runs `chaishire
 --apply-character` to set the account's profile picture from the card art. If
 the card does not load, the config is put back from the backup it took first.
 
+To make or check one, `deploy/card.py` builds a card PNG from a V2 JSON card and
+a portrait, prints what each part costs, and lints for the mechanical half of the
+traps below:
+
+```sh
+python3 deploy/card.py build mine.json portrait.png mine.card
+python3 deploy/card.py show mine.card
+python3 deploy/card.py lint mine.card
+```
+
+An installed card can be its own portrait when only the text changes: its old
+card chunk is dropped, so the new one is the only one the bot can read.
+
 A card that exists and will not parse is a startup error, not a warning: a bot
 quietly running the wrong personality is worse than one that refuses to start. A
 path that is named but has no file yet is not an error, because that is how a
@@ -165,9 +178,9 @@ Dinah's paid fields went from 194 to 270 doing this. The trade is worth it,
 because 194 tokens recited into every reply is worse than 270 that mostly sit
 quiet.
 
-## Five traps a small model walks into
+## Seven traps a small model walks into
 
-All five came out of live messages, not out of a test.
+All seven came out of live messages or a review of a live card, not out of a test.
 
 **Write the card the way you want the replies written.** A model copies the
 register of the text that describes it, so a card full of long clauses and
@@ -214,6 +227,24 @@ identified as the source rather than the weights. Demonstrate the shape and
 never the subject: being asked who you are, being thanked, being asked to check
 something, being asked something you do not know. A card's examples replace
 `[llm] examples` entirely when it has any, so this is the only set that matters.
+
+**One name.** A V3 `nickname` replaces `{{char}}` everywhere, which is what the
+spec says it should do. A card named Dinah with the nickname Cheshire therefore
+told the model "You are Cheshire" in the system turn while its own description
+said "You are a cat called Dinah": two names for one self, in the cached prefix,
+on every message. Leave `nickname` empty and let the description mention the
+other name once.
+
+**The lorebook holds attitudes, not plot, on whole-word keys.** Keys match as
+whole words or phrases, so `node` no longer fires on "nodes" or "anode". That
+helps, but a key that is an ordinary word still fires in ordinary talk: `kittens`
+brought the character's own death into a chat about cats, and in a group
+that roleplays the source game, `madness` and `sanity` are always being said, so
+the one quotable line keyed on them was recited. Keep entries to how the
+character feels about something ("you are fond of Grimm and pretend you are
+not"), not what happened in the story, and key them on names and phrases rather
+than common words. An entry that only makes sense to someone who has played the
+game will pull the model into the game.
 
 **Write the card in the second person, including the lorebook.** Cards are
 conventionally third person, `{{char}} is a cat who...`, and a large model knows

@@ -11,3 +11,8 @@ docs/roadmap.md
 docs/hardware-notes.md
 deploy/install-endeavouros.md
 deploy/laptop-os.md
+
+# Character cards and their sources. Fan content over somebody else's art and
+# text: kept beside the repo, never in it.
+cards/
+*.card

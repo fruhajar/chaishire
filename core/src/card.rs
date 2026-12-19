@@ -291,7 +291,7 @@ impl Character {
         let mut out = String::new();
         let haystack = text.to_lowercase();
         for entry in &self.lore {
-            if !entry.constant && !entry.keys.iter().any(|k| haystack.contains(k)) {
+            if !entry.constant && !entry.keys.iter().any(|k| mentions(&haystack, k)) {
                 continue;
             }
             if out.len() + entry.content.len() + 1 > budget_chars {
@@ -343,6 +343,22 @@ impl Character {
         ));
         line
     }
+}
+
+/// A lore key matches as a whole word or phrase, which is SillyTavern's default
+/// too. A substring test fired `node` on "nodes" and "anode", and `sanity` inside
+/// "insanity": an entry about a character's death landing in a chat about
+/// JavaScript. The boundary only applies on a side where the key itself starts
+/// or ends with a letter or digit, so a key like `alice,` still works.
+fn mentions(haystack: &str, key: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric();
+    let starts_word = key.chars().next().is_some_and(word);
+    let ends_word = key.chars().next_back().is_some_and(word);
+    haystack.match_indices(key).any(|(i, _)| {
+        let before = haystack[..i].chars().next_back();
+        let after = haystack[i + key.len()..].chars().next();
+        (!starts_word || !before.is_some_and(word)) && (!ends_word || !after.is_some_and(word))
+    })
 }
 
 /// Reads the card named in the config. None when none is configured, and also
@@ -511,6 +527,19 @@ mod tests {
                 .system("Base prompt.", "x")
                 .starts_with("Base prompt.\n\n")
         );
+    }
+
+    #[test]
+    fn lore_keys_match_whole_words_only() {
+        assert!(mentions("ask node about it", "node"));
+        assert!(mentions("node.", "node"));
+        assert!(!mentions("two nodes and an anode", "node"));
+        assert!(!mentions("pure insanity", "sanity"));
+        assert!(mentions("the outer one, again", "outer one"));
+        assert!(mentions("alice, come here", "alice,"));
+        assert!(!mentions("malice, surely", "alice,"));
+        assert!(mentions("what is may-may doing", "may-may"));
+        assert!(!mentions("grimmer", "grimm"));
     }
 
     #[test]
