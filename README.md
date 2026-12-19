@@ -3,9 +3,9 @@
 A Signal bot backed by a local model. The Cheshire Cat: everpresent, occasionally
 useless, grins a lot.
 
-A companion to built for the opposite end of the hardware. Crawly is the
-full assistant: a 20B behind Open WebUI with an agent loop, tools and image
-generation. Chaishire is the helper: one small model on four laptop cores,
+A companion to [signal-bot-crawly](https://github.com/hajekad/signal-bot-crawly),
+built for the opposite end of the hardware. Crawly is the full assistant: a 20B
+behind Open WebUI with an agent loop, tools and image generation. Chaishire is the helper: one small model on four laptop cores,
 answering when named and going quiet again, where the design problem is what
 still works at 11 seconds a reply. No code is shared, and the feature gap is
 mostly deliberate. [docs/from-crawly.md](docs/from-crawly.md) sets out the
@@ -13,8 +13,10 @@ division of labour, what each took from the other, and what is actually still
 missing here.
 
 Iteration 1 is one laptop doing everything. The three pieces talk over stable
-interfaces so iteration 2 (a phone-side front model, this laptop as HQ) is an
-addition rather than a rewrite:
+interfaces, so iteration 2, several small models routed per job and per request
+and perhaps a second machine, is an addition rather than a rewrite.
+[docs/iterations.md](docs/iterations.md) lists what closes iteration 1 and what
+iteration 2 will try:
 
 ```
   Signal network
@@ -981,15 +983,13 @@ telemetry, enforced by static label values rather than by care. And one
 personality, assembled once at startup, since a prompt that moves per message is
 the most expensive thing a feature can do on this hardware.
 
-What is actually next is measurement rather than code: the vision pairing
-question settled with a real photo, what a character card costs per message, and
-whether a 200-token persona in every reply is affordable. The per-request
-`N prompt + M completion tok` line answers the middle one from a single message.
-
-The seam for iteration 2 is still open: `llm.rs` is the only file that knows where
-inference happens, and it takes a URL. Pointing the phone's front model at a local
-llama-server and giving it one tool that calls this laptop's endpoint needs a
-routing decision in `bot.rs` and a second `[llm]` block. Nothing else moves.
+What is actually next is measurement rather than code. Iteration 1's remaining
+steps, each with its done-condition, are in
+[docs/iterations.md](docs/iterations.md): choose the chat model, measure the
+character's cost, finish the monitoring loop, settle vision, decide personas in
+replies, and close four small carried-over items. The same file sets out iteration
+2, which tries several minimalist models together: routing per job and per request,
+splitting a request between models, coding through figorch, and a second machine.
 
 ## Licence
 
