@@ -592,25 +592,32 @@ fn apply_character(path: &std::path::Path) -> Result<(), String> {
         .as_ref()
         .ok_or("no character card configured: set character.card")?;
     let file = cfg.character.card.trim();
-    let is_png = std::fs::File::open(file)
-        .and_then(|mut f| {
-            let mut magic = [0u8; 8];
-            std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic)
-        })
-        .map(|magic| magic == *b"\x89PNG\r\n\x1a\n")
-        .unwrap_or(false);
-    if !is_png {
+    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    // signal-cli reads the picture from a path. A PNG card is its own picture;
+    // a CHARX keeps it inside the archive, so it is written out beside the card,
+    // where signal-cli can read it and nothing else needs to.
+    let picture = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        file.to_string()
+    } else if chaishire::charx::is_zip(&bytes) {
+        let Some(icon) = chaishire::charx::icon(&bytes)? else {
+            println!("[chai] {file} is a CHARX with no icon asset, so there is nothing to set");
+            return Ok(());
+        };
+        let out = format!("{file}.icon");
+        bot::write_private(std::path::Path::new(&out), &icon)?;
+        out
+    } else {
         println!("[chai] {file} is a JSON card, so it carries no art and there is nothing to set");
         return Ok(());
-    }
+    };
 
     let mut rpc = connect_waiting(&cfg.signal.socket)?;
     signal::Api {
         rpc: &mut rpc,
         account: cfg.signal.account.clone(),
     }
-    .set_avatar(file)?;
-    println!("[chai] profile picture set from {file} ({})", card.name);
+    .set_avatar(&picture)?;
+    println!("[chai] profile picture set from {picture} ({})", card.name);
     println!("[chai] everyone this account has messaged sees it; the name is untouched");
     Ok(())
 }

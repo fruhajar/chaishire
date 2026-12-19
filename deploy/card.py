@@ -5,8 +5,10 @@
     python3 deploy/card.py show CARD.card
     python3 deploy/card.py lint CARD.json
 
-The card is a V2 card, base64 JSON in a PNG tEXt chunk with the keyword
-"chara", which is what SillyTavern writes and what chaishire reads. A portrait
+build writes a V2 card, base64 JSON in a PNG tEXt chunk with the keyword
+"chara", which is what SillyTavern writes and every reader accepts. show and
+lint read anything the bot reads: a PNG with chara or ccv3, a V3 CHARX archive,
+or plain JSON in any of the V1 to V3 shapes. A portrait
 that already carries a card has that chunk dropped, so an installed card can be
 its own portrait when only the text changes.
 
@@ -37,14 +39,27 @@ def chunks(raw: bytes):
 
 
 def read_card(path: str) -> dict:
-    if path.endswith(".json"):
-        return json.load(open(path, encoding="utf-8"))
-    for kind, data, _ in chunks(open(path, "rb").read()):
+    raw = open(path, "rb").read()
+    if raw[:4] == b"PK\x03\x04":
+        # CHARX, the V3 archive: card.json at the root.
+        import io
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            return json.loads(z.read("card.json"))
+    if raw[:8] != PNG:
+        return json.loads(raw)
+    found = None
+    for kind, data, _ in chunks(raw):
         if kind == b"tEXt":
             key, _, value = data.partition(b"\x00")
-            if key in CARD_KEYS:
+            # ccv3 wins over chara, as it does in the bot
+            if key == b"ccv3":
                 return json.loads(base64.b64decode(value))
-    raise SystemExit(f"{path}: no card chunk")
+            if key == b"chara" and found is None:
+                found = json.loads(base64.b64decode(value))
+    if found is None:
+        raise SystemExit(f"{path}: no card chunk")
+    return found
 
 
 def tokens(text: str) -> int:

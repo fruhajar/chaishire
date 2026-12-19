@@ -7,16 +7,33 @@
 //! decode, so a system turn that changes is the most expensive thing a feature
 //! can do here.
 //!
-//! What is supported of the V2/V3 spec: the fields under `data` or at the top
-//! level (V1), `ccv3` preferred over `chara` in a PNG, raw JSON files, the
-//! `{{char}}`, `{{user}}`, `{{original}}` and legacy `<BOT>`/`<USER>`/`<CHAR>`
-//! macros, `mes_example` split on `<START>`, and `character_book` entries by
-//! keyword with a character budget.
+//! Every Tavern card format in use reads here: V1 (fields at the top level,
+//! including the older Pygmalion names `char_name`, `char_persona`,
+//! `world_scenario`, `char_greeting` and `example_dialogue`), V2 (fields under
+//! `data`), and V3, as a `ccv3` chunk in a PNG, a JSON file, or a CHARX archive.
+//! A PNG with both chunks is read from `ccv3`, as the spec and SillyTavern do.
 //!
-//! What is not, deliberately: `{{random}}` and `{{pick}}` (they would make the
-//! prompt differ per message, which is the thing to avoid), secondary keys,
-//! regex entries, V3 decorators, at-depth insertion, assets and greetings.
-//! `first_mes` is read and ignored, because this bot never speaks first.
+//! Lorebook entries match by whole word unless the entry says otherwise, with
+//! secondary keys and their four selective logics, case sensitivity, `constant`,
+//! `insertion_order`, and the V3 decorators `@@activate` and `@@dont_activate`;
+//! other decorators are stripped so they never reach the model. SillyTavern's
+//! camelCase export names are accepted beside the spec's snake_case ones.
+//!
+//! V3's `{{random}}`, `{{pick}}` and `{{roll}}` are resolved once, when the card
+//! is read, from a seed taken from the character's name. Resolving them per
+//! message, as a chat front end would, makes the system turn differ every time
+//! and throws away the cached prefix; resolving them once keeps the prompt
+//! byte-stable while still honouring the card's choices, and the same card makes
+//! the same choice after a restart. `{{// comments}}`, `{{comment:}}` and
+//! `{{hidden_key:}}` are removed, `{{reverse:}}` is applied. SillyTavern's
+//! `extensions.depth_prompt` (the character's note) rides with the post-history
+//! instructions in the live turn.
+//!
+//! Not supported: regex lorebook entries, which are skipped and counted (there
+//! is no regex engine here, and a key that silently never matches is worse than
+//! one that is visibly absent), at-depth insertion beyond the live turn, entry
+//! probabilities, assets other than the icon, and greetings. `first_mes` is read
+//! and ignored, because this bot never speaks first.
 
 use crate::config::Character as CharacterCfg;
 use crate::signal::Thread;
@@ -60,22 +77,79 @@ pub struct Character {
     pub creator: String,
     pub tags: Vec<String>,
     pub lore: Vec<Lore>,
+    /// Regex entries, which cannot be evaluated here; reported, not hidden.
+    pub skipped_regex: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lore {
     pub keys: Vec<String>,
+    /// Only consulted when the entry is `selective`, as in the spec.
+    pub secondary: Vec<String>,
+    pub logic: Logic,
     pub content: String,
     /// Always included, keywords or not.
     pub constant: bool,
     /// Lower goes in first, as in the spec.
     pub order: i64,
+    pub case_sensitive: bool,
+    /// On unless the entry turns it off: a substring key fires inside other words.
+    pub whole_words: bool,
 }
 
-/// A card file: a PNG with the JSON in a text chunk, or the JSON itself.
+/// How secondary keys combine with a primary match, in SillyTavern's numbering.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Logic {
+    /// At least one secondary key too.
+    #[default]
+    AndAny,
+    /// Not every secondary key.
+    NotAll,
+    /// No secondary key at all.
+    NotAny,
+    /// Every secondary key.
+    AndAll,
+}
+
+impl Lore {
+    /// `lower` is `text` lowercased, passed in so a message is lowercased once
+    /// rather than once per entry.
+    fn fires(&self, text: &str, lower: &str) -> bool {
+        if self.constant {
+            return true;
+        }
+        let hay = if self.case_sensitive { text } else { lower };
+        let hit = |k: &String| {
+            if self.whole_words {
+                mentions(hay, k)
+            } else {
+                hay.contains(k.as_str())
+            }
+        };
+        if !self.keys.iter().any(hit) {
+            return false;
+        }
+        if self.secondary.is_empty() {
+            return true;
+        }
+        let n = self.secondary.iter().filter(|k| hit(k)).count();
+        match self.logic {
+            Logic::AndAny => n > 0,
+            Logic::NotAll => n < self.secondary.len(),
+            Logic::NotAny => n == 0,
+            Logic::AndAll => n == self.secondary.len(),
+        }
+    }
+}
+
+/// A card file: a PNG with the JSON in a text chunk, a CHARX archive, or the
+/// JSON itself.
 pub fn read(bytes: &[u8]) -> Result<Character, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return from_json(&json_from_png(bytes)?);
+    }
+    if crate::charx::is_zip(bytes) {
+        return from_json(&crate::charx::card_json(bytes)?);
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "not a character card: neither a PNG nor UTF-8 JSON".to_string())?;
@@ -121,31 +195,56 @@ pub fn from_json(json: &str) -> Result<Character, String> {
     } else {
         &root
     };
-    let field = |key: &str| -> String {
-        data.get(key)
-            .or_else(|| root.get(key))
-            .and_then(Value::as_str)
+    // The first of several names that is present and not empty: the spec's,
+    // then the older Pygmalion-era one.
+    let field = |keys: &[&str]| -> String {
+        keys.iter()
+            .filter_map(|k| {
+                data.get(*k)
+                    .or_else(|| root.get(*k))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .find(|v| !v.is_empty())
             .unwrap_or("")
-            .trim()
             .to_string()
     };
     // The nickname is what V3 says to call the character, so it wins.
-    let name = [field("nickname"), field("name")]
+    let name = [field(&["nickname"]), field(&["name", "char_name"])]
         .into_iter()
         .find(|n| !n.is_empty())
         .ok_or("the card has no character name")?;
+    let seed = fnv(&name);
+    let text = |keys: &[&str]| resolve_once(&field(keys), seed);
 
-    let mes_example = field("mes_example");
+    let mut post_history = text(&["post_history_instructions"]);
+    let note = data["extensions"]["depth_prompt"]["prompt"]
+        .as_str()
+        .map(|n| resolve_once(n.trim(), seed))
+        .unwrap_or_default();
+    if !note.is_empty() {
+        post_history = if post_history.is_empty() {
+            note
+        } else {
+            format!("{post_history}\n\n{note}")
+        };
+    }
+    let (lore, skipped_regex) = data
+        .get("character_book")
+        .map(|b| parse_book(b, seed))
+        .unwrap_or_default();
+
+    let mes_example = text(&["mes_example", "example_dialogue"]);
     Ok(Character {
         examples: split_examples(&mes_example, &name),
         name,
-        description: field("description"),
-        personality: field("personality"),
-        scenario: field("scenario"),
-        greeting: field("first_mes"),
-        system_prompt: field("system_prompt"),
-        post_history: field("post_history_instructions"),
-        creator: field("creator"),
+        description: text(&["description", "char_persona"]),
+        personality: text(&["personality"]),
+        scenario: text(&["scenario", "world_scenario"]),
+        greeting: field(&["first_mes", "char_greeting"]),
+        system_prompt: text(&["system_prompt"]),
+        post_history,
+        creator: field(&["creator"]),
         tags: match data.get("tags") {
             Some(Value::Array(items)) => items
                 .iter()
@@ -155,33 +254,129 @@ pub fn from_json(json: &str) -> Result<Character, String> {
                 .collect(),
             _ => Vec::new(),
         },
-        lore: data
-            .get("character_book")
-            .map(parse_book)
-            .unwrap_or_default(),
+        lore,
+        skipped_regex,
     })
 }
 
-fn parse_book(book: &Value) -> Vec<Lore> {
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// V3's own macros, applied once at load. `{{char}}`, `{{user}}` and
+/// `{{original}}` pass through untouched, for `macros` and `system` to fill in.
+pub fn resolve_once(text: &str, seed: u64) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut nth = 0u64;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let inner = &rest[open + 2..open + close];
+        let lower = inner.trim_start().to_lowercase();
+        let after = |prefix: &str| {
+            inner.trim_start()[prefix.len()..]
+                .trim_start_matches(':')
+                .trim()
+        };
+        if lower.starts_with("//")
+            || lower.starts_with("comment:")
+            || lower.starts_with("hidden_key:")
+        {
+            // removed outright
+        } else if lower.starts_with("reverse:") {
+            out.extend(after("reverse").chars().rev());
+        } else if lower.starts_with("random") || lower.starts_with("pick") {
+            let body = after(if lower.starts_with("pick") {
+                "pick"
+            } else {
+                "random"
+            });
+            // V3 separates with commas and escapes them as \, ; SillyTavern's
+            // older form uses ::.
+            let options: Vec<String> = if body.contains("::") {
+                body.split("::").map(|o| o.trim().to_string()).collect()
+            } else {
+                body.replace("\\,", "\u{0}")
+                    .split(',')
+                    .map(|o| o.replace('\u{0}', ",").trim().to_string())
+                    .collect()
+            };
+            if !options.is_empty() {
+                let pick = (seed.wrapping_add(nth) % options.len() as u64) as usize;
+                out.push_str(&options[pick]);
+            }
+            nth += 1;
+        } else if lower.starts_with("roll") {
+            let sides: u64 = after("roll")
+                .trim_start_matches(['d', 'D'])
+                .parse()
+                .unwrap_or(0);
+            if sides > 0 {
+                out.push_str(&(1 + seed.wrapping_add(nth) % sides).to_string());
+            }
+            nth += 1;
+        } else {
+            out.push_str(&rest[open..open + close + 2]);
+        }
+        rest = &rest[open + close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The entries that can be used, in insertion order, and how many regex entries
+/// were skipped.
+fn parse_book(book: &Value, seed: u64) -> (Vec<Lore>, usize) {
     let entries = match &book["entries"] {
         Value::Array(items) => items.clone(),
         // SillyTavern world files key entries by uid
         Value::Object(map) => map.values().cloned().collect(),
-        _ => return Vec::new(),
+        _ => return (Vec::new(), 0),
     };
-    let mut out: Vec<Lore> = entries
-        .iter()
-        .filter(|e| {
-            e["enabled"]
-                .as_bool()
-                .unwrap_or_else(|| !e["disable"].as_bool().unwrap_or(false))
-        })
-        .filter_map(|e| {
-            let content = e["content"].as_str()?.trim();
-            if content.is_empty() {
-                return None;
-            }
-            let keys = ["keys", "key"]
+    let mut skipped_regex = 0;
+    let mut out: Vec<Lore> = Vec::new();
+    for e in &entries {
+        // The spec's snake_case first, then SillyTavern's camelCase, each either
+        // on the entry or under its extensions.
+        let get = |names: &[&str]| -> Option<&Value> {
+            names.iter().find_map(|n| {
+                e.get(*n)
+                    .filter(|v| !v.is_null())
+                    .or_else(|| e["extensions"].get(*n).filter(|v| !v.is_null()))
+            })
+        };
+        let flag =
+            |names: &[&str], default: bool| get(names).and_then(Value::as_bool).unwrap_or(default);
+        let enabled = get(&["enabled"])
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| !flag(&["disable"], false));
+        if !enabled {
+            continue;
+        }
+        if flag(&["use_regex", "useRegex"], false) {
+            skipped_regex += 1;
+            continue;
+        }
+        let Some(raw) = e["content"].as_str() else {
+            continue;
+        };
+        let (decorators, content) = split_decorators(raw);
+        if decorators.iter().any(|d| d == "dont_activate") {
+            continue;
+        }
+        let content = resolve_once(&content, seed);
+        if content.is_empty() {
+            continue;
+        }
+        let case_sensitive = flag(&["case_sensitive", "caseSensitive"], false);
+        let keys_of = |names: &[&str]| -> Vec<String> {
+            names
                 .iter()
                 .filter_map(|k| e.get(*k))
                 .flat_map(|v| match v {
@@ -193,26 +388,69 @@ fn parse_book(book: &Value) -> Vec<Lore> {
                     Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
                     _ => Vec::new(),
                 })
-                .map(|k| k.trim().to_lowercase())
+                .map(|k| {
+                    let k = k.trim().to_string();
+                    if case_sensitive { k } else { k.to_lowercase() }
+                })
                 .filter(|k| !k.is_empty())
-                .collect::<Vec<_>>();
-            let constant = e["constant"].as_bool().unwrap_or(false);
-            if keys.is_empty() && !constant {
-                return None; // nothing could ever match it
-            }
-            Some(Lore {
-                keys,
-                content: content.to_string(),
-                constant,
-                order: e["insertion_order"]
-                    .as_i64()
-                    .or_else(|| e["order"].as_i64())
-                    .unwrap_or(100),
-            })
-        })
-        .collect();
+                .collect()
+        };
+        let keys = keys_of(&["keys", "key"]);
+        let constant = flag(&["constant"], false) || decorators.iter().any(|d| d == "activate");
+        if keys.is_empty() && !constant {
+            continue; // nothing could ever match it
+        }
+        let selective = flag(&["selective"], false);
+        let secondary = if selective {
+            keys_of(&["secondary_keys", "keysecondary"])
+        } else {
+            Vec::new()
+        };
+        let logic = match get(&["selectiveLogic", "selective_logic"]).and_then(Value::as_i64) {
+            Some(1) => Logic::NotAll,
+            Some(2) => Logic::NotAny,
+            Some(3) => Logic::AndAll,
+            _ => Logic::AndAny,
+        };
+        out.push(Lore {
+            keys,
+            secondary,
+            logic,
+            content,
+            constant,
+            order: get(&["insertion_order", "order"])
+                .and_then(Value::as_i64)
+                .unwrap_or(100),
+            case_sensitive,
+            whole_words: flag(&["match_whole_words", "matchWholeWords"], true),
+        });
+    }
     out.sort_by_key(|l| l.order);
-    out
+    (out, skipped_regex)
+}
+
+/// V3 decorators are lines at the top of an entry that start with `@@`. They
+/// are instructions to the front end, never text for the model.
+fn split_decorators(content: &str) -> (Vec<String>, String) {
+    let mut decorators = Vec::new();
+    let mut lines = content.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let t = line.trim();
+        if !t.starts_with("@@") {
+            break;
+        }
+        let name = t
+            .trim_start_matches('@')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        decorators.push(name.to_lowercase());
+        lines.next();
+    }
+    (
+        decorators,
+        lines.collect::<Vec<_>>().join("\n").trim().to_string(),
+    )
 }
 
 /// `<START>` blocks into user and reply pairs. A block with several exchanges
@@ -220,6 +458,12 @@ fn parse_book(book: &Value) -> Vec<Lore> {
 /// an example the model has to finish is a prompt for it to ramble.
 fn split_examples(raw: &str, name: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    // Pygmalion-era example_dialogue has no <START> at all: it is one block.
+    let raw = if raw.contains("<START>") {
+        raw.to_string()
+    } else {
+        format!("<START>\n{raw}")
+    };
     for block in raw.split("<START>").skip(1) {
         let mut user: Option<String> = None;
         let mut reply: Option<String> = None;
@@ -289,9 +533,9 @@ impl Character {
     /// examples and the history.
     pub fn tail(&self, text: &str, budget_chars: usize, user_label: &str) -> String {
         let mut out = String::new();
-        let haystack = text.to_lowercase();
+        let lower = text.to_lowercase();
         for entry in &self.lore {
-            if !entry.constant && !entry.keys.iter().any(|k| mentions(&haystack, k)) {
+            if !entry.fires(text, &lower) {
                 continue;
             }
             if out.len() + entry.content.len() + 1 > budget_chars {
@@ -341,6 +585,13 @@ impl Character {
             self.lore.len(),
             if self.lore.len() == 1 { "y" } else { "ies" }
         ));
+        if self.skipped_regex > 0 {
+            line.push_str(&format!(
+                " ({} regex entr{} skipped: no regex engine here)",
+                self.skipped_regex,
+                if self.skipped_regex == 1 { "y" } else { "ies" }
+            ));
+        }
         line
     }
 }
@@ -527,6 +778,136 @@ mod tests {
                 .system("Base prompt.", "x")
                 .starts_with("Base prompt.\n\n")
         );
+    }
+
+    #[test]
+    fn pygmalion_era_v1_cards_read() {
+        let c = from_json(
+            r#"{"char_name":"Old","char_persona":"You are old.","world_scenario":"A room.",
+                "char_greeting":"Hm.","example_dialogue":"You: hello\nOld: Hm. Hello."}"#,
+        )
+        .unwrap();
+        assert_eq!(c.name, "Old");
+        assert_eq!(c.description, "You are old.");
+        assert_eq!(c.scenario, "A room.");
+        assert_eq!(c.greeting, "Hm.");
+        // no <START> at all, so the whole thing is one block
+        assert_eq!(
+            c.examples,
+            vec![("hello".to_string(), "Hm. Hello.".to_string())]
+        );
+    }
+
+    #[test]
+    fn v3_macros_resolve_once_and_stay_put() {
+        assert_eq!(
+            resolve_once(
+                "{{// a note}}Hi {{reverse:tac}}, {{user}}.{{comment: x}}",
+                1
+            ),
+            "Hi cat, {{user}}."
+        );
+        let a = resolve_once("{{random: red, green, blue}}", 42);
+        assert!(["red", "green", "blue"].contains(&a.as_str()), "{a}");
+        assert_eq!(
+            a,
+            resolve_once("{{random: red, green, blue}}", 42),
+            "stable per card"
+        );
+        assert_eq!(resolve_once("{{pick: a\\, b, c}}", 0), "a, b");
+        assert!(["x", "y"].contains(&resolve_once("{{random::x::y}}", 3).as_str()));
+        let roll: u64 = resolve_once("{{roll: d6}}", 9).parse().unwrap();
+        assert!((1..=6).contains(&roll));
+        assert_eq!(
+            resolve_once("{{char}} and {{original}}", 5),
+            "{{char}} and {{original}}"
+        );
+        assert_eq!(
+            resolve_once("open {{ never closed", 5),
+            "open {{ never closed"
+        );
+    }
+
+    #[test]
+    fn the_characters_note_rides_with_the_post_history() {
+        let c = from_json(
+            r#"{"data":{"name":"N","post_history_instructions":"Be brief.",
+                "extensions":{"depth_prompt":{"prompt":"Stay calm.","depth":4}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.post_history, "Be brief.\n\nStay calm.");
+    }
+
+    fn book(entries: &str) -> Character {
+        from_json(&format!(
+            r#"{{"data":{{"name":"N","character_book":{{"entries":[{entries}]}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn secondary_keys_follow_their_logic() {
+        let and_any =
+            book(r#"{"keys":["grimm"],"secondary_keys":["book"],"selective":true,"content":"A."}"#);
+        assert!(
+            and_any
+                .tail("grimm wrote a book", 1000, "you")
+                .contains("A.")
+        );
+        assert!(!and_any.tail("grimm is here", 1000, "you").contains("A."));
+        let not_any = book(
+            r#"{"keys":["grimm"],"secondary_keys":["book"],"selective":true,
+                "extensions":{"selectiveLogic":2},"content":"B."}"#,
+        );
+        assert!(not_any.tail("grimm is here", 1000, "you").contains("B."));
+        assert!(
+            !not_any
+                .tail("grimm wrote a book", 1000, "you")
+                .contains("B.")
+        );
+        // not selective: the secondary keys are ignored, as the spec says
+        let plain = book(r#"{"keys":["grimm"],"secondary_keys":["book"],"content":"C."}"#);
+        assert!(plain.tail("grimm is here", 1000, "you").contains("C."));
+    }
+
+    #[test]
+    fn case_and_whole_word_flags_are_honoured() {
+        let c = book(
+            r#"{"keys":["Node"],"case_sensitive":true,"content":"Cased."},
+               {"key":["cat"],"matchWholeWords":false,"content":"Loose."}"#,
+        );
+        assert!(c.tail("ask Node", 1000, "you").contains("Cased."));
+        assert!(!c.tail("ask node", 1000, "you").contains("Cased."));
+        assert!(c.tail("a catalogue", 1000, "you").contains("Loose."));
+    }
+
+    #[test]
+    fn regex_entries_are_counted_and_decorators_never_reach_the_model() {
+        let c = book(
+            r#"{"keys":["/gr.mm/i"],"use_regex":true,"content":"Regex."},
+               {"keys":["x"],"content":"@@depth 4\n@@activate\nAlways here."},
+               {"keys":["mat"],"content":"@@dont_activate\nNever."}"#,
+        );
+        assert_eq!(c.skipped_regex, 1);
+        assert!(
+            c.summary().contains("1 regex entry skipped"),
+            "{}",
+            c.summary()
+        );
+        let tail = c.tail("nothing relevant", 1000, "you");
+        assert_eq!(tail, "Always here.");
+        assert!(!c.tail("a mat", 1000, "you").contains("Never"));
+    }
+
+    #[test]
+    fn a_charx_archive_reads_like_any_other_card() {
+        let zip =
+            crate::base64::decode(include_str!("../fixtures/charx/card.charx.b64").trim()).unwrap();
+        let c = read(&zip).unwrap();
+        assert_eq!(c.name, "Testcat");
+        assert_eq!(c.examples.len(), 1);
+        // the fixture's lore entry carries a @@depth decorator
+        assert_eq!(c.tail("on the mat", 1000, "you"), "You like mats.");
     }
 
     #[test]

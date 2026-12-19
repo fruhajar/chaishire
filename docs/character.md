@@ -256,19 +256,38 @@ default prompt now carries that line.
 
 ## What is supported
 
-Fields under `data` (V2, V3) or at the top level (V1). `ccv3` preferred over
-`chara` in a PNG, and raw JSON files. The `{{char}}`, `{{user}}`, `{{original}}`
-macros and the legacy `<BOT>`, `<USER>`, `<CHAR>`. `mes_example` split on
-`<START>`. `character_book` entries by keyword, including `constant` entries,
-`insertion_order`, and both the array and the uid-keyed object form.
+Every Tavern format in use:
 
-What is not, deliberately:
+- **V1**, fields at the top level, including the older Pygmalion names
+  (`char_name`, `char_persona`, `world_scenario`, `char_greeting`,
+  `example_dialogue`, which has no `<START>` and is read as one block).
+- **V2**, fields under `data`, as a `chara` chunk in a PNG or as JSON.
+- **V3**, as a `ccv3` chunk in a PNG (preferred over `chara` when both are
+  there), as JSON, or as a **CHARX** archive, whose `card.json` is read and whose
+  icon asset becomes the profile picture under `--apply-character`. The zip
+  reader and its deflate decoder are this repository's own, bounds-checked and
+  capped at the card size limit, because a card is a file somebody sent.
 
-- `{{random}}`, `{{pick}}`, `{{roll}}`. They would make the prompt differ per
-  message, which is the one thing this design is built to avoid.
-- Secondary keys, regex entries, V3 decorators, at-depth insertion. The prompt
-  here has three slots, not a pipeline.
-- Assets, alternate greetings, multilingual notes.
+Lorebook entries match **whole words** unless an entry sets
+`match_whole_words: false`, with `secondary_keys` under `selective` and all four
+of SillyTavern's selective logics, `case_sensitive`, `constant`,
+`insertion_order`, the array and the uid-keyed object form, and SillyTavern's
+camelCase export names. The V3 decorators `@@activate` and `@@dont_activate`
+are honoured, and every other decorator is stripped so it never reaches the
+model. SillyTavern's character note (`extensions.depth_prompt`) rides with the
+post-history instructions in the live turn.
+
+V3 macros: `{{random}}`, `{{pick}}` and `{{roll}}` are resolved **once**, when
+the card is read, from a seed taken from the character's name. A chat front end
+resolves them per message; here that would make the system turn differ every
+time and discard the cached prefix, so the card's choice is made once and kept,
+and the same card makes the same choice after a restart. `{{// comments}}`,
+`{{comment:}}` and `{{hidden_key:}}` are removed and `{{reverse:}}` is applied.
+
+Not supported: regex lorebook entries, which are skipped and counted in
+`--check` rather than silently never matching; insertion at a depth other than
+the live turn; entry probabilities; assets beyond the icon; greetings, since the
+bot never speaks first.
 
 `{{user}}` is substituted with `character.user_label`, not with whoever is
 talking, for the same cache reason. The default reads "the person you are

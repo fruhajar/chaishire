@@ -1890,7 +1890,7 @@ fn sniff(bytes: &[u8]) -> &'static str {
 
 /// 0600, through a temp file and a rename, so a half-written card can never be
 /// the one that loads at startup.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("new");
