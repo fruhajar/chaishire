@@ -12,11 +12,22 @@ use std::sync::mpsc;
 use std::thread;
 
 fn fake_llm(reply: &'static str) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    fake_llm_opts(reply, false)
+}
+
+/// `see_primes`: whether the one-token request that puts the character in the
+/// cache at startup is passed on. Most tests count replies, and the prime is
+/// not one.
+fn fake_llm_opts(
+    reply: &'static str,
+    see_primes: bool,
+) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(12) {
+        // Generous: every startup also reads /metrics and primes the cache.
+        for stream in listener.incoming().take(64) {
             let mut stream = stream.unwrap();
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
@@ -38,9 +49,14 @@ fn fake_llm(reply: &'static str) -> (String, mpsc::Receiver<Value>, thread::Join
 
             let payload = if head.starts_with("GET /v1/models") {
                 r#"{"data":[{"id":"qwen3.5-4b"}]}"#.to_string()
+            } else if head.starts_with("GET /metrics") {
+                // A counter that never moves: one prime per run, then quiet.
+                "llamacpp:n_decode_total 0\n".to_string()
             } else {
                 let req: Value = serde_json::from_slice(&body).unwrap();
-                let _ = tx.send(req);
+                if see_primes || req["max_tokens"] != 1 {
+                    let _ = tx.send(req);
+                }
                 // usage and timings are llama.cpp's own shape, and the
                 // numbers are fabricated: nothing here came off a real server.
                 format!(
@@ -1087,6 +1103,30 @@ fn a_caption_less_voice_note_is_declined_not_sent() {
         "an empty prompt must never reach the model"
     );
     let _ = std::fs::remove_dir_all(log_dir("voice"));
+}
+
+/// The character goes into the server's cache before anyone speaks, through
+/// the same request shape as a reply, so the reply's prefix matches it.
+#[test]
+fn the_character_is_primed_before_anyone_speaks() {
+    let notes = vec![self_note("hello there", 1700000050000)];
+    let (llm_url, asked, _llm) = fake_llm_opts("answered", true);
+    let (socket, _requests, _signal) = fake_signal_closing("prime", notes, Some(1));
+    let cfg = config_extra("prime", &socket, &llm_url, "");
+
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let _ = Bot::new(&cfg, rpc).run();
+
+    let wait = std::time::Duration::from_millis(500);
+    let prime = asked.recv_timeout(wait).expect("a prime at startup");
+    assert_eq!(prime["max_tokens"], 1, "the prime is one throwaway token");
+    let reply = asked.recv_timeout(wait).expect("then the reply");
+    assert_ne!(reply["max_tokens"], 1);
+    // The system turn is byte-identical, which is what makes it a cache hit.
+    assert_eq!(prime["messages"][0], reply["messages"][0]);
+    assert_eq!(prime["messages"][0]["role"], "system");
+    assert_eq!(prime["chat_template_kwargs"], reply["chat_template_kwargs"]);
+    let _ = std::fs::remove_dir_all(log_dir("prime"));
 }
 
 /// `run` must keep reading while the worker is busy, and answer everything in

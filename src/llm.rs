@@ -61,18 +61,19 @@ impl<'a> Llm<'a> {
         )
     }
 
-    /// `block` is a persona, concatenated into the system turn rather than sent
-    /// as another message: it has to sit in front of the examples to stay inside
-    /// the prefix llama.cpp caches, and the prefix then belongs to one speaker
-    /// rather than to the thread.
+    /// `block` is a persona. It travels with the live message, after the
+    /// history, for the reason `chat_with` gives.
     pub fn chat_as(&self, block: &str, history: &[Turn], user: &str) -> Result<String, String> {
         self.chat_with(block, "", history, user)
     }
 
-    /// `persona` goes into the system turn, where it is stable per speaker.
-    /// `tail` goes after the conversation, immediately before the live message,
-    /// because it is the only thing here that changes from message to message:
-    /// put it at the front and every cached token after it is thrown away.
+    /// The system turn and the examples are the same bytes for every message
+    /// in every thread, so llama-server evaluates them once and reuses them from
+    /// its cache. Anything that varies goes after the history, in the live turn:
+    /// the lorebook varies per message and a persona per speaker. A persona in
+    /// the system turn used to make the cache belong to one speaker, so every
+    /// change of speaker in a group re-evaluated the examples and the whole
+    /// history behind it.
     pub fn chat_with(
         &self,
         persona: &str,
@@ -80,20 +81,45 @@ impl<'a> Llm<'a> {
         history: &[Turn],
         user: &str,
     ) -> Result<String, String> {
-        let system = if persona.trim().is_empty() {
-            self.cfg.system.clone()
-        } else {
-            format!("{}\n\n{}", self.cfg.system, persona.trim())
-        };
         self.complete_tail(
-            &system,
+            &self.cfg.system,
             &self.cfg.examples,
             history,
             user,
-            tail,
+            &context(persona, tail),
             None,
             "chat",
         )
+    }
+
+    /// Evaluates the system turn and the examples once, so the first person to
+    /// speak after the server starts does not wait for them. One token, thrown
+    /// away; the point is the cache it leaves behind.
+    pub fn prime(&self) -> Result<(), String> {
+        let messages = messages_with(&self.cfg.system, &self.cfg.examples, &[], "Hello.", "");
+        let req = self.request(messages, None, 1);
+        let began = Instant::now();
+        let body = post_json(
+            &format!("{}/v1/chat/completions", self.cfg.url),
+            &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+            Duration::from_secs(self.cfg.timeout_secs),
+        )?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
+        record(self.metrics, "prime", &v, began.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// llama-server's own decode counter, which starts from zero with the
+    /// process: a reading lower than the last one means it restarted, and its
+    /// cache with it. Err when the server cannot be reached; Ok(None) when it
+    /// answers but exports no counter (started without --metrics, or not
+    /// llama.cpp at all).
+    pub fn server_decodes(&self) -> Result<Option<u64>, String> {
+        match crate::http::get(&format!("{}/metrics", self.cfg.url), Duration::from_secs(5)) {
+            Ok(text) => Ok(decode_counter(&text)),
+            Err(e) if e.starts_with("connect ") => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Exact prompt sizes come from the server that will prefill them.
@@ -126,23 +152,13 @@ impl<'a> Llm<'a> {
         self.complete_tail(system, examples, history, user, "", temperature, kind)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn complete_tail(
-        &self,
-        system: &str,
-        examples: &[Example],
-        history: &[Turn],
-        user: &str,
-        tail: &str,
-        temperature: Option<f32>,
-        kind: &'static str,
-    ) -> Result<String, String> {
-        let messages = messages_with(system, examples, history, user, tail);
-
+    /// The request body, built in one place: a primed prefix only helps if the
+    /// prime rendered the same template with the same kwargs as the reply.
+    fn request(&self, messages: Vec<Value>, temperature: Option<f32>, max_tokens: u32) -> Value {
         let mut req = json!({
             "model": self.cfg.model,
             "messages": messages,
-            "max_tokens": self.cfg.max_tokens,
+            "max_tokens": max_tokens,
             "temperature": temperature.unwrap_or(self.cfg.temperature),
             "top_p": self.cfg.top_p,
             "top_k": self.cfg.top_k,
@@ -163,6 +179,23 @@ impl<'a> Llm<'a> {
         if !self.cfg.enable_thinking {
             req["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
+        req
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_tail(
+        &self,
+        system: &str,
+        examples: &[Example],
+        history: &[Turn],
+        user: &str,
+        tail: &str,
+        temperature: Option<f32>,
+        kind: &'static str,
+    ) -> Result<String, String> {
+        let messages = messages_with(system, examples, history, user, tail);
+
+        let req = self.request(messages, temperature, self.cfg.max_tokens);
 
         let began = Instant::now();
         let body = post_json(
@@ -315,6 +348,28 @@ fn count_failure(metrics: Option<&Metrics>, kind: &'static str) {
 /// it should copy, and so trimming history never drops them.
 pub fn messages(system: &str, examples: &[Example], history: &[Turn], user: &str) -> Vec<Value> {
     messages_with(system, examples, history, user, "")
+}
+
+/// The live turn's context block: the speaker's persona, then the lorebook.
+pub fn context(persona: &str, tail: &str) -> String {
+    match (persona.trim(), tail.trim()) {
+        ("", t) => t.to_string(),
+        (p, "") => p.to_string(),
+        (p, t) => format!("{p}\n\n{t}"),
+    }
+}
+
+/// llama.cpp's decode counter out of its Prometheus text, if it exports one.
+pub fn decode_counter(metrics: &str) -> Option<u64> {
+    ["llamacpp:n_decode_total", "llamacpp:prompt_tokens_total"]
+        .iter()
+        .find_map(|name| {
+            metrics.lines().find_map(|line| {
+                let rest = line.strip_prefix(name)?;
+                let value = rest.split_whitespace().next()?;
+                value.parse::<f64>().ok().map(|v| v as u64)
+            })
+        })
 }
 
 /// `tail` is the card's lorebook and post-history instructions: the only parts
@@ -478,7 +533,7 @@ impl<'a> Vision<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Example, Turn, messages, strip_thinking, usage_line};
+    use super::{Example, Turn, context, decode_counter, messages, strip_thinking, usage_line};
     use serde_json::json;
 
     #[test]
@@ -525,6 +580,40 @@ mod tests {
 
     /// The model's chat template, not llama.cpp, is what refuses a second system
     /// message, so this is pinned where it is easy to break by accident.
+    #[test]
+    fn a_persona_never_changes_the_cached_prefix() {
+        use super::messages_with;
+        let history = [Turn {
+            role: "user",
+            content: "Petra: hi".into(),
+        }];
+        let plain = messages_with("be a cat", &[], &history, "now", &context("", ""));
+        let with = messages_with(
+            "be a cat",
+            &[],
+            &history,
+            "now",
+            &context("You are talking to Petra.", "lore"),
+        );
+        // Everything before the live turn is byte-identical, which is what the
+        // server's prefix cache needs; only the last message differs.
+        assert_eq!(plain[..plain.len() - 1], with[..with.len() - 1]);
+        let last = with.last().unwrap()["content"].as_str().unwrap();
+        assert!(last.contains("Petra.") && last.contains("lore") && last.ends_with("now"));
+        assert_eq!(context("  ", " t "), "t");
+    }
+
+    #[test]
+    fn the_decode_counter_is_read_from_prometheus_text() {
+        let text = "# HELP llamacpp:n_decode_total decodes\n\
+                    # TYPE llamacpp:n_decode_total counter\n\
+                    llamacpp:n_decode_total 1234\n\
+                    llamacpp:prompt_tokens_total 99";
+        assert_eq!(decode_counter(text), Some(1234));
+        assert_eq!(decode_counter("llamacpp:prompt_tokens_total 7.0"), Some(7));
+        assert_eq!(decode_counter("something_else 3"), None);
+    }
+
     #[test]
     fn usage_line_shows_what_the_cache_saved() {
         let v = json!({

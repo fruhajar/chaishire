@@ -161,12 +161,14 @@ prefill this laptop manages that is minutes, during which the single worker
 answers nothing else. So a build only ever happens when someone asks for it with
 `/persona refresh`, never on a timer, and never in the middle of a conversation.
 
-With `in_replies = true` the small persona is concatenated into the system turn,
-in front of the examples, so it sits inside the prefix llama.cpp caches. It is
-byte-stable between messages, because it is only the stored text. The honest
-caveat: the cached prefix then belongs to one speaker rather than to the thread,
-so a group where three people talk in turn rotates through three prefixes. That
-is why `in_replies` is off until it has been measured on the metrics endpoint.
+With `in_replies = true` the small persona travels in the live turn, after the
+history, next to the lorebook. It used to sit in the system turn, inside the
+prefix llama.cpp caches, which sounds cheaper and is not: the prefix then belonged
+to one speaker, so in a group where people talk in turn every change of speaker
+re-evaluated the examples and the whole history behind the persona. In the live
+turn it costs its own 150 to 200 tokens on every message and never invalidates
+anything else. The per-request log line says `(N cached, M evaluated)`, which is
+how to check that on a real group before leaving it on.
 
 ## Turning it on
 

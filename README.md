@@ -557,6 +557,21 @@ journalctl --user -fu llama-server -u signal-cli -u chaishire
 sudo loginctl enable-linger "$USER"   # keep answering with the lid shut
 ```
 
+Change settings from the command line rather than by hand:
+
+```sh
+chaishire config get llm.temperature
+chaishire config set llm.temperature 0.6
+chaishire config set metrics.listen 127.0.0.1:9099
+chaishire config unset llm.top_p          # back to the built-in default
+chaishire config show                      # the whole file
+```
+
+A change is written only if the bot would start with it, so a misspelt key or a
+wrong type is refused with the reader's own error and the file stays as it was.
+Comments survive, the previous file is kept as `chaishire.toml.bak`, and the bot
+reads its config at startup, so restart it to apply.
+
 It restarts all three rather than relying on `enable --now`, which leaves an
 already-running unit alone: that is how a signal-cli daemon ends up still serving
 the previous account while everything else has moved on.

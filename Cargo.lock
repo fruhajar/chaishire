@@ -44,17 +44,18 @@ dependencies = [
 
 [[package]]
 name = "chaishire"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "chaishire-core",
  "serde",
  "serde_json",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
 name = "chaishire-core"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "chacha20poly1305",
  "serde",

@@ -27,11 +27,29 @@ fn main() -> ExitCode {
             "--personas" => personas = true,
             "--build-personas" => build_personas = true,
             "--export-cards" => export = args.next().map(PathBuf::from),
+            // Everything after `config` belongs to it, so --config must come first.
+            "config" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                let path = path.clone().unwrap_or_else(default_config_path);
+                return match chaishire::configcli::run(&path, &rest) {
+                    Ok(out) => {
+                        print!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("[chai] {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             "-h" | "--help" => {
                 println!(
                     "chaishire [--config PATH] [--once] [--check] [--keygen] \
                      [--apply-character] [--set-name NAME] [--set-about TEXT] \
-                     [--personas] [--build-personas] [--export-cards DIR]"
+                     [--personas] [--build-personas] [--export-cards DIR]\n\
+                     chaishire [--config PATH] config path|show|get|set|unset|check ...\n\
+                     \n\
+                     chaishire config help    for the configuration commands"
                 );
                 return ExitCode::SUCCESS;
             }

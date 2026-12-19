@@ -60,6 +60,11 @@ pub struct Bot<'a> {
     /// Local date of the last corpus sweep, so retention runs daily rather than
     /// on every idle tick.
     pruned_day: String,
+    /// llama-server's decode counter when the character was last put in its
+    /// cache. None until primed, and again whenever the server stops answering.
+    primed_at: Option<u64>,
+    /// For a backend with no counter to watch: prime once and leave it.
+    primed_blind: bool,
     /// Sender id to the name Signal attached, from every message seen. Signal
     /// sends mentions as ids with no names, so without this a mention of
     /// somebody renders as the tail of a uuid.
@@ -178,6 +183,8 @@ impl<'a> Bot<'a> {
             vault,
             corpus,
             pruned_day: String::new(),
+            primed_at: None,
+            primed_blind: false,
             seen_names: HashMap::new(),
         };
         if let Some(v) = &bot.vault {
@@ -274,6 +281,7 @@ impl<'a> Bot<'a> {
                 // idle_secs rather than for one gap between two messages.
                 let idle = Duration::from_secs(self.cfg.persona.idle_secs.max(30));
                 let mut last = std::time::Instant::now();
+                self.keep_primed();
                 loop {
                     match rx.recv_timeout(TICK) {
                         Ok(inc) => {
@@ -286,6 +294,7 @@ impl<'a> Bot<'a> {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             self.tick();
+                            self.keep_primed();
                             if last.elapsed() >= idle {
                                 self.maintain();
                                 last = std::time::Instant::now();
@@ -465,6 +474,42 @@ impl<'a> Bot<'a> {
         }
         self.metrics
             .set("chai_staying_threads", &[], self.staying.len() as f64);
+    }
+
+    /// Keeps the character in llama-server's prefix cache, so a restart or a
+    /// model swap costs the bot one primed request instead of costing the next
+    /// person who speaks the whole system turn and examples. Normally a single
+    /// GET of the server's counter; a model call only after the server came
+    /// back. Not in tick(), which stays free of model calls.
+    fn keep_primed(&mut self) {
+        let llm = Llm::new(&self.cfg.llm).with_metrics(&self.metrics);
+        let now = match llm.server_decodes() {
+            Ok(n) => n,
+            Err(_) => {
+                // Down, restarting or still loading the model: prime when it
+                // answers again.
+                self.primed_at = None;
+                self.primed_blind = false;
+                return;
+            }
+        };
+        match (now, self.primed_at) {
+            (Some(n), Some(seen)) if n >= seen => {
+                self.primed_at = Some(n);
+                return;
+            }
+            (None, _) if self.primed_blind => return,
+            _ => {}
+        }
+        match llm.prime() {
+            Ok(()) => {
+                println!("[chai] the character and examples are in the server's cache");
+                self.primed_at = llm.server_decodes().ok().flatten();
+                self.primed_blind = self.primed_at.is_none();
+            }
+            // Usually a model still loading; the next tick tries again.
+            Err(e) => eprintln!("[chai] priming the cache: {e}"),
+        }
     }
 
     /// Runs when nothing has arrived for persona.idle_secs. One revision per

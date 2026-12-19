@@ -1,6 +1,6 @@
 [package]
 name = "chaishire"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -17,6 +17,9 @@ chaishire-core = { path = "core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+# Already in the tree under toml; used directly so `chaishire config set` keeps
+# the file's comments, which a serialise round trip would drop.
+toml_edit = "0.22"
 
 [profile.release]
 strip = true
