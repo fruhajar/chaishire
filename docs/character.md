@@ -262,8 +262,12 @@ without its lines is flatter than it should be. So a card can carry them apart
 from everything that is sent with every message, in its own extension:
 
 ```json
-"extensions": { "chaishire": { "catchphrases": ["I'm everywhere and nowhere."] } }
+"extensions": { "chaishire": { "catchphrases": ["Meow.", "Mrrp."] } }
 ```
+
+A noise or an exclamation works best: a cat's meow, a character's laugh. If
+the description also tells the character to make the noise, take it out of the
+description, or it is said in every reply regardless of the gap.
 
 Other front ends ignore the namespace, so the card stays portable. Chaishire
 offers one in the live turn when a thread has gone `catchphrase_gap` replies
