@@ -5,10 +5,10 @@ useless, grins a lot.
 
 A companion to [signal-bot-crawly](https://github.com/hajekad/signal-bot-crawly),
 built for the opposite end of the hardware. Crawly is the full assistant: a 20B
-behind Open WebUI with an agent loop, tools and image generation. Chaishire is the helper: one small model on four laptop cores,
-answering when named and going quiet again, where the design problem is what
-still works at 11 seconds a reply. No code is shared, and the feature gap is
-mostly deliberate. [docs/from-crawly.md](docs/from-crawly.md) sets out the
+behind Open WebUI with an agent loop, tools and image generation. Chaishire is
+the helper: one small model on a few CPU cores, answering when named and going
+quiet again, where the design problem is what still works when every reply costs
+seconds. No code is shared, and the feature gap is mostly deliberate. [docs/from-crawly.md](docs/from-crawly.md) sets out the
 division of labour, what each took from the other, and what is actually still
 missing here.
 
@@ -386,101 +386,49 @@ Search is the only thing here that leaves the machine, and on a third-party
 instance the operator sees the query text and your address. `/news` topics and
 `/fact-check` claims go out; ordinary messages and `/summarize` never do.
 
-## Hardware this targets
+## Hardware
 
-ThinkPad T15 Gen 2: i7-1185G7, 4 physical cores, 2x16 GB DDR4. Decode is bound by
-memory bandwidth divided by the weights read per token; prefill is bound by
-compute, and on four cores that means prefill is only 3 to 5 times decode, not
-the 20 to 50 times a GPU gives you.
+Any Linux machine with a few cores and enough RAM for the model. No GPU is needed,
+and the tuning assumes there is none. Two numbers decide what runs:
 
-**Measured on this machine (2026-12-05), not estimated.** Reply time is a
-150-token answer after 600 tokens of uncached history, which is what you wait
-for in practice:
+- **Decode** is bound by memory bandwidth divided by the weights read per token,
+  so on a CPU it is predictable from file size alone. That is why a mixture of
+  experts with a small active count decodes like its active size and not its total
+  size; [Trying models](#trying-models) is built on it.
+- **Prefill** is bound by compute, and on a CPU it is only 3 to 5 times decode,
+  instead of the 20 to 50 times a GPU gives. Every token of character and history
+  is paid for again whenever the prefix cache misses, so prompt size matters far
+  more here than on a GPU.
 
-| Model | Size | Decode | Prefill | Reply | Spec | Peak |
-|---|---|---|---|---|---|---|
-| `LiquidAI/LFM2.5-350M-GGUF:Q4_K_M` | 0.23 GB | 107 tok/s | 507 tok/s | 3 s | 2/6 | 46 C |
-| `unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M` | 0.52 GB | 30.2 tok/s | 107 tok/s | 11 s | 4/6 | 66 C |
-| `LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q4_K_M` | 0.73 GB | 25.5 tok/s | 70 tok/s | 14 s | 3/6 | 57 C |
-| `unsloth/Qwen3.5-2B-GGUF:Q4_K_M` | 1.27 GB | 11.9 tok/s | 49 tok/s | 25 s | 4/6 | 59 C |
-| `unsloth/Qwen3.5-4B-GGUF:Q4_K_M` | 2.73 GB | 5.7 tok/s | 19 tok/s | 58 s | 5/6 | 50 C |
-
-Spec is the six mechanical instruction probes in `deploy/sweep.py`. The 4B's
-decode and reply figures are from its standalone run: measured last in a sweep it
-reads 1.8 tok/s at 400 MHz, reproducibly, which is the embedded controller
-downshifting after twenty minutes of load and not a property of the model.
-
-Two things the table settles. **LFM2.5-1.2B is dominated**: it obeys less well
-than Qwen3.5-0.8B while taking longer, so size is not the thing to maximise. And
-**obedience is nearly flat from 0.8B up**: 4/6, 4/6, then 5/6 for a model that
-costs 47 more seconds a reply.
-
-Abliterated variants, measured the same way with `--set abliterated`, cost a
-probe at 0.8B (3/6 against 4/6, at identical speed) and nothing measurable at 2B
-(4/6, 25 s, same as stock). So uncensored weights are close to free at 2B and not
-free at 0.8B.
-
-Decode times model size is a near-constant 15 to 25 GB/s across every row, which
-is the signature of bandwidth-bound decode and the reason the column is
-predictable from file size alone. Prefill runs 3 to 4.5 times decode: a CPU
-ratio, not a GPU one.
-
-The CPU column is burst versus sustained, not throttling. A 350M finishes inside
-the turbo window; a 4B runs long enough to settle at the sustained power limit
-near 2.3 GHz on the working cores. Peak temperature stays under 60 C throughout,
-so nothing here is heat limited.
-
-Reproduce one model with `python3 deploy/bench.py`, which samples clocks during
-the request. To find the largest model that fits a latency budget, work upward
-from the smallest instead of defending a choice:
+Measure rather than estimate:
 
 ```sh
-python3 deploy/sweep.py --budget 20 --history 600 --tokens 150
+python3 deploy/bench.py                                         # decode, prefill, clocks during the request
+python3 deploy/sweep.py --budget 20 --history 600 --tokens 150  # largest model inside a reply-time budget
+deploy/model-try.sh --bench                                     # fetch, load and measure candidates
 ```
 
-It serves each candidate in turn, measures decode and prefill, and reports two
-reply times. **Its reply** is the wait for the answer the model chose to write,
-measured by asking a rambling-friendly question under chaishire's own system
-prompt and counting the tokens it emitted. **Same at N tok** is the wait at a
-fixed length, which compares engines rather than models.
+`sweep.py` reports two reply times: the wait for the answer the model chose to
+write under chaishire's own system prompt, and the wait at a fixed length. They
+differ by how much a model rambles, and that gap matters more than throughput. A
+model that holds "at most three sentences" is fast for a reason that has nothing
+to do with tok/s.
 
-They differ by exactly how much a model rambles, and that gap matters more than
-throughput: 300 tokens at 30 tok/s takes longer to finish than 60 tokens at 12.
-A model that holds "at most three sentences" is fast for a reason that has
-nothing to do with tok/s, which is why two models with identical decode rates can
-feel nothing alike. Models whose repo does not exist are reported as unavailable
-rather than aborting the run.
+Three things cost real throughput and are worth checking on any machine:
 
-Three things cost real throughput here, all found by measuring:
+- **Mismatched RAM modules** can drop the memory controller to the slower speed of
+  the pair, and decode follows memory speed directly.
+- **llama.cpp's CPU backend dispatch** can pick a build older than the CPU supports,
+  AVX2 where AVX-512 is available. Check with
+  `grep -o 'libggml-cpu-[a-z0-9]*\.so' /proc/$(pgrep llama-server)/maps`.
+- **`--no-mmproj` and `--swa-full` are not optional.** A repo's vision projector
+  loads automatically, and some models use sliding-window attention. Either one
+  makes llama.cpp disable `--cache-reuse`, and then every message re-prefills the
+  whole thread.
 
-- **The RAM is not a matched pair** (one single-rank module, one dual-rank), so
-  the controller runs both at 2667 MT/s instead of 3200. Costs about 17%.
-- **Backend dispatch picks `libggml-cpu-haswell.so`**, which is AVX2 only, while
-  Tiger Lake has AVX-512 with VNNI and `libggml-cpu-icelake.so` is installed.
-  Check with `grep -o 'libggml-cpu-[a-z0-9]*\.so' /proc/$(pgrep llama-server)/maps`.
-- **`--no-mmproj` and `--swa-full` are not optional.** The unsloth repo ships a
-  vision projector that llama.cpp loads automatically, and Qwen3.5 uses sliding
-  window attention. Either one makes llama.cpp disable `--cache-reuse`, and
-  without reuse every message re-prefills the whole thread: 70 seconds of
-  nothing before a reply to a conversation with some history.
-
-**`unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M`** is the default: 11 seconds a reply at 4/6,
-the same score the 2B gets for 25 seconds.
-
-That tie is the one number worth distrusting. Six mechanical probes are a coarse
-instrument, and equal scores on them are weak evidence of equal behaviour over a
-long thread, where identity drift and ignored constraints show up instead. If the
-0.8B keeps wandering off in use, **`unsloth/Qwen3.5-2B-GGUF:Q4_K_M`** at 25
-seconds is the upgrade, and `--set abliterated` says the uncensored 2B costs
-nothing extra against the stock 2B.
-
-Set it in `CHAI_MODEL` in `~/.config/chaishire/env`, which is the only place the
-model name appears. Re-run the sweep with `--budget` set to what you will
-actually tolerate rather than trusting the number above.
-
-The optional MX450 has 2 GB of VRAM and cannot hold any of these usefully: plan
-CPU-only. Measured temps peak at 60 to 63 C under sustained generation with
-clocks at 2.3 GHz on the working cores, so thermals are not the limit here.
+`deploy/setup.sh` installs `unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M` as a small, fast
+default. The model name lives in one place, `CHAI_MODEL` in
+`~/.config/chaishire/env`, and `deploy/setup.sh model REPO:QUANT` changes it.
 
 ## Setup
 
@@ -574,25 +522,25 @@ llama-server -hf unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M --jinja --reasoning off \
   --host 127.0.0.1 --port 8080
 ```
 
-`-t 4` is deliberate: four physical cores, and using all eight threads is slower.
+Set `-t` to the number of physical cores: using every hyperthread as well is
+slower.
 `--reasoning off` is the current spelling; older llama.cpp builds want
 `--chat-template-kwargs '{"enable_thinking":false}'` instead and warn when they
 see it. The equivalent per-request field that `src/llm.rs` sends is a separate
 mechanism, and `strip_thinking()` covers the case where neither takes effect.
-`enable_thinking:false` matters more than it looks. With thinking on, a 4B on this
-laptop spends 20-40 seconds narrating before the first visible word.
+`enable_thinking:false` matters more than it looks. With thinking on, a small
+model on a CPU can spend half a minute narrating before the first visible word.
 
-Measure what this laptop actually does before building habits on top of it:
+Measure what the machine actually does before building habits on top of it:
 
 ```sh
 python3 deploy/bench.py
 ```
 
 It samples CPU clocks *during* the request, not around it, because an idle
-reading is 400 MHz on this chip and tells you nothing. Expect about 30 tok/s
-decode on the 0.8B and 12 on a 2B, per the table above. Materially less at the
-same model size means the cores are being held back rather than the model being
-too big.
+reading tells you nothing. Decode multiplied by the model's file size should land
+near the machine's memory bandwidth; materially less means the cores are being
+held back rather than the model being too big.
 
 ### 4. Configure and install
 
@@ -668,16 +616,13 @@ after that. Three things follow:
 - **Data-only eSIMs cannot do this.** Travel eSIMs have no number you can receive
   on. You need a normal prepaid or contract profile with voice and SMS.
 - **The SIM never has to be in the laptop.** Put the profile in a phone, receive
-  the code there, and signal-cli holds the account from then on. The T15 Gen 2
-  only does cellular at all if the WWAN slot is populated, which most are not.
-- **Keep the number alive, by topping up.** On Czech prepaid the number's clock
-  runs from the last top-up, not from use, which suits a number Signal never
-  touches again: roughly 12 months at O2 and T-Mobile, 10 to 13 at Vodafone
-  depending on which terms are current. A single top-up of 500 CZK or more also
-  aligns credit validity to 12 months instead of 6, so it is one calendar
-  reminder a year rather than two. Keep the eSIM profile installed and the
-  activation QR saved as well: Signal can demand re-verification later, and that
-  needs an SMS on this number.
+  the code there, and signal-cli holds the account from then on.
+- **Keep the number alive, by topping up.** Prepaid numbers usually lapse on a
+  clock that runs from the last top-up rather than from use, which suits a number
+  Signal never touches again. Find your carrier's validity period and set one
+  reminder for it. Keep the eSIM profile installed and the activation QR saved as
+  well: Signal can demand re-verification later, and that needs an SMS on this
+  number.
 
 ```sh
 # captcha token is IP-tied and expires in minutes, so solve it on this machine
@@ -884,11 +829,11 @@ deploy/model-try.sh --all --bench   # every candidate, which is a lot of GB
 deploy/model-try.sh --only lfm      # one family, by substring
 ```
 
-**What decides whether a model runs here is active parameters.** Four cores with
-no usable GPU put dense models over about 4B into one or two tokens a second,
-which is unusable for chat whatever the file size says. The file only has to
-clear 31 GB of RAM, and that is the looser of the two limits. So the way to a
-bigger model on this laptop is a mixture of experts with a small active count: a
+**What decides whether a model runs is active parameters.** A few CPU cores with
+no GPU put dense models over about 4B into one or two tokens a second, which is
+unusable for chat whatever the file size says. The file only has to fit in RAM,
+and that is the looser of the two limits. So the way to a bigger model on a CPU
+is a mixture of experts with a small active count: a
 1.5B-active 8B model decodes like a 1.5B and answers like an 8B. The list is
 sorted by download size but annotated with active parameters, and it spans
 Qwen, Gemma, Granite, Liquid, Ling, Phi, MiniCPM, Nanbeige and gpt-oss, because
@@ -896,7 +841,7 @@ Qwen was the family we happened to start with and not the only one that fits.
 
 **Check the chat template before fetching a hybrid reasoner.** Nothing in the
 bench reports it, and it disqualified the fastest model in the list. LFM2.5-8B-A1B
-decodes at 24 tok/s and is unusable here: its template defines no
+decodes quickly and is unusable for chat: its template defines no
 `enable_thinking`, so the `[llm] enable_thinking = false` setting is silently
 ignored, the model thinks past 500 tokens and the reply is empty. One line says
 whether a model can be quietened:
@@ -908,7 +853,7 @@ curl -s https://huggingface.co/BASE_MODEL/raw/main/chat_template.jinja | grep -c
 The candidates are split into a core set, which is what a plain run fetches, and
 extras behind `--all` or `--only`. A few models are listed with their reason for
 being excluded instead, Qwen4-35B-A3B among them: it is newer than 3.6 with the
-same 3B active, but even IQ4_XS is 31.7 GB and will not fit in memory.
+same 3B active, but even IQ4_XS is 31.7 GB, too large for a 32 GB machine.
 
 **On a slow link, fetch it yourself.** llama.cpp's `-hf` has restarted a 20 GB
 download from zero often enough to matter, so get the file name from `--files`,
@@ -916,7 +861,7 @@ pull it with something that resumes, and hand the path over:
 
 ```sh
 curl -L -C - -o model.gguf https://huggingface.co/OWNER/REPO/resolve/main/NAME.gguf
-deploy/setup.sh model /home/chaishire/models/model.gguf
+deploy/setup.sh model /path/to/model.gguf
 ```
 
 The unit takes `-m` for a path and `-hf` for a repo spec, decided by
