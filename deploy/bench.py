@@ -35,7 +35,7 @@ def avg_mhz() -> float:
 
 
 def pkg_temp() -> float:
-    # First thermal zone; on this ThinkPad that is the package sensor.
+    # First thermal zone, which on most laptops is the CPU package sensor.
     for path in sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")):
         try:
             return int(open(path).read()) / 1000.0

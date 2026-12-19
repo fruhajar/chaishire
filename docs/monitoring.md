@@ -23,7 +23,7 @@ Three choices of address, in increasing order of exposure:
 
 | `listen` | Who can reach it |
 |---|---|
-| `127.0.0.1:9099` | the laptop only, so a scraper needs `ssh -L 9099:127.0.0.1:9099 wonderland` |
+| `127.0.0.1:9099` | the laptop only, so a scraper needs `ssh -L 9099:127.0.0.1:9099 HOST` |
 | `100.x.y.z:9099` | that tailnet only, from `tailscale ip -4` on the laptop |
 | `0.0.0.0:9099` | every device on whatever wifi it has joined |
 
@@ -87,8 +87,8 @@ scrape_configs:
   - job_name: chaishire
     scrape_interval: 30s
     static_configs:
-      - targets: ["wonderland:9099"]
-        labels: { host: wonderland }
+      - targets: ["HOST:9099"]
+        labels: { host: chaishire }
 ```
 
 A 30 second interval is plenty: the thing being measured answers a message every
@@ -120,7 +120,7 @@ The endpoint is plain text and the counters are cumulative, so two curls and a
 subtraction answer most of it:
 
 ```
-curl -s http://wonderland:9099/metrics | grep -E 'chai_llm_tokens_total|chai_cpu'
+curl -s http://HOST:9099/metrics | grep -E 'chai_llm_tokens_total|chai_cpu'
 ```
 
 That is also the quickest check that the feature is on at all, and it is what

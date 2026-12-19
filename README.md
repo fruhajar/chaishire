@@ -432,9 +432,9 @@ default. The model name lives in one place, `CHAI_MODEL` in
 
 ## Setup
 
-Starting from a bare laptop? [deploy/install-endeavouros.md](deploy/install-endeavouros.md)
-installs the OS, then [deploy/laptop-os.md](deploy/laptop-os.md) covers the power,
-thermal and filesystem settings that decide whether this laptop is usable.
+Any Linux distribution with systemd works. On a laptop, set the power profile so
+it does not suspend or throttle under sustained load, since a reply is minutes of
+full-core work and a sleeping machine answers nobody.
 
 ### 0. Get the code onto the laptop
 

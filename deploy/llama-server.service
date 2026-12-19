@@ -5,7 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/chaishire/env
-# -t 4: the T15 Gen2 has 4 physical cores; 8 threads is slower, not faster.
+# -t 4: physical cores, not threads; counting hyperthreads is slower, not faster.
 # --reasoning off replaced --chat-template-kwargs enable_thinking in llama.cpp;
 # the per-request field in src/llm.rs is a separate mechanism and still sent.
 # -lm mmap+mlock: mmapped weights are clean page cache, which reclaim takes
