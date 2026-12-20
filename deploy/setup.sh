@@ -409,9 +409,9 @@ cmd_memory() (
     set -euo pipefail
     umask 077
     [[ -f "$CONF_DIR/env" ]] || { echo "run install first" >&2; exit 1; }
-    local rev=e8f8c211226b894fcb81acc59f3b34ba3efd5f42
+    local revision=e8f8c211226b894fcb81acc59f3b34ba3efd5f42
     local root="${XDG_DATA_HOME:-$HOME/.local/share}/chaishire"
-    local dest="$root/minilm-$rev" temp file
+    local dest="$root/minilm-$revision" temp file
     # env is read by both systemd and bash.
     [[ "$dest" =~ ^/[a-zA-Z0-9._/-]+$ ]] || { echo "set MEMORY_MODEL_DIR manually for this path" >&2; exit 1; }
     mkdir -p "$root"
@@ -422,7 +422,7 @@ cmd_memory() (
             cp "$dest/$file" "$temp/$file"
         else
             curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
-                "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/$rev/$file" \
+                "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/$revision/$file" \
                 -o "$temp/$file"
         fi
     done
