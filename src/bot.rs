@@ -144,6 +144,25 @@ struct Draft {
     reply: String,
 }
 
+/// Whether a remote delete changes anything. On a logged thread the store knows
+/// if it names a real message by its sender: one for somebody else's message, or
+/// for a made-up timestamp, matches nothing and must change nothing. On a thread
+/// that is not logged there is nothing to check against, so it counts. A store
+/// that failed counts too: memory is cleared before the error is reported, so a
+/// deleted message can never be quoted back because a rewrite went wrong.
+fn delete_counts(stored: &Result<bool, String>) -> bool {
+    !matches!(stored, Ok(false))
+}
+
+/// The conservative rule the memory already uses: a draft depends on a message
+/// if it answers it, or if it drew on that sender's messages from that time or
+/// earlier.
+fn depends_on(d: &Draft, sender: &str, ts: i64) -> bool {
+    d.target.timestamp == ts
+        || d.ids.contains(&ts)
+        || (d.support.authors.contains(sender) && d.support.since.is_some_and(|since| since <= ts))
+}
+
 // Only routing information remains readable while waiting for the worker.
 fn seal<T: serde::Serialize>(key: &Key, kind: &str, item: &T) -> Result<Vec<u8>, String> {
     key.seal(kind, &serde_json::to_vec(item).map_err(|e| e.to_string())?)
@@ -690,18 +709,34 @@ impl<'a> Bot<'a> {
             .blocks(room, rpc, &self.cfg.signal)
     }
 
+    /// Everything in memory that holds a deleted message: the room's graph,
+    /// history and cached prefix, and every prepared reply that could draw on it.
+    /// Replies that cannot have used it stay, so one person's delete does not
+    /// silently cost somebody else their answer.
+    fn forget_message(&mut self, room: &Thread, sender: &str, ts: i64) {
+        Llm::new(&self.cfg.llm).invalidate();
+        self.graphs.remove(room);
+        self.history.remove(room);
+        self.recent.remove(room);
+        let volatile = &self.volatile;
+        self.drafts.retain(|(r, bytes)| {
+            r != room
+                || open::<Draft>(volatile, "draft", bytes)
+                    .is_ok_and(|d| !depends_on(&d, sender, ts))
+        });
+    }
+
     fn handle_batch(&mut self, batch: Vec<Incoming>) -> Result<(), String> {
         self.expire()?;
         if let Some(ts) = batch[0].delete {
-            Llm::new(&self.cfg.llm).invalidate();
             let m = &batch[0];
-            if let Some(s) = &self.store {
-                s.delete(&m.thread, &m.sender, ts)?;
+            let stored = match &self.store {
+                Some(s) if s.logs(&m.thread) => s.delete(&m.thread, &m.sender, ts).map(|n| n > 0),
+                _ => Ok(true),
+            };
+            if delete_counts(&stored) {
+                self.forget_message(&m.thread, &m.sender, ts);
             }
-            self.graphs.remove(&m.thread);
-            self.drafts.retain(|(room, _)| room != &m.thread);
-            self.history.remove(&m.thread);
-            self.recent.remove(&m.thread);
             if let (Some(corpus), Thread::Group(group)) = (&self.corpus, &m.thread)
                 && corpus.delete(
                     &Tag {
@@ -714,7 +749,7 @@ impl<'a> Bot<'a> {
             {
                 vault.invalidate(&self.room_key(group), &m.sender)?;
             }
-            return Ok(());
+            return stored.map(|_| ());
         }
         let mut prompts = Vec::new();
         let mut ids = Vec::new();
@@ -2821,6 +2856,66 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{backend_excuse, strip_trigger};
+
+    #[test]
+    fn a_delete_that_matches_nothing_changes_nothing() {
+        use super::delete_counts;
+        assert!(
+            !delete_counts(&Ok(false)),
+            "forged, or somebody else's message"
+        );
+        assert!(delete_counts(&Ok(true)));
+        assert!(
+            delete_counts(&Err("disk".into())),
+            "memory goes before the error"
+        );
+    }
+
+    #[test]
+    fn only_drafts_that_could_use_the_message_are_dropped() {
+        use super::{Draft, depends_on};
+        let draft = |target_ts: i64, ids: Vec<i64>, authors: &[&str], since: Option<i64>| Draft {
+            target: chaishire_core::signal::Incoming {
+                thread: crate::signal::Thread::Group("room".into()),
+                parent: None,
+                parent_aci: None,
+                expires: None,
+                delete: None,
+                sender: "UUID-ALICE-HERE".into(),
+                sender_aci: None,
+                text: String::new(),
+                timestamp: target_ts,
+                sender_name: None,
+                from_own_device: false,
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            },
+            historical: None,
+            ids,
+            support: crate::memory::Support {
+                since,
+                authors: authors.iter().map(|a| a.to_string()).collect(),
+            },
+            prompt: String::new(),
+            reply: String::new(),
+        };
+        // Alice's answer, built from her own messages only.
+        let alice = draft(500, vec![500], &["alice"], Some(400));
+        assert!(
+            !depends_on(&alice, "bob", 300),
+            "bob's old message is not in it"
+        );
+        assert!(
+            depends_on(&alice, "alice", 450),
+            "her own earlier message is"
+        );
+        assert!(depends_on(&alice, "alice", 500), "the question itself");
+        // Drew on bob's messages from 200 on: a later delete of his could matter,
+        // a message older than everything it read could not.
+        let mixed = draft(500, vec![500], &["alice", "bob"], Some(200));
+        assert!(depends_on(&mixed, "bob", 300));
+        assert!(!depends_on(&mixed, "carol", 300));
+    }
 
     #[test]
     fn typing_waits_for_everyone_in_one_room_then_ten_seconds() {
