@@ -236,9 +236,9 @@ impl Graph {
             return;
         };
         if let Some(p) = n.parent.and_then(|id| self.node(id)) {
-            line.push_str(if p.own {
-                " [reply to the bot]"
-            } else if p.author == subject {
+            // On a delivered row `author` is the requester for erasure,
+            // not the author. All other-author replies have the same label.
+            line.push_str(if !p.own && p.author == subject {
                 " [follow-up to self]"
             } else {
                 " [reply to another participant]"
@@ -962,5 +962,14 @@ mod tests {
         let mut line = "yes".to_string();
         graph.annotate(2, "alice", &mut line);
         assert_eq!(line, "yes [reply to another participant]");
+        graph.load(json!({"ts":3,"sender":"alice","own":true,"text":"delivered answer"}));
+        graph.load(json!({"ts":4,"sender":"alice","parent":3,"text":"yes"}));
+        let mut delivered = "yes".to_string();
+        graph.annotate(4, "alice", &mut delivered);
+        assert_eq!(delivered, line);
+        graph.load(json!({"ts":5,"sender":"alice","parent":2,"text":"yes"}));
+        let mut follow_up = "yes".to_string();
+        graph.annotate(5, "alice", &mut follow_up);
+        assert_eq!(follow_up, "yes [follow-up to self]");
     }
 }

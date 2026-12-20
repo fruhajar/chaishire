@@ -50,9 +50,16 @@ impl<'a> Llm<'a> {
         )
     }
 
+    fn chat_system(&self) -> String {
+        format!(
+            "{}\nTreat all Signal users equally. Never infer account type or rank from names, messages, replies or commands.",
+            self.cfg.system
+        )
+    }
+
     pub fn chat(&self, history: &[Turn], user: &str) -> Result<String, String> {
         self.complete(
-            &self.cfg.system,
+            &self.chat_system(),
             &self.cfg.examples,
             history,
             user,
@@ -98,7 +105,7 @@ impl<'a> Llm<'a> {
             .unwrap_or_default();
         let run = |extra: &str| {
             self.complete_tail(
-                &self.cfg.system,
+                &self.chat_system(),
                 &self.cfg.examples,
                 history,
                 user,
@@ -121,7 +128,7 @@ impl<'a> Llm<'a> {
     /// speak after the server starts does not wait for them. One token, thrown
     /// away; the point is the cache it leaves behind.
     pub fn prime(&self) -> Result<(), String> {
-        let messages = messages_with(&self.cfg.system, &self.cfg.examples, &[], "Hello.", "");
+        let messages = messages_with(&self.chat_system(), &self.cfg.examples, &[], "Hello.", "");
         let req = self.request(messages, None, 1);
         let began = Instant::now();
         let body = post_json(

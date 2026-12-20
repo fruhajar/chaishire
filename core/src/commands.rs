@@ -200,7 +200,7 @@ pub fn introduce(
 ) -> String {
     let model = model.unwrap_or("a local model (backend not answering)");
     format!(
-        "I am {name}, a Signal bot. I run {model} under llama.cpp on {host}, \
+        "I am {name}, and I run {model} under llama.cpp on {host}, \
          reached at {url}, so nothing you type here leaves the machine except {}. \
          This is chaishire {version}. /usage lists what I can do.",
         if searching {

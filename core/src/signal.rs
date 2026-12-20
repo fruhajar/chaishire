@@ -47,7 +47,7 @@ pub struct Incoming {
     pub mentions: Vec<String>,
 }
 
-/// Pulls the one shape we care about out of an envelope: a human typed text
+/// Pulls the one shape we care about out of an envelope: a Signal user sent text
 /// somewhere we can reply. Receipts, typing, reactions and empty bodies yield None.
 pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     let timestamp = env.get("timestamp").and_then(Value::as_i64).unwrap_or(0);

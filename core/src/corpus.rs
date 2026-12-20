@@ -2,7 +2,7 @@
 //! sealed with the database key.
 //!
 //! A tag is a person in a room, `(group, subject)`, and it is deliberately not a
-//! person: the same human in two groups is two tags that never meet, because
+//! person: the same account in two groups is two tags that never meet, because
 //! merging them is the step that turns a convenience into surveillance.
 //!
 //! This is the one store that outlives `store.retention_days`, which is the
@@ -337,16 +337,39 @@ impl Corpus {
 /// One rendered line, without a name on it: the name is in the prompt once and
 /// the repetition is pure prefill.
 fn render(r: &Reply, offset_secs: i64) -> String {
+    // Older builds attached the recipient's role to this suffix. Normalize
+    // legacy evidence on read, without rewriting the sealed source.
+    let text = match r.text.strip_suffix(" [reply to the bot]") {
+        Some(body) => format!("{body} [reply to another participant]"),
+        None => r.text.clone(),
+    };
     format!(
         "{} {}",
         crate::clock::local_hhmm(r.ts, offset_secs),
-        r.text.replace('\n', " ")
+        text.replace('\n', " ")
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_recipient_annotations_render_identically() {
+        let rendered = |text: &str| {
+            render(
+                &Reply {
+                    ts: 1,
+                    text: text.into(),
+                },
+                0,
+            )
+        };
+        assert_eq!(
+            rendered("yes [reply to the bot]"),
+            rendered("yes [reply to another participant]")
+        );
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("chaishire-corpus-{tag}-{}", std::process::id()));

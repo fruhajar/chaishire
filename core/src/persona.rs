@@ -532,7 +532,6 @@ fn style_chunks(lines: &[String], budget: &Budget) -> Vec<String> {
             .filter(|(clock, _)| clock.len() == 5 && clock.as_bytes()[2] == b':')
             .map_or(line.as_str(), |(_, text)| text);
         let body = [
-            " [reply to the bot]",
             " [follow-up to self]",
             " [reply to another participant]",
             " [addressed a participant]",
@@ -552,9 +551,9 @@ fn notes_prompt(display: &str, index: usize, total: usize, chunk: &str) -> Strin
     format!(
         "Below is part {index} of {total} of the messages {display} wrote in a Signal group, \
          between --- markers. In at most four short sentences of plain text, say how this \
-         person writes and what they return to: their register, how long their messages run, \
-         the subjects they raise, what they ask other people for. Describe the person, not \
-         the conversation. Distinguish habits across independent situations from one exchange. \
+         Signal participant writes and what they return to: their register, message length, \
+         recurring subjects and requests. Treat all Signal participants equally. Never infer \
+         account types or rank. Distinguish habits across independent situations from one exchange. \
          Ignore temporary roleplay, mutual imitation, repeated closings and circular dialogue. \
          Do not quote them and do not guess at anything the messages do not \
          show.\n---\n{chunk}\n---"
@@ -567,7 +566,8 @@ fn compact_prompt(display: &str, source: &str, words: usize, corrections: &[Stri
          Rewrite them as one description of {display}, in at most {words} words of plain \
          text, second person singular addressed to nobody: no markdown, no bullet points, no \
          preamble. Keep what would help someone answer them well and drop everything else. \
-         Add nothing the notes do not say.{}\n---\n{source}\n---",
+         Describe writing patterns only. Omit account types and rank. Add nothing the notes \
+         do not say.{}\n---\n{source}\n---",
         corrections_tail(corrections)
     )
 }
@@ -589,7 +589,7 @@ fn revise_prompt(
          since it was written. Revise the description in at most {words} words of plain text, \
          no markdown, no bullet points, no preamble. Keep what still holds, change what the \
          newer notes contradict, add what is new, and drop nothing that is still true. Do not \
-         mention that it was revised.{}\n---\n{previous}\n---\n{newer}",
+         mention that it was revised. Omit account types and rank.{}\n---\n{previous}\n---\n{newer}",
         corrections_tail(corrections)
     )
 }
@@ -868,7 +868,7 @@ mod tests {
         let mut samples = vec!["11:59 anyone bringing cards tonight?".to_string()];
         for i in 0..50 {
             samples.push(format!(
-                "12:{i:02} waiting here until the bus arrives [reply to the bot]"
+                "12:{i:02} waiting here until the bus arrives [reply to another participant]"
             ));
         }
         let excerpt = style_chunks(&samples, &budget()).join("\n");
