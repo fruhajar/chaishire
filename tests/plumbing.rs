@@ -256,6 +256,7 @@ fn assembled_prompt_reserves_generation_and_keeps_the_live_question() {
         &turns,
         "which one?",
         Some("the exact parent"),
+        true,
     )
     .unwrap();
     let request = asked
@@ -1106,7 +1107,7 @@ fn staying_answers_without_being_named() {
     assert!(
         prompts
             .iter()
-            .any(|p| p.ends_with(": what about the trams?")),
+            .any(|p| p.contains("group traffic") && p.ends_with(": what about the trams?")),
         "a group message reaches the model with its speaker named: {prompts:?}"
     );
     assert!(

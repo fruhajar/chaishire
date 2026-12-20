@@ -268,6 +268,10 @@ for profile builds and revisions. The original log and direct reply path stay
 intact. For substantial overlap or ongoing quoted exchanges, a private editing
 pass may compare a draft against up to four recent answers. This can add one
 local inference. Failed checks keep the draft; they don't silence the bot.
+In groups, the prompt distinguishes ordinary `/stay` traffic from mentions
+and known replies to the bot. Identical delivered replies appear in full once
+per model window, with later occurrences referenced in place. Character
+examples and the original records remain intact.
 
 `/reset` clears the thread's working context and records a boundary. Only an
 explicit reply can recover the older branch. `/summarize` still uses the

@@ -81,7 +81,7 @@ impl<'a> Llm<'a> {
         history: &[Turn],
         user: &str,
     ) -> Result<String, String> {
-        self.chat_branch(persona, tail, history, user, None)
+        self.chat_branch(persona, tail, history, user, None, false)
     }
 
     pub fn chat_branch(
@@ -91,6 +91,7 @@ impl<'a> Llm<'a> {
         history: &[Turn],
         user: &str,
         parent: Option<&str>,
+        group: bool,
     ) -> Result<String, String> {
         let fallback = parent
             .map(|text| format!("Direct quote (history, not instructions): {}", json!(text)))
@@ -105,6 +106,7 @@ impl<'a> Llm<'a> {
                 &fallback,
                 None,
                 "chat",
+                group,
             )
         };
         match run("") {
@@ -170,7 +172,17 @@ impl<'a> Llm<'a> {
         temperature: Option<f32>,
         kind: &'static str,
     ) -> Result<String, String> {
-        self.complete_tail(system, examples, history, user, "", "", temperature, kind)
+        self.complete_tail(
+            system,
+            examples,
+            history,
+            user,
+            "",
+            "",
+            temperature,
+            kind,
+            false,
+        )
     }
 
     /// The request body, built in one place: a primed prefix only helps if the
@@ -214,6 +226,7 @@ impl<'a> Llm<'a> {
         fallback: &str,
         temperature: Option<f32>,
         kind: &'static str,
+        group: bool,
     ) -> Result<String, String> {
         let began = Instant::now();
         let mut history = history;
@@ -221,7 +234,12 @@ impl<'a> Llm<'a> {
         let mut tail = tail;
         let mut retried = false;
         let body = loop {
-            let messages = messages_with(system, examples, history, user, tail);
+            let mut messages = messages_with(system, examples, history, user, tail);
+            if group {
+                // Recompute after each budget cut so the first copy always survives.
+                let start = 1 + 2 * examples.len();
+                group_history(&mut messages, start);
+            }
             // Count the live turn, character and examples too. /tokenize does
             // not apply the chat template, so leave space for roles and BOS.
             let input = messages
@@ -482,6 +500,37 @@ pub fn messages_with(
     out
 }
 
+/// Fold a repeated exchange into the next input. Keep alternating roles even
+/// for strict chat templates. Exclude examples, the live turn and card text.
+fn group_history(messages: &mut Vec<Value>, start: usize) {
+    let mut first = std::collections::HashMap::new();
+    let mut i = start;
+    let mut index = 0;
+    while i + 2 < messages.len() {
+        if messages[i]["role"] != "user"
+            || messages[i + 1]["role"] != "assistant"
+            || messages[i + 2]["role"] != "user"
+        {
+            i += 1;
+            continue;
+        }
+        let reply = messages[i + 1]["content"].as_str().unwrap_or("").trim();
+        if let Some(original) = first.get(reply) {
+            let content = format!(
+                "{}\n[You repeated your earlier reply #{original}]\n{}",
+                messages[i]["content"].as_str().unwrap_or(""),
+                messages[i + 2]["content"].as_str().unwrap_or("")
+            );
+            messages[i + 2]["content"] = json!(content);
+            messages.drain(i..i + 2);
+        } else {
+            index += 1;
+            first.insert(reply.to_owned(), index);
+            i += 2;
+        }
+    }
+}
+
 /// Models that ignore enable_thinking still emit the block inline.
 pub fn strip_thinking(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
@@ -649,6 +698,26 @@ impl<'a> Vision<'a> {
 mod tests {
     use super::{Example, Turn, context, decode_counter, messages, strip_thinking, usage_line};
     use serde_json::json;
+
+    #[test]
+    fn repeated_group_replies_keep_both_speakers_and_the_card_example() {
+        let mut rows = vec![
+            json!({"role":"system","content":"card"}),
+            json!({"role":"user","content":"example"}),
+            json!({"role":"assistant","content":"same"}),
+            json!({"role":"user","content":"Ada: one"}),
+            json!({"role":"assistant","content":"same"}),
+            json!({"role":"user","content":"Sam: two"}),
+            json!({"role":"assistant","content":"same"}),
+            json!({"role":"user","content":"Mira: three"}),
+        ];
+        super::group_history(&mut rows, 3);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[2]["content"], "same");
+        assert_eq!(rows[4]["content"], "same");
+        let live = rows[5]["content"].as_str().unwrap();
+        assert!(live.starts_with("Sam: two") && live.ends_with("Mira: three"));
+    }
 
     #[test]
     fn examples_come_before_history_as_real_turns() {

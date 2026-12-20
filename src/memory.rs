@@ -328,6 +328,13 @@ impl Graph {
             .filter(|_| !self.ambiguous.contains(&id))
     }
 
+    pub fn replies_to_us(&self, inc: &Incoming) -> bool {
+        inc.parent
+            .filter(|id| *id < inc.timestamp)
+            .and_then(|id| self.node(id))
+            .is_some_and(|node| node.own)
+    }
+
     pub fn parent_text(&self, inc: &Incoming) -> Option<String> {
         let id = inc.parent.filter(|id| *id < inc.timestamp)?;
         let node = self.node(id)?;

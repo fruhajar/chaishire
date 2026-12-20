@@ -1349,8 +1349,29 @@ impl<'a> Bot<'a> {
             tail.push('\n');
             tail.push_str(crate::novelty::GUIDANCE)
         }
+        let group = matches!(inc.thread, Thread::Group(_));
+        if group
+            && self.staying_until(&inc.thread).is_some()
+            && !self.mentions_us(inc)
+            && strip_trigger(&inc.text, &self.cfg.signal.trigger).is_none()
+            && !self
+                .graphs
+                .get(&inc.thread)
+                .is_some_and(|g| g.replies_to_us(inc))
+        {
+            tail.push_str("\nThis is group traffic. Contribute to the topic in your own voice.");
+            if !inc.mentions.is_empty() {
+                let tags = inc
+                    .mentions
+                    .iter()
+                    .map(|id| self.name_of(&inc.thread, id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tail.push_str(&format!(" The speaker tagged {tags}, not you. Leave requests to them for them to answer."));
+            }
+        }
         let result = llm
-            .chat_branch(&block, &tail, &turns, &said, parent.as_deref())
+            .chat_branch(&block, &tail, &turns, &said, parent.as_deref(), group)
             .map(|draft| {
                 if !draft.contains(['@', '/', '{'])
                     && inc.expires.is_none_or(|end| end > clock::now_ms())
