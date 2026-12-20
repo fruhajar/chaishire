@@ -80,6 +80,7 @@ max_tokens = 200
 # own new turn. The token limit is what catches a few long pasted messages.
 history_turns = 8             # user+assistant pairs, at most
 history_tokens = 2400         # as the model counts them; 0 for no limit
+context_tokens = 8192         # llama-server context per slot, including generation
 timeout_secs = 180
 enable_thinking = false       # thinking traces cost 10-30s of silence on this hardware
 

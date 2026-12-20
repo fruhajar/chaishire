@@ -641,6 +641,17 @@ impl Vault {
     /// Everything about one person, in every group. Keyed by what is inside the
     /// files rather than by the digest, so one call answers /forget me however
     /// many rooms they share with the bot.
+    pub fn invalidate(&self, group: &str, subject: &str) -> Result<(), String> {
+        for path in [self.path(group, subject), self.card_path(group, subject)] {
+            if let Err(e) = fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub fn forget(&self, subject: &str) -> Result<usize, String> {
         let mut gone = 0;
         for path in self.files()? {

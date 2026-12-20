@@ -218,6 +218,8 @@ pub struct Llm {
     /// this before eight short ones hit the turn cap. 0 is no token limit.
     #[serde(default = "default_history_tokens")]
     pub history_tokens: usize,
+    #[serde(default = "default_context_tokens")]
+    pub context_tokens: usize,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     /// Qwen3.5 and friends think by default; off is what you want for chat latency.
@@ -285,6 +287,9 @@ fn default_history_turns() -> usize {
 }
 fn default_history_tokens() -> usize {
     2400
+}
+fn default_context_tokens() -> usize {
+    8192
 }
 fn default_timeout() -> u64 {
     180

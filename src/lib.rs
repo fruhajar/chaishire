@@ -9,3 +9,4 @@ pub mod bot;
 pub mod config;
 pub mod configcli;
 pub mod llm;
+mod memory;

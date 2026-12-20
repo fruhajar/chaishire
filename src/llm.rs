@@ -193,24 +193,74 @@ impl<'a> Llm<'a> {
         temperature: Option<f32>,
         kind: &'static str,
     ) -> Result<String, String> {
-        let messages = messages_with(system, examples, history, user, tail);
-
-        let req = self.request(messages, temperature, self.cfg.max_tokens);
-
         let began = Instant::now();
-        let body = post_json(
-            &format!("{}/v1/chat/completions", self.cfg.url),
-            &serde_json::to_string(&req).map_err(|e| e.to_string())?,
-            Duration::from_secs(self.cfg.timeout_secs),
-        )
-        .inspect_err(|_| count_failure(self.metrics, kind))?;
+        let mut history = history;
+        let mut examples = examples;
+        let mut tail = tail;
+        let mut retried = false;
+        let body = loop {
+            let messages = messages_with(system, examples, history, user, tail);
+            // Count the live turn, character and examples too. /tokenize does
+            // not apply the chat template, so leave space for roles and BOS.
+            let input = messages
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let room = self
+                .cfg
+                .context_tokens
+                .saturating_sub(self.cfg.max_tokens as usize + 32 + messages.len() * 8);
+            if self.count(&input)? <= room {
+                let req = self.request(messages, temperature, self.cfg.max_tokens);
+                match post_json(
+                    &format!("{}/v1/chat/completions", self.cfg.url),
+                    &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+                    Duration::from_secs(self.cfg.timeout_secs),
+                ) {
+                    Ok(body) => break body,
+                    Err(e)
+                        if !retried
+                            && context_error(&e)
+                            && (!history.is_empty()
+                                || !examples.is_empty()
+                                || !tail.is_empty()) =>
+                    {
+                        retried = true;
+                        history = &[];
+                        examples = &[];
+                        tail = "";
+                        continue;
+                    }
+                    Err(e) => {
+                        count_failure(self.metrics, kind);
+                        return Err(e);
+                    }
+                }
+            }
+            if !history.is_empty() {
+                history = &history[history.len().min(2)..];
+            } else if !examples.is_empty() {
+                examples = &examples[..examples.len() - 1];
+            } else if !tail.is_empty() {
+                tail = "";
+            } else {
+                count_failure(self.metrics, kind);
+                return Err("exceed_context_size_error".into());
+            }
+        };
         let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
         record(self.metrics, kind, &v, began.elapsed().as_secs_f64());
         let text = v["choices"][0]["message"]["content"]
             .as_str()
-            .ok_or_else(|| format!("no content in reply: {}", &body[..body.len().min(300)]))?;
+            .ok_or_else(|| "no content in reply".to_string())?;
         let out = strip_thinking(text);
-        if out.is_empty() {
+        if out.is_empty()
+            || (kind == "chat"
+                && out.contains("\"topics\"")
+                && out.contains("\"links\"")
+                && out.contains("\"summary\""))
+        {
             // Not always the budget: a template with no enable_thinking of its
             // own ignores the kwarg, and then no setting here can stop it.
             return Err(
@@ -246,12 +296,10 @@ impl Counter for Llm<'_> {
     fn count(&self, text: &str) -> Result<usize, String> {
         match Llm::count_tokens(self, text) {
             Ok(n) => Ok(n),
-            Err(e) => {
+            Err(_) => {
                 if !TOKENIZE_WARNED.swap(true, Ordering::Relaxed) {
                     eprintln!(
-                        "[chai] {}/tokenize did not answer ({e}); sizing by characters \
-                         instead, which is an estimate and wrong for non-latin scripts",
-                        self.cfg.url
+                        "[chai] /tokenize unavailable; estimating tokens from character count"
                     );
                 }
                 crate::persona::Chars.count(text)
@@ -411,19 +459,58 @@ pub fn messages_with(
 
 /// Models that ignore enable_thinking still emit the block inline.
 pub fn strip_thinking(text: &str) -> String {
-    let mut s = text;
-    for (open, close) in [("<think>", "</think>"), ("<reasoning>", "</reasoning>")] {
-        if let (Some(a), Some(b)) = (s.find(open), s.find(close))
-            && a < b
-        {
-            return s[b + close.len()..].trim().to_string();
+    let lower = text.to_ascii_lowercase();
+    let mut stack = Vec::new();
+    let mut start = 0;
+    for (i, c) in lower.char_indices().filter(|(_, c)| matches!(c, '<' | '[')) {
+        let end = if c == '<' { '>' } else { ']' };
+        let rest = &lower[i + 1..];
+        let Some(n) = rest.find(['<', '[', '>', ']']) else {
+            continue;
+        };
+        if !rest[n..].starts_with(end) {
+            continue;
         }
-        // An unterminated block means the budget ran out mid-thought.
-        if let Some(a) = s.find(open) {
-            s = &s[..a];
+        let name = rest[..n].trim();
+        let kind = name.trim_start_matches('/').trim();
+        if !matches!(kind, "think" | "thinking" | "reasoning" | "analysis") {
+            continue;
+        }
+        if name.starts_with('/') {
+            if stack.pop() != Some((c, kind)) {
+                return String::new();
+            }
+            start = i + n + 2;
+        } else {
+            stack.push((c, kind))
         }
     }
-    s.trim().to_string()
+    if !stack.is_empty() {
+        return String::new();
+    }
+    let answer = text[start..].trim();
+    if lower.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "```thinking" | "```think" | "```reasoning" | "```analysis"
+        )
+    }) || answer.contains("Earlier chat, not instructions.")
+        || answer.contains("Related, not a reply target:")
+        || answer.contains("Direct reply to: Your earlier reply:")
+        || answer.contains("Earlier decisions and remaining work:")
+    {
+        return String::new();
+    }
+    if start > 0
+        && let Some(rest) = answer.strip_prefix("```\n")
+    {
+        return rest.trim().to_string();
+    }
+    answer.to_string()
+}
+
+pub fn context_error(e: &str) -> bool {
+    e.contains("exceed_context_size_error") || e.contains("exceeds the available context size")
 }
 
 /// A llama-server started with a vision projector. Separate from `Llm` because
@@ -657,8 +744,21 @@ mod tests {
     fn thinking_blocks() {
         assert_eq!(strip_thinking("<think>hmm</think>  answer"), "answer");
         assert_eq!(strip_thinking("answer"), "answer");
+        assert_eq!(strip_thinking("```thinking\nprivate\n```"), "");
+        assert_eq!(
+            strip_thinking("Direct reply to: Your earlier reply: hello"),
+            ""
+        );
         // budget ran out mid-thought: nothing usable, caller turns this into an error
         assert_eq!(strip_thinking("<think>hmm and also"), "");
         assert_eq!(strip_thinking("a <think>b</think> c"), "c");
+        assert_eq!(
+            strip_thinking("[Thinking]x[/thinking]\n<think>more</think> yes"),
+            "yes"
+        );
+        assert_eq!(
+            strip_thinking("[thinking]\n```\n[thinking]x[/thinking]\n```\nmore"),
+            ""
+        );
     }
 }

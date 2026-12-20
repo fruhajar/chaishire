@@ -29,6 +29,7 @@ pub struct Store {
     /// Last day written, so retention runs when the file rolls instead of only
     /// at startup: this process is meant to stay up for weeks.
     last_day: String,
+    next_expiry: i64,
     /// Consulted on every append, because that is where a request to be
     /// forgotten actually takes effect.
     excluded: Excluded,
@@ -69,12 +70,13 @@ impl Store {
                 excluded.len()
             );
         }
-        let store = Self {
+        let mut store = Self {
             dir,
             scope: cfg.scope,
             retention_days: cfg.retention_days,
             offset_secs,
             last_day: String::new(),
+            next_expiry: 0,
             excluded,
             key,
         };
@@ -87,6 +89,7 @@ impl Store {
             println!("[chai] log: sealed {sealed} day file(s) that predated encryption");
         }
         store.warn_if_key_mismatched();
+        store.expire(crate::clock::now_ms())?;
         Ok(store)
     }
 
@@ -176,6 +179,19 @@ impl Store {
     }
 
     pub fn append(&mut self, inc: &Incoming) -> Result<(), String> {
+        self.record(inc, true)
+    }
+
+    pub fn record(&mut self, inc: &Incoming, conversational: bool) -> Result<(), String> {
+        if inc.delete.is_some() {
+            return Ok(());
+        }
+        if let Some(deadline) = inc.expires {
+            if deadline <= crate::clock::now_ms() {
+                return Ok(());
+            }
+            self.next_expiry = self.next_expiry.min(deadline);
+        }
         if !self.logs(&inc.thread) || self.excluded.contains(&inc.sender) {
             return Ok(());
         }
@@ -192,6 +208,10 @@ impl Store {
             "sender": inc.sender,
             "name": inc.sender_name,
             "text": inc.text,
+            "parent": inc.parent,
+            "expires": inc.expires,
+            "mentions": inc.mentions,
+            "conversational": conversational,
         });
         let line = line.to_string();
         if let Some(key) = &self.key {
@@ -210,6 +230,61 @@ impl Store {
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         writeln!(f, "{line}").map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Visit existing sealed records a day at a time. Never import another
+    /// thread, excluded senders or plaintext fallback files into recall.
+    pub fn recall(&self, thread: &Thread, mut visit: impl FnMut(Value)) -> Result<(), String> {
+        let Some(key_material) = &self.key else {
+            return Ok(());
+        };
+        if !self.logs(thread) {
+            return Ok(());
+        }
+        let want = key(thread);
+        let cutoff = local_date(
+            crate::clock::now_ms().saturating_sub(self.retention_days.saturating_mul(86_400_000)),
+            self.offset_secs,
+        );
+        for day in self.days()? {
+            if self.retention_days > 0 && day < cutoff {
+                continue;
+            }
+            for record in
+                crypt::read_records(key_material, &self.sealed_path(&day), &Self::aad(&day))?
+                    .records
+            {
+                let Ok(row) = serde_json::from_slice::<Value>(&record) else {
+                    continue;
+                };
+                if row["thread"] == want
+                    && !expired(&row)
+                    && !self.forgotten(row["sender"].as_str().unwrap_or(""))
+                {
+                    visit(row);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Chat-only metadata shares the log's encryption, retention and scrub.
+    /// A reset has no sender: forgetting its requester cannot undo the boundary.
+    pub fn memory_event(&self, thread: &Thread, ts: i64, mut event: Value) -> Result<(), String> {
+        let Some(k) = &self.key else { return Ok(()) };
+        if !self.logs(thread) {
+            return Ok(());
+        }
+        let day = local_date(ts, self.offset_secs);
+        event["thread"] = json!(key(thread));
+        event["ts"] = json!(ts);
+        event["memory_only"] = json!(true);
+        crypt::append_record(
+            k,
+            &self.sealed_path(&day),
+            &Self::aad(&day),
+            event.to_string().as_bytes(),
+        )
     }
 
     /// Rewrites plaintext day files as sealed ones, once, when a key first
@@ -272,7 +347,12 @@ impl Store {
                     continue; // a torn last line after a kill, not worth failing over
                 };
                 let ts = v.get("ts").and_then(Value::as_i64).unwrap_or(0);
-                if ts < from || ts >= to || v.get("thread").and_then(Value::as_str) != Some(&want) {
+                if expired(&v)
+                    || v["memory_only"] == true
+                    || ts < from
+                    || ts >= to
+                    || v.get("thread").and_then(Value::as_str) != Some(&want)
+                {
                     continue;
                 }
                 // Belt and braces: a scrub already removed these lines, and a
@@ -318,7 +398,7 @@ impl Store {
     /// make precisely.
     pub fn forget(&mut self, sender: &str) -> Result<(bool, usize), String> {
         let newly = self.excluded.add(sender)?;
-        let lines = self.scrub(sender)?;
+        let lines = self.scrub(|v| v["sender"] == sender)?;
         Ok((newly, lines))
     }
 
@@ -328,23 +408,59 @@ impl Store {
         self.excluded.remove(sender)
     }
 
-    /// Rewrites every day file without this sender's lines, through a temp file
+    pub fn delete(&self, thread: &Thread, author: &str, ts: i64) -> Result<usize, String> {
+        let room = key(thread);
+        self.scrub(|v| {
+            v["thread"] == room
+                && v["sender"] == author
+                && (v["ts"] == ts || (v["own"] == true && v["parent"] == ts))
+        })
+    }
+
+    pub fn expire(&mut self, now: i64) -> Result<std::collections::HashSet<String>, String> {
+        let mut affected = std::collections::HashSet::new();
+        if now < self.next_expiry {
+            return Ok(affected);
+        }
+        let mut next = i64::MAX;
+        self.scrub(|v| {
+            let Some(end) = v["expires"].as_i64() else {
+                return false;
+            };
+            if end <= now {
+                if let Some(thread) = v["thread"].as_str() {
+                    affected.insert(thread.to_owned());
+                }
+                return true;
+            }
+            next = next.min(end);
+            false
+        })?;
+        self.next_expiry = next;
+        Ok(affected)
+    }
+
+    /// Rewrites affected day files without the removed lines, through a temp file
     /// and a rename, so a crash leaves the old file rather than half of one.
     /// The two forms are scrubbed separately: a merged rewrite would duplicate
     /// records on a day that is half migrated.
-    fn scrub(&self, sender: &str) -> Result<usize, String> {
+    fn scrub(&self, mut remove: impl FnMut(&Value) -> bool) -> Result<usize, String> {
         let mut removed = 0;
         for day in self.days()? {
             if let Some(key) = &self.key {
                 let path = self.sealed_path(&day);
                 let aad = Self::aad(&day);
-                let kept: Vec<Vec<u8>> = crypt::read_records(key, &path, &aad)?
+                let opened = crypt::read_records(key, &path, &aad)?;
+                let before = opened.records.len();
+                let kept: Vec<Vec<u8>> = opened
                     .records
                     .into_iter()
-                    .filter(|r| !std::str::from_utf8(r).is_ok_and(|line| is_from(line, sender)))
+                    .filter(|r| !serde_json::from_slice::<Value>(r).is_ok_and(|row| remove(&row)))
                     .collect();
-                let before = crypt::read_records(key, &path, &aad)?.records.len();
                 if before > kept.len() {
+                    if opened.unreadable > 0 {
+                        return Err("cannot safely rewrite unreadable day".into());
+                    }
                     let tmp = self.dir.join(format!("{day}.chai.new"));
                     let _ = fs::remove_file(&tmp);
                     for rec in &kept {
@@ -363,7 +479,10 @@ impl Store {
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
-            let kept: Vec<&str> = raw.lines().filter(|l| !is_from(l, sender)).collect();
+            let kept: Vec<&str> = raw
+                .lines()
+                .filter(|l| !serde_json::from_str::<Value>(l).is_ok_and(|row| remove(&row)))
+                .collect();
             let dropped = raw.lines().count() - kept.len();
             if dropped == 0 {
                 continue;
@@ -432,11 +551,10 @@ impl Store {
 }
 
 /// Whether a logged line was written by this sender.
-fn is_from(line: &str, sender: &str) -> bool {
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|v| v.get("sender").and_then(Value::as_str).map(|s| s == sender))
-        .unwrap_or(false)
+fn expired(row: &Value) -> bool {
+    row["expires"]
+        .as_i64()
+        .is_some_and(|end| end <= crate::clock::now_ms())
 }
 
 /// Only our own day files, sealed or plaintext, so a stray file in the
@@ -476,7 +594,9 @@ impl crate::backend::Transcript for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::days_from_civil;
+    fn yesterday() -> i64 {
+        (crate::clock::now_ms().div_euclid(86_400_000) - 1) * 86_400_000
+    }
 
     fn cfg(dir: &Path) -> StoreCfg {
         StoreCfg {
@@ -491,6 +611,9 @@ mod tests {
 
     fn inc(thread: Thread, ts: i64, sender: &str, text: &str) -> Incoming {
         Incoming {
+            parent: None,
+            expires: None,
+            delete: None,
             thread,
             sender: sender.to_string(),
             text: text.to_string(),
@@ -509,10 +632,71 @@ mod tests {
     }
 
     #[test]
+    fn expiry_and_remote_delete_remove_only_the_target_and_its_answer() {
+        let dir = tmpdir("remove");
+        let mut s = Store::open(&cfg(&dir), 0, Some(Arc::new(Key::random().unwrap()))).unwrap();
+        let t = Thread::Group("room".into());
+        let now = crate::clock::now_ms();
+        let mut timed = inc(t.clone(), now, "alice", "temporary");
+        timed.expires = Some(now + 60_000);
+        s.append(&timed).unwrap();
+        s.append(&inc(t.clone(), now + 1, "bob", "kept")).unwrap();
+        s.append(&inc(t.clone(), now + 2, "alice", "delete"))
+            .unwrap();
+        s.memory_event(
+            &t,
+            now + 3,
+            json!({"sender":"alice","own":true,"parent":now+2,"text":"answer"}),
+        )
+        .unwrap();
+        assert_eq!(s.delete(&t, "bob", now + 2).unwrap(), 0);
+        assert_eq!(s.delete(&t, "alice", now + 2).unwrap(), 2);
+        assert!(s.expire(now + 60_001).unwrap().contains(&key(&t)));
+        let mut rows = vec![];
+        s.recall(&t, |row| rows.push(row)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_recall_survives_restart_and_forget_scrubs_the_response() {
+        let dir = tmpdir("recall");
+        let key = Arc::new(Key::random().unwrap());
+        let thread = Thread::Group("one".into());
+        let now = crate::clock::now_ms();
+        let mut s = Store::open(&cfg(&dir), 0, Some(key.clone())).unwrap();
+        s.append(&inc(thread.clone(), now, "alice", "private test"))
+            .unwrap();
+        s.append(&inc(Thread::Group("two".into()), now, "bob", "elsewhere"))
+            .unwrap();
+        s.memory_event(
+            &thread,
+            now + 1,
+            json!({"sender":"alice","own":true,"text":"result","parent":now}),
+        )
+        .unwrap();
+        s.memory_event(&thread, now + 2, json!({"reset":true}))
+            .unwrap();
+        drop(s);
+        let mut s = Store::open(&cfg(&dir), 0, Some(key)).unwrap();
+        let mut rows = vec![];
+        s.recall(&thread, |v| rows.push(v)).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["parent"], now);
+        s.forget("alice").unwrap();
+        rows.clear();
+        s.recall(&thread, |v| rows.push(v)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["reset"], true);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn windowed_read_filters_thread_and_time() {
         let dir = tmpdir("window");
         let mut s = Store::open(&cfg(&dir), 0, None).unwrap();
-        let base = days_from_civil(2026, 12, 5) * 86_400_000;
+        let base = yesterday();
         let g = Thread::Group("Z3JvdXA=".into());
         s.append(&inc(g.clone(), base + 1000, "+4201", "first"))
             .unwrap();
@@ -619,7 +803,7 @@ mod tests {
     fn forgetting_a_sender_stops_the_log_and_scrubs_it() {
         let dir = tmpdir("forget");
         let mut s = Store::open(&cfg(&dir), 0, None).unwrap();
-        let base = days_from_civil(2026, 12, 5) * 86_400_000;
+        let base = yesterday();
         let g = Thread::Group("Z3JvdXA=".into());
         s.append(&inc(g.clone(), base + 1000, "UUID-ONE-HERE", "mine"))
             .unwrap();
@@ -665,7 +849,7 @@ mod tests {
     #[test]
     fn a_wrong_key_is_announced_rather_than_silent() {
         let dir = tmpdir("wrongkey");
-        let base = days_from_civil(2026, 12, 5) * 86_400_000;
+        let base = yesterday();
         let g = Thread::Group("Z3JvdXA=".into());
         {
             let mut s = Store::open(

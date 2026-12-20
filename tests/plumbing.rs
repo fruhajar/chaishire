@@ -226,6 +226,36 @@ scope = "all"
 }
 
 #[test]
+fn assembled_prompt_reserves_generation_and_keeps_the_live_question() {
+    let (url, asked, _llm) = fake_llm("ok");
+    let mut cfg = config("budget", "unused", &url);
+    cfg.llm.context_tokens = 512;
+    cfg.llm.max_tokens = 100;
+    let llm = chaishire::llm::Llm::new(&cfg.llm);
+    let turns = [
+        chaishire::llm::Turn {
+            role: "user",
+            content: "old ".repeat(600),
+        },
+        chaishire::llm::Turn {
+            role: "assistant",
+            content: "old reply".into(),
+        },
+    ];
+    llm.chat_with("profile", "lore", &turns, "live question")
+        .unwrap();
+    let request = asked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(request["messages"].as_array().unwrap().len(), 2);
+    let last = request["messages"][1]["content"].as_str().unwrap();
+    assert!(last.contains("profile") && last.contains("lore") && last.ends_with("live question"));
+    assert!(llm.chat(&[], &"x".repeat(4096)).is_err());
+    assert!(asked.try_recv().is_err());
+    let _ = std::fs::remove_dir_all(log_dir("budget"));
+}
+
+#[test]
 fn note_to_self_round_trip() {
     let (llm_url, asked, _llm) = fake_llm("<think>trains, hm</think>Every 20 minutes until 23:40.");
     let notification = serde_json::json!({
@@ -489,6 +519,9 @@ fn summarize_feeds_the_log_to_the_model() {
         for (i, text) in ["the parts arrived", "meet at six then"].iter().enumerate() {
             store
                 .append(&Incoming {
+                    parent: None,
+                    expires: None,
+                    delete: None,
                     thread: Thread::SelfNote,
                     sender: "+420111222333".into(),
                     text: (*text).into(),
@@ -860,6 +893,9 @@ fn long_windows_are_chunked_and_reduced() {
         for i in 0..40 {
             store
                 .append(&Incoming {
+                    parent: None,
+                    expires: None,
+                    delete: None,
                     thread: Thread::SelfNote,
                     sender: "+420111222333".into(),
                     text: format!("message {i} with enough words in it to take up room"),
@@ -1176,8 +1212,59 @@ fn the_character_is_primed_before_anyone_speaks() {
     let _ = std::fs::remove_dir_all(log_dir("prime"));
 }
 
-/// `run` must keep reading while the worker is busy, and answer everything in
-/// order with one model call at a time.
+#[test]
+fn group_burst_keeps_branches_and_commands_separate() {
+    let now = chaishire::clock::now_ms();
+    let notes = [
+        "chai first",
+        "chai correction",
+        "chai different branch",
+        "chai /reset",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, text)| {
+        let parent = if i < 2 { 100 } else { 200 };
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceNumber":"alice","sourceName":"Alice","timestamp":now+i as i64,
+            "dataMessage":{"groupInfo":{"groupId":"group"},"quote":{"id":parent},"message":text}
+        }}})
+        .to_string()
+    })
+    .collect();
+    let (url, asked, _llm) = fake_llm("received");
+    let (socket, requests, _signal) = fake_signal_closing("groupbatch", notes, Some(3));
+    let cfg = config_extra(
+        "groupbatch",
+        &socket,
+        &url,
+        "allow_groups = [\"group\"]\nmention_only = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run().unwrap_err();
+    let calls: Vec<_> = asked.try_iter().collect();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("first\ncorrection")
+    );
+    let sends: Vec<_> = requests
+        .try_iter()
+        .filter(|r| r["method"] == "send")
+        .collect();
+    assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 1);
+    assert!(
+        sends[2]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("forgot 4 messages")
+    );
+    let _ = std::fs::remove_dir_all(log_dir("groupbatch"));
+}
+
+/// Private Note-to-Self requests remain individual.
 #[test]
 fn the_queue_answers_everything_it_receives() {
     let notes: Vec<String> = (0..3)
@@ -1232,6 +1319,9 @@ fn forget_me_scrubs_the_log_and_stops_collecting() {
         for (i, text) in ["the parts arrived", "meet at six then"].iter().enumerate() {
             store
                 .append(&Incoming {
+                    parent: None,
+                    expires: None,
+                    delete: None,
                     thread: Thread::SelfNote,
                     sender: "+420111222333".into(),
                     text: (*text).into(),

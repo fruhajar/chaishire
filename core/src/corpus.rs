@@ -207,6 +207,14 @@ impl Corpus {
             return Ok(0);
         }
         let cutoff = crate::clock::now_ms() - self.retention_days * 86_400_000;
+        self.remove_if(|_, r| r.ts < cutoff)
+    }
+
+    pub fn delete(&self, target: &Tag, ts: i64) -> Result<usize, String> {
+        self.remove_if(|tag, r| tag == target && r.ts == ts)
+    }
+
+    fn remove_if(&self, remove: impl Fn(&Tag, &Reply) -> bool) -> Result<usize, String> {
         let mut dropped = 0;
         for path in self.files()? {
             let Some(meta) = self.meta(&path)? else {
@@ -217,7 +225,7 @@ impl Corpus {
                 subject: meta.subject.clone(),
             };
             let replies = self.replies(&tag)?;
-            let kept: Vec<&Reply> = replies.iter().filter(|r| r.ts >= cutoff).collect();
+            let kept: Vec<&Reply> = replies.iter().filter(|r| !remove(&tag, r)).collect();
             if kept.len() == replies.len() {
                 continue;
             }

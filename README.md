@@ -245,6 +245,33 @@ because signal-cli downloads and keeps them all. Note the unit deliberately does
 not pass `--ignore-attachments`: with it, an envelope lists a picture whose bytes
 were never fetched, so the bot is told about a file that does not exist.
 
+### Conversation memory
+
+With an encrypted log and `llm.history_turns` above zero, each logged thread
+gets its own retrieval graph. It rebuilds from that thread's retained records,
+including delivered answers, after restart. Other threads and the longer-lived
+analysis corpus are not chat history. With logging off or outside its scope,
+only the short in-memory conversation is available.
+
+Signal reply paths take priority. Shared words and word pairs, their rarity,
+authors and mentions provide weaker links; nearby messages are not assumed to
+be replies. At idle, evicted exchanges can be consolidated into working notes,
+topic aliases and inferred relationships. These derived hints are transient.
+Card lore can match the current message and its direct parent. Profile builds
+use the subject's own corpus, with relationship labels rather than other
+people's quoted text. `persona.in_replies` still controls use of profile notes.
+
+`/reset` clears the thread's working context and records a boundary. Only an
+explicit reply can recover the older branch. `/summarize` still uses the
+requested log window. `/forget me` also invalidates affected working memory.
+Signal timers on newly received messages limit their lifetime; disappearing
+messages don't enter long-lived profiles. Remote deletes are matched against
+the sender, thread and target timestamp. Earlier logs lack these Signal fields.
+
+Set `llm.context_tokens` to the server's per-slot capacity. Chat requests reserve
+generation space and estimate template overhead before sending. Older pairs,
+examples and optional context can be omitted to fit the live request.
+
 ### The message log
 
 `/summarize` needs messages the bot was never asked to answer, so it appends what
@@ -767,26 +794,24 @@ detects it.
 **The log needs re-evaluating.** `store.scope = "groups"` keeps one-to-one
 messages off disk, which is the first cut, not the last word. Still open: the log
 is also the injection corpus, since text written today is replayed into a model
-weeks later; `retention_days` is the only bound on how much history a newly added
-group member can summarise; and nothing distinguishes a message the author
-deleted in Signal from one they did not.
+weeks later; newly added group members can ask about retained history.
+Signal does not report local-only deletions on another device.
 
 ## Known limits
 
 - One message at a time, but it keeps listening. A reader loop takes messages
   off the socket and one worker answers them, so a 60-second picture no longer
   makes the bot deaf: receipts land, `/shut` arrives, and the queue drains in
-  order. Exactly one model call runs at a time, which is deliberate rather than a
+  order. Consecutive addressed texts from one sender on the same reply branch
+  within four seconds can share an answer. Commands, media and Note-to-Self
+  remain separate. Exactly one model call runs at a time, which is deliberate rather than a
   limitation, since the chat and vision backends share four cores and would halve
   each other. Past eight waiting messages the rest are dropped with a log line,
   because a pile of stale questions answered ten minutes late is worse than none.
 - Typing indicators expire after about 15 seconds, so a slow answer shows as idle
   before it lands. Fixing it properly needs a re-ping thread.
-- Conversational context lives in memory, so a restart forgets every thread. The
-  message log on disk survives, so `/summarize` does not care.
 - Reactions and voice notes are ignored, and non-image attachments are seen but
-  not read. A quoted message
-  is read only far enough to know that its mentions are not addressed to the bot.
+  not read. Quoted mentions are not addresses to the bot.
 - No streaming: the reply arrives whole, after the full generation.
 - Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire
   exits and systemd starts it again five seconds later. At startup it waits up

@@ -27,6 +27,10 @@ impl Attachment {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Incoming {
     pub thread: Thread,
+    /// Signal's explicit parent only. Never copy a quoted body into another record.
+    pub parent: Option<i64>,
+    pub expires: Option<i64>,
+    pub delete: Option<i64>,
     /// Who typed it: own account for sync transcripts, the sender otherwise.
     pub sender: String,
     pub text: String,
@@ -49,10 +53,14 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     let timestamp = env.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
 
     if let Some(dm) = env.get("dataMessage") {
+        if dm["viewOnce"] == true {
+            return None;
+        }
         let attachments = parse_attachments(dm.get("attachments"));
         // A picture with no caption is still a message worth answering.
         let text = nonempty(dm.get("message")).unwrap_or_default();
-        if text.is_empty() && attachments.is_empty() {
+        let delete = dm["remoteDelete"]["targetTimestamp"].as_i64();
+        if text.is_empty() && attachments.is_empty() && delete.is_none() {
             return None;
         }
         // JSON null is Some(Value::Null), not None, so or_else on get() never
@@ -65,6 +73,9 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         };
         return Some(Incoming {
             thread,
+            parent: parent(dm),
+            expires: expires(dm, timestamp),
+            delete,
             sender,
             sender_name: first_str(env, &["sourceName"]),
             text,
@@ -81,9 +92,13 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     // A linked device sees our own outgoing messages as sent transcripts; that is
     // how Note-to-Self and anything typed on the phone reaches us.
     let sent = env.get("syncMessage")?.get("sentMessage")?;
+    if sent["viewOnce"] == true {
+        return None;
+    }
     let attachments = parse_attachments(sent.get("attachments"));
     let text = nonempty(sent.get("message")).unwrap_or_default();
-    if text.is_empty() && attachments.is_empty() {
+    let delete = sent["remoteDelete"]["targetTimestamp"].as_i64();
+    if text.is_empty() && attachments.is_empty() && delete.is_none() {
         return None;
     }
     let thread = match group_id(sent) {
@@ -103,6 +118,9 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     };
     Some(Incoming {
         thread,
+        parent: parent(sent),
+        expires: expires(sent, timestamp),
+        delete,
         sender: account.to_string(),
         sender_name: None,
         text,
@@ -114,6 +132,24 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         attachments,
         mentions: mention_ids(sent),
     })
+}
+
+fn expires(dm: &Value, ts: i64) -> Option<i64> {
+    let ttl = dm["expiresInSeconds"].as_i64().filter(|n| *n > 0)?;
+    Some(
+        dm["timestamp"]
+            .as_i64()
+            .unwrap_or(ts)
+            .saturating_add(ttl.saturating_mul(1000)),
+    )
+}
+
+fn parent(message: &Value) -> Option<i64> {
+    message
+        .get("quote")?
+        .get("id")?
+        .as_i64()
+        .filter(|id| *id > 0)
 }
 
 /// The id becomes a path under the attachments directory, so anything that

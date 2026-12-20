@@ -60,9 +60,12 @@ fn request(
 
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .map_err(|e| format!("read status: {e}"))?;
+    reader.read_line(&mut status).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            "read status: timed out".to_string()
+        }
+        _ => format!("read status: {e}"),
+    })?;
     let code: u16 = status
         .split_whitespace()
         .nth(1)
