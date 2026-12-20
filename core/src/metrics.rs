@@ -108,7 +108,12 @@ const DESCS: &[Desc] = &[
     Desc {
         name: "chai_queue_dropped_total",
         kind: "counter",
-        help: "Messages dropped because the queue was full",
+        help: "Messages logged but not answered, because eight or more were waiting",
+    },
+    Desc {
+        name: "chai_queue_overflow_total",
+        kind: "counter",
+        help: "Messages dropped outright, unlogged, because the queue hit its hard limit",
     },
     Desc {
         name: "chai_staying_threads",

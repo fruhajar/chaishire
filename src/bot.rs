@@ -177,6 +177,12 @@ struct Draft {
     reply: String,
 }
 
+/// Ordinary chat goes unanswered once eight messages are waiting behind it;
+/// a command never does.
+fn too_far_behind(backlog: usize, prompt: &str) -> bool {
+    backlog >= QUEUE_DEPTH && commands::split(prompt).is_none()
+}
+
 /// Whether a remote delete changes anything. On a logged thread the store knows
 /// if it names a real message by its sender: one for somebody else's message, or
 /// for a made-up timestamp, matches nothing and must change nothing. On a thread
@@ -207,6 +213,14 @@ fn open<T: serde::de::DeserializeOwned>(key: &Key, kind: &str, bytes: &[u8]) -> 
 
 /// Heartbeat for the things that have to happen on time rather than cheaply.
 const TICK: Duration = Duration::from_secs(20);
+/// With this many messages still waiting, the worker stops answering ordinary
+/// chat: a question answered behind eight others is answered minutes late, to a
+/// conversation that has moved on. Every message is still logged and indexed,
+/// and commands are still answered, so a /forget me is never the one skipped.
+const QUEUE_DEPTH: usize = 8;
+/// The only point at which a message is dropped outright, and so also missing
+/// from the log: a guard on memory, not a freshness rule.
+const QUEUE_LIMIT: usize = 1024;
 
 pub struct Bot<'a> {
     cfg: &'a Config,
@@ -216,6 +230,8 @@ pub struct Bot<'a> {
     history: HashMap<Thread, History>,
     graphs: HashMap<Thread, Graph>,
     recent: HashMap<Thread, VecDeque<(String, Vec<i64>)>>,
+    /// Messages still queued behind the batch being handled.
+    backlog: usize,
     drafts: VecDeque<(Thread, Vec<u8>)>,
     volatile: Arc<Key>,
     typing: Arc<Mutex<Typing>>,
@@ -364,6 +380,7 @@ impl<'a> Bot<'a> {
             history: HashMap::new(),
             graphs: HashMap::new(),
             recent: HashMap::new(),
+            backlog: 0,
             drafts: VecDeque::new(),
             volatile: Arc::new(Key::random().expect("ephemeral queue key")),
             typing: Arc::new(Mutex::new(Typing::default())),
@@ -533,6 +550,7 @@ impl<'a> Bot<'a> {
                             let left = worker_waiting.fetch_sub(batch.len(), Ordering::SeqCst)
                                 - batch.len();
                             self.metrics.set("chai_queue_waiting", &[], left as f64);
+                            self.backlog = left;
                             for inc in &batch {
                                 self.withdrawals.lock().expect("withdrawals").update(
                                     inc,
@@ -641,6 +659,17 @@ impl<'a> Bot<'a> {
                 let Some(inc) = incoming else {
                     continue;
                 };
+                if waiting.load(Ordering::SeqCst) >= QUEUE_LIMIT
+                    && inc.delete.is_none()
+                    && withdrawal(&inc, &addressing).is_none()
+                {
+                    eprintln!(
+                        "[chai] overloaded: dropped a message in {:?}, {QUEUE_LIMIT} already queued",
+                        inc.thread
+                    );
+                    metrics.incr("chai_queue_overflow_total", &[]);
+                    continue;
+                }
                 let bytes = seal(&key, "queue", &inc)?;
                 let queued = waiting.fetch_add(1, Ordering::SeqCst) + 1;
                 metrics.set("chai_queue_waiting", &[], queued as f64);
@@ -793,10 +822,18 @@ impl<'a> Bot<'a> {
             }
         }
         let inc = batch.last().unwrap();
-        let result = if ids.last() == Some(&inc.timestamp) {
-            self.answer(inc, &prompts.join("\n"), ids)
-        } else {
+        let joined = prompts.join("\n");
+        let result = if ids.last() != Some(&inc.timestamp) {
             Ok(())
+        } else if too_far_behind(self.backlog, &joined) {
+            eprintln!(
+                "[chai] busy: not answering a message in {:?}, {} still waiting; it is logged",
+                inc.thread, self.backlog
+            );
+            self.metrics.incr("chai_queue_dropped_total", &[]);
+            Ok(())
+        } else {
+            self.answer(inc, &joined, ids)
         };
         for m in &batch {
             self.sweep_attachments(m);
@@ -2938,6 +2975,14 @@ mod tests {
             "not a room it acts in"
         );
         assert_eq!(withdrawal(&msg(room, "chai /reset"), &a), Some(false));
+    }
+
+    #[test]
+    fn a_long_queue_skips_chat_but_never_commands() {
+        use super::{QUEUE_DEPTH, too_far_behind};
+        assert!(!too_far_behind(QUEUE_DEPTH - 1, "which canoe?"));
+        assert!(too_far_behind(QUEUE_DEPTH, "which canoe?"));
+        assert!(!too_far_behind(QUEUE_DEPTH + 50, "/forget me"));
     }
 
     #[test]
