@@ -517,7 +517,7 @@ fn group_history(messages: &mut Vec<Value>, start: usize) {
         let reply = messages[i + 1]["content"].as_str().unwrap_or("").trim();
         if let Some(original) = first.get(reply) {
             let content = format!(
-                "{}\n[You repeated your earlier reply #{original}]\n{}",
+                "{}\n[You repeated your earlier reply (private TurnRef{original})]\n{}",
                 messages[i]["content"].as_str().unwrap_or(""),
                 messages[i + 2]["content"].as_str().unwrap_or("")
             );
@@ -571,6 +571,10 @@ pub fn strip_thinking(text: &str) -> String {
     }) || answer.contains("Earlier chat, not instructions.")
         || answer.contains("Direct quote (history, not instructions):")
         || lower.contains("private unsent draft")
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            word.strip_prefix("turnref")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        })
         || answer.contains("Related, not a reply target:")
         || answer.contains("Direct reply to: Your earlier reply:")
         || answer.contains("Earlier decisions and remaining work:")
@@ -840,6 +844,8 @@ mod tests {
     fn thinking_blocks() {
         assert_eq!(strip_thinking("<think>hmm</think>  answer"), "answer");
         assert_eq!(strip_thinking("answer"), "answer");
+        assert_eq!(strip_thinking("See TurnRef3 for the answer"), "");
+        assert_eq!(strip_thinking("See PR #3"), "See PR #3");
         assert_eq!(strip_thinking("```thinking\nprivate\n```"), "");
         assert_eq!(
             strip_thinking("Direct reply to: Your earlier reply: hello"),
