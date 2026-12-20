@@ -137,6 +137,9 @@ fn fake_signal_interleaved(
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let (tx, rx) = mpsc::channel();
+    // A daemon that will not take any quote, as signal-cli does for an author
+    // it cannot resolve: named in the test, so no other caller changes.
+    let refuse_quotes = name.contains("refuse-quote");
     let handle = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
@@ -151,6 +154,7 @@ fn fake_signal_interleaved(
             let req: Value = serde_json::from_str(&line).unwrap();
             let id = req["id"].clone();
             let method = req["method"].as_str().unwrap_or("").to_string();
+            let quoted = !req["params"]["quoteTimestamp"].is_null();
             tx.send(req).unwrap();
             // listAccounts is asked once at startup to learn the bot's own uuid
             let result = if method == "listAccounts" {
@@ -162,7 +166,13 @@ fn fake_signal_interleaved(
             } else {
                 r#"{"timestamp":1700000000999}"#.to_string()
             };
-            let res = format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#);
+            let res = if refuse_quotes && method == "send" && quoted {
+                format!(
+                    r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"no quote"}},"id":{id}}}"#
+                )
+            } else {
+                format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#)
+            };
             if method == "send"
                 && let Some(n) = after_send.take()
             {
@@ -2183,4 +2193,52 @@ fn every_metric_in_the_source_is_described() {
         "only {seen} metric call sites found; the scan is broken"
     );
     assert!(missing.is_empty(), "undescribed metrics: {missing:?}");
+}
+
+/// The model may answer by quoting an earlier message. If the daemon will not
+/// take that quote, the answer still goes out, plainly, the same as a refused
+/// quote of the live message.
+#[test]
+fn a_refused_historical_quote_still_delivers_the_answer() {
+    let name = "refuse-quote-history";
+    let now = chaishire::clock::now_ms();
+    let group = serde_json::json!({"groupId":"room"});
+    let note = |ts: i64, text: &str| {
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceUuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","sourceName":"Sam","timestamp":ts,
+            "dataMessage":{"message":text,"groupInfo":group}
+        }}})
+        .to_string()
+    };
+    let (url, _asked, _m) = fake_llm("[reply PickRef1] It is turquoise.");
+    let (socket, requests, _s) = fake_signal_seq(
+        name,
+        vec![
+            note(now - 60_000, "the canoe is turquoise"),
+            note(now, "chai what colour is the canoe?"),
+        ],
+    );
+    let cfg = config_extra(
+        name,
+        &socket,
+        &url,
+        "allow_groups = [\"room\"]\nmention_only = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    bot.run_once().unwrap();
+    let sends: Vec<_> = requests
+        .try_iter()
+        .filter(|r| r["method"] == "send")
+        .collect();
+    let refused = sends
+        .iter()
+        .find(|r| !r["params"]["quoteTimestamp"].is_null())
+        .expect("the quote was attempted first");
+    assert_eq!(refused["params"]["quoteTimestamp"], now - 60_000);
+    let plain = sends.last().unwrap();
+    assert!(plain["params"]["quoteTimestamp"].is_null(), "{plain}");
+    assert_eq!(plain["params"]["message"], "It is turquoise.");
+    std::fs::remove_dir_all(log_dir(name)).unwrap();
 }

@@ -2766,15 +2766,23 @@ impl<'a> Bot<'a> {
             account: self.cfg.signal.account.clone(),
         };
         let ts = if let Some((timestamp, author, caption)) = historical {
-            api.reply(
-                &inc.thread,
-                text,
-                &Quote {
-                    timestamp,
-                    author: &author,
-                    text: &caption,
-                },
-            )?
+            let quote = Quote {
+                timestamp,
+                author: &author,
+                text: &caption,
+            };
+            // As for a live quote: a daemon that will not take this one must
+            // not cost the answer, which is already off the prepared list.
+            match api.reply(&inc.thread, text, &quote) {
+                Ok(ts) => ts,
+                Err(e) if e == "send: daemon refused request" => {
+                    if guarded && !self.sources_live(inc, api.rpc) {
+                        return Ok(false);
+                    }
+                    api.send(&inc.thread, text)?
+                }
+                Err(e) => return Err(e),
+            }
         } else if quoting {
             let quote = Quote {
                 timestamp: inc.timestamp,
