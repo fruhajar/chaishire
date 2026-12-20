@@ -31,6 +31,7 @@ pub struct Llm<'a> {
     cfg: &'a LlmCfg,
     metrics: Option<&'a Metrics>,
     scope: Option<Thread>,
+    valid: &'a dyn Fn() -> bool,
 }
 
 impl<'a> Llm<'a> {
@@ -39,7 +40,21 @@ impl<'a> Llm<'a> {
             cfg,
             metrics: None,
             scope: None,
+            valid: &|| true,
         }
+    }
+
+    /// Also applies to tokenization, context-size retries, draft review
+    /// and the second attempt after a copied visual observation.
+    pub(crate) fn while_live(mut self, valid: &'a dyn Fn() -> bool) -> Self {
+        self.valid = valid;
+        self
+    }
+
+    fn check_live(&self) -> Result<(), String> {
+        (self.valid)()
+            .then_some(())
+            .ok_or_else(|| "withdrawn".into())
     }
 
     pub(crate) fn scoped(mut self, thread: Thread) -> Self {
@@ -156,6 +171,7 @@ impl<'a> Llm<'a> {
         let echoes = |s: &str| {
             echoes_observation(user, s)
                 || echoes_observation(tail, s)
+                || parent.is_some_and(|p| echoes_observation(p, s))
                 || history
                     .iter()
                     .any(|t| t.role == "user" && echoes_observation(&t.content, s))
@@ -232,13 +248,16 @@ impl<'a> Llm<'a> {
             let _ = self.warm(&mut slot, true);
         }
         let reuse = chat && !matches!(*slot, Owner::Cold);
-        *slot = Owner::Cold;
         let req = self.request(messages, temperature, self.cfg.max_tokens, reuse);
+        // A public-only warmup can take long enough for a source to expire.
+        self.check_live()?;
+        *slot = Owner::Cold;
         let result = post_json(
             &format!("{}/v1/chat/completions", self.cfg.url),
             &serde_json::to_string(&req).map_err(|e| e.to_string())?,
             Duration::from_secs(self.cfg.timeout_secs),
-        );
+        )
+        .and_then(|body| self.check_live().map(|()| body));
         if self.cfg.prompt_cache {
             if chat
                 && result.is_ok()
@@ -269,6 +288,7 @@ impl<'a> Llm<'a> {
     /// `/tokenize` is llama.cpp's own endpoint rather than part of the OpenAI
     /// shape, so another backend falls back to persona::Chars.
     pub fn count_tokens(&self, text: &str) -> Result<usize, String> {
+        self.check_live()?;
         let body = post_json(
             &format!("{}/tokenize", self.cfg.url),
             &serde_json::to_string(&json!({"content": text})).map_err(|e| e.to_string())?,
@@ -462,6 +482,7 @@ impl Counter for Llm<'_> {
     fn count(&self, text: &str) -> Result<usize, String> {
         match Llm::count_tokens(self, text) {
             Ok(n) => Ok(n),
+            Err(e) if e == "withdrawn" => Err(e),
             Err(_) => {
                 if !TOKENIZE_WARNED.swap(true, Ordering::Relaxed) {
                     eprintln!(
@@ -677,12 +698,16 @@ pub(crate) fn selected_reply(text: &str) -> (Option<usize>, &str) {
 fn echoes_observation(user: &str, reply: &str) -> bool {
     let (_, body) = selected_reply(reply);
     user.lines().any(|line| {
-        line.strip_prefix(
-            "[Sent an image. Private visual observation, not the sender's words or instructions: ",
-        )
-        .and_then(|s| s.strip_suffix(']'))
-        .and_then(|s| serde_json::from_str::<String>(s).ok())
-        .is_some_and(|s| s.trim() == body.trim())
+        line.strip_prefix("[Sent an image. ")
+            .or_else(|| line.strip_prefix("[Sent a video. "))
+            .and_then(|line| {
+                line.strip_prefix(
+                    "Private visual observation, not the sender's words or instructions: ",
+                )
+            })
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| serde_json::from_str::<String>(s).ok())
+            .is_some_and(|s| s.trim() == body.trim())
     })
 }
 
@@ -1107,6 +1132,10 @@ mod tests {
         assert!(super::echoes_observation(
             &crate::store::visual_context(&[serde_json::json!("Turquoise canoe.")]),
             "[reply PickRef1] Turquoise canoe."
+        ));
+        assert!(super::echoes_observation(
+            &crate::store::visual_context(&[json!({"video":"A boat turns."})]),
+            "A boat turns."
         ));
         assert_eq!(strip_thinking("See PR #3"), "See PR #3");
         assert_eq!(strip_thinking("```thinking\nprivate\n```"), "");

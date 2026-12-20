@@ -272,7 +272,7 @@ timeout_secs = 20
 [names]
 # "+420111222333" = "Jerry"
 
-# Looking at pictures, through a second llama-server started with a vision
+# Looking at pictures and video previews through a second llama-server with a vision
 # projector (deploy/llama-vision.service, port 8090). Empty disables it, which is
 # the default. Pictures never use the chat server's prefix slot.
 [vision]
@@ -285,11 +285,10 @@ model = ""
 # allowed, encrypted group logs. The original caption is supplied separately.
 prompt = """Describe visible details and legible text concisely. Mark uncertainty. \
 The caption can indicate which details matter."""
-max_bytes = 4194304           # larger pictures get an unavailable marker
+max_bytes = 4194304           # per photo or clip; clips also need ffmpeg and are capped at 20 MiB
 timeout_secs = 600            # a photo on four cores is slow
 attachments_dir = "$HOME/.local/share/signal-cli/attachments"
-# signal-cli keeps every attachment it receives; this deletes the ones the bot
-# actually looked at.
+# Delete downloaded attachments after handling, including unreadable ones.
 delete_after = true
 
 [metrics]

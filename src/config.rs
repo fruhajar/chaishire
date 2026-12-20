@@ -61,9 +61,8 @@ pub struct Vision {
     pub model: String,
     #[serde(default = "default_vision_prompt")]
     pub prompt: String,
-    /// Bigger pictures are refused with a reason rather than queued: there is
-    /// no image library here to downscale with, and a 12 MP photo on four cores
-    /// is minutes.
+    /// Larger attachments retain their type but skip vision. Video input
+    /// has a separate hard ceiling of 20 MiB.
     #[serde(default = "default_vision_max_bytes")]
     pub max_bytes: u64,
     #[serde(default = "default_vision_timeout")]

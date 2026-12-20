@@ -11,3 +11,4 @@ pub mod configcli;
 pub mod llm;
 mod memory;
 mod semantic;
+mod video;

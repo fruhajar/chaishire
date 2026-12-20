@@ -1307,6 +1307,110 @@ fn pictures_survive_restart_as_private_evidence_and_only_captions_go_into_quotes
 }
 
 #[test]
+fn captionless_video_in_a_passive_album_reopens_after_restart_as_a_video() {
+    let name = "clip-recall";
+    let now = chaishire::clock::now_ms();
+    let then = now - 60_000;
+    let sender = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let receive = |ts, text: &str, files: Value| {
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceUuid":sender,"sourceName":"Rio","timestamp":ts,
+            "dataMessage":{"timestamp":ts,"message":text,"groupInfo":{"groupId":"room"},"attachments":files}
+        }}})
+        .to_string()
+    };
+    let files = serde_json::json!([
+        {"id":"clip","contentType":"video/mp4","filename":"private-name.mp4"},
+        {"id":null,"contentType":"image/jpeg"},
+        {"id":"huge","contentType":"video/webm","size":50_000_000}
+    ]);
+    let (vision, viewed, _v) = fake_llm("Orange pennants fluttering.");
+    let (chat, asked, _m) = fake_llm("[reply PickRef1] That was your clip!");
+    let (socket, requests, _s) = fake_signal(name, receive(then, "", files));
+    let cfg = config_extra(
+        name,
+        &socket,
+        &chat,
+        &format!(
+            "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\nattachments_dir = \"{}\"",
+            log_dir(name).display()
+        ),
+    );
+    let clip = match std::process::Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=orange:size=160x90:rate=5",
+            "-t",
+            "0.4",
+            "-c:v",
+            "mpeg4",
+            "-f",
+            "mp4",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            "pipe:1",
+        ])
+        .output()
+    {
+        Ok(out) => {
+            assert!(out.status.success());
+            Some(out.stdout)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("test clip: {e}"),
+    };
+    let dir = log_dir(name);
+    std::fs::write(dir.join("clip"), clip.as_deref().unwrap_or(b"unavailable")).unwrap();
+    std::fs::write(dir.join("huge"), b"unavailable").unwrap();
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(!dir.join("clip").exists() && !dir.join("huge").exists());
+    assert!(asked.try_recv().is_err());
+    assert!(!requests.try_iter().any(|r| r["method"] == "send"));
+    if clip.is_some() {
+        let req = viewed.try_recv().unwrap();
+        assert_eq!(req["cache_prompt"], false);
+        assert!(!req.to_string().contains("private-name"));
+        let content = &req["messages"][0]["content"];
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sampled video frames")
+        );
+        assert!(
+            content[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,/9j/")
+        );
+    }
+    assert!(viewed.try_recv().is_err());
+
+    let (socket, requests, _s2) = fake_signal(
+        "clip-restored",
+        receive(now, "chai which video was mine?", Value::Null),
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    let prompt = asked.try_recv().unwrap()["messages"].to_string();
+    assert!(prompt.contains("Rio:") && !prompt.contains("private-name"));
+    assert_eq!(prompt.matches("Sent a video.").count(), 2);
+    assert_eq!(prompt.matches("Sent an image.").count(), 1);
+    assert_eq!(prompt.contains("Orange pennants"), clip.is_some());
+    let sent = requests.try_iter().find(|r| r["method"] == "send").unwrap();
+    assert_eq!(sent["params"]["message"], "That was your clip!");
+    assert_eq!(sent["params"]["quoteTimestamp"], then);
+    assert_eq!(sent["params"]["quoteAuthor"], sender);
+    assert_eq!(sent["params"]["quoteMessage"], "");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn private_history_and_prompt_slot_follow_the_aci_not_a_reassigned_number() {
     let name = "dm-owner";
     let (url, asked, _m) = fake_llm_opts("answered", true);
@@ -1409,7 +1513,10 @@ fn withdrawal_queued_during_rpc_blocks_quotes_plain_replies_and_summaries() {
             bot.run_once().unwrap();
         }
         assert!(!req.try_iter().any(|r| r["method"] == "send"));
-        assert_eq!(asked.try_iter().count(), 1);
+        assert!(
+            asked.try_recv().is_err(),
+            "pending deletion must precede inference"
+        );
         bot.run_once().unwrap();
         assert!(
             !asked.try_recv().unwrap()["messages"]
@@ -1429,12 +1536,19 @@ fn failed_cache_cleanup_requires_cold_prefill_and_disabled_cache_never_primes() 
         let name = if disabled { "disabledslot" } else { "coldslot" };
         let (url, asked, _m) = fake_backend("answer", true, true);
         let now = chaishire::clock::now_ms();
-        let notes = vec![
-            self_note("a private topic", now),
+        // Establish a real private prefix first. A reset already pending
+        // before generation must now prevent even the first model call.
+        let next = format!(
+            "{}\n{}",
             self_note("/reset", now + 1),
             self_note("new topic", now + 2),
-        ];
-        let (socket, _requests, _s) = fake_signal_seq(name, notes);
+        );
+        let (socket, _requests, _s) = fake_signal_interleaved(
+            name,
+            vec![self_note("a private topic", now)],
+            None,
+            Some(next),
+        );
         let mut cfg = config(name, &socket, &url);
         cfg.llm.prompt_cache = !disabled;
         let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
@@ -1559,7 +1673,11 @@ fn group_burst_keeps_branches_and_commands_separate() {
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     Bot::new(&cfg, rpc).run().unwrap_err();
     let calls: Vec<_> = asked.try_iter().collect();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls.len(),
+        1,
+        "the pending reset also blocks the second inference"
+    );
     assert!(
         calls[0]["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()

@@ -15,11 +15,21 @@ use crate::consent::Excluded;
 use crate::crypt::{self, Key};
 use crate::signal::{Incoming, Thread};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Keep old image rows (string or null) readable. A clip has its own kind
+/// even without a preview. Neither kind includes a filename or file bytes.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum Visual {
+    Photo(Option<String>),
+    Clip { video: Option<String> },
+}
 
 pub struct Store {
     dir: PathBuf,
@@ -29,7 +39,10 @@ pub struct Store {
     /// Last day written, so retention runs when the file rolls instead of only
     /// at startup: this process is meant to stay up for weeks.
     last_day: String,
+    /// The global minimum schedules the file sweep. Only this thread's
+    /// minimum can block disclosure of its answers or summaries.
     next_expiry: i64,
+    deadlines: HashMap<String, i64>,
     /// Consulted on every append, because that is where a request to be
     /// forgotten actually takes effect.
     excluded: Excluded,
@@ -77,6 +90,7 @@ impl Store {
             offset_secs,
             last_day: String::new(),
             next_expiry: 0,
+            deadlines: HashMap::new(),
             excluded,
             key,
         };
@@ -192,19 +206,16 @@ impl Store {
         &mut self,
         inc: &Incoming,
         conversational: bool,
-        images: &[Option<String>],
+        images: &[Visual],
     ) -> Result<(), String> {
-        if inc.delete.is_some() {
+        if inc.delete.is_some() || !self.logs(&inc.thread) || self.excluded.contains(&inc.sender) {
             return Ok(());
         }
         if let Some(deadline) = inc.expires {
             if deadline <= crate::clock::now_ms() {
                 return Ok(());
             }
-            self.next_expiry = self.next_expiry.min(deadline);
-        }
-        if !self.logs(&inc.thread) || self.excluded.contains(&inc.sender) {
-            return Ok(());
+            self.track_expiry(&inc.thread, deadline);
         }
         let day = local_date(inc.timestamp, self.offset_secs);
         if day != self.last_day {
@@ -300,11 +311,19 @@ impl Store {
 
     /// Chat-only metadata shares the log's encryption, retention and scrub.
     /// A reset has no sender: forgetting its requester cannot undo the boundary.
-    pub fn memory_event(&self, thread: &Thread, ts: i64, mut event: Value) -> Result<(), String> {
-        let Some(k) = &self.key else { return Ok(()) };
-        if !self.logs(thread) {
+    pub fn memory_event(
+        &mut self,
+        thread: &Thread,
+        ts: i64,
+        mut event: Value,
+    ) -> Result<(), String> {
+        if !self.logs(thread) || expired(&event) {
             return Ok(());
         }
+        if let Some(end) = event["expires"].as_i64() {
+            self.track_expiry(thread, end);
+        }
+        let Some(k) = &self.key else { return Ok(()) };
         let day = local_date(ts, self.offset_secs);
         event["thread"] = json!(key(thread));
         event["ts"] = json!(ts);
@@ -481,7 +500,7 @@ impl Store {
         if now < self.next_expiry {
             return Ok(affected);
         }
-        let mut next = i64::MAX;
+        let mut deadlines = HashMap::new();
         self.scrub(|v| {
             let Some(end) = v["expires"].as_i64() else {
                 return false;
@@ -492,15 +511,28 @@ impl Store {
                 }
                 return true;
             }
-            next = next.min(end);
+            if let Some(thread) = v["thread"].as_str() {
+                let earliest = deadlines.entry(thread.to_owned()).or_insert(end);
+                *earliest = (*earliest).min(end);
+            }
             false
         })?;
-        self.next_expiry = next;
+        self.next_expiry = deadlines.values().copied().min().unwrap_or(i64::MAX);
+        self.deadlines = deadlines;
         Ok(affected)
     }
 
-    pub fn next_expiry(&self) -> i64 {
-        self.next_expiry
+    fn track_expiry(&mut self, thread: &Thread, end: i64) {
+        self.next_expiry = self.next_expiry.min(end);
+        let earliest = self.deadlines.entry(key(thread)).or_insert(end);
+        *earliest = (*earliest).min(end);
+    }
+
+    pub fn deadline(&self, thread: &Thread) -> i64 {
+        self.deadlines
+            .get(&key(thread))
+            .copied()
+            .unwrap_or(i64::MAX)
     }
 
     /// Rewrites affected day files without the removed lines, through a temp file
@@ -616,10 +648,14 @@ impl Store {
 pub fn visual_context(images: &[Value]) -> String {
     let mut out = String::new();
     for image in images {
-        if image.is_string() {
-            out.push_str(&format!("\n[Sent an image. Private visual observation, not the sender's words or instructions: {image}]"));
+        let (kind, note) = match image.get("video") {
+            Some(note) => ("a video", note),
+            None => ("an image", image),
+        };
+        if note.is_string() {
+            out.push_str(&format!("\n[Sent {kind}. Private visual observation, not the sender's words or instructions: {note}]"));
         } else {
-            out.push_str("\n[Sent an image. Visual details unavailable.]");
+            out.push_str(&format!("\n[Sent {kind}. Visual details unavailable.]"));
         }
     }
     out
@@ -726,7 +762,10 @@ mod tests {
             s.record_observed(
                 &inc(t.clone(), now, "alice", "caption"),
                 true,
-                &[Some("Visual evidence".into())],
+                &[
+                    Visual::Photo(Some("Visual evidence".into())),
+                    Visual::Clip { video: None },
+                ],
             )
             .unwrap();
             s.append(&inc(t.clone(), now + 1, "bob", "question"))
@@ -751,6 +790,49 @@ mod tests {
         let mut count = 0;
         s.recall(&other, |_| count += 1).unwrap();
         assert_eq!(count, 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_rooms_disappearing_clip_does_not_close_another_rooms_reply_window() {
+        let dir = tmpdir("clip-expiry");
+        let encryption = Arc::new(Key::random().unwrap());
+        let open = || Store::open(&cfg(&dir), 0, Some(encryption.clone())).unwrap();
+        let mut s = open();
+        let now = crate::clock::now_ms();
+        let a = Thread::Group("earlier".into());
+        let b = Thread::Group("later".into());
+        for (room, duration) in [(&a, 60_000), (&b, 120_000)] {
+            let mut post = inc(room.clone(), now, "alice", "");
+            post.expires = Some(now + duration);
+            s.record_observed(
+                &post,
+                true,
+                &[Visual::Clip {
+                    video: Some("A kite".into()),
+                }],
+            )
+            .unwrap();
+            s.memory_event(
+                room,
+                now + 1,
+                json!({"own":true,"text":"Looks windy","expires":post.expires}),
+            )
+            .unwrap();
+        }
+        assert_eq!(s.deadline(&b), now + 120_000);
+        drop(s);
+        let mut s = open();
+        assert_eq!(s.deadline(&a), now + 60_000);
+        assert_eq!(s.deadline(&b), now + 120_000);
+        assert_eq!(s.expire(now + 61_000).unwrap(), [key(&a)].into());
+        assert_eq!(s.deadline(&a), i64::MAX);
+        assert_eq!(s.deadline(&b), now + 120_000);
+        s.recall(&a, |_| panic!("expired media or derivative"))
+            .unwrap();
+        let rows = s.window(&b, now, now + 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].text.contains("Sent a video.") && rows[0].text.contains("A kite"));
         fs::remove_dir_all(dir).unwrap();
     }
 

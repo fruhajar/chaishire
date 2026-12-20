@@ -8,11 +8,11 @@ pub enum Thread {
     Group(String),
 }
 
-/// A file signal-cli has already written to its attachments directory.
+/// A Signal attachment, whether or not signal-cli downloaded it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
-    /// signal-cli's id, which is also the file name on disk.
-    pub id: String,
+    /// Only a usable local id can address a file on disk.
+    pub id: Option<String>,
     pub content_type: String,
     pub filename: Option<String>,
     pub size: u64,
@@ -21,6 +21,21 @@ pub struct Attachment {
 impl Attachment {
     pub fn is_image(&self) -> bool {
         self.content_type.starts_with("image/")
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.content_type.starts_with("video/")
+            || (matches!(self.content_type.as_str(), "" | "application/octet-stream")
+                && self.filename.as_deref().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp"]
+                        .iter()
+                        .any(|ext| name.ends_with(ext))
+                }))
+    }
+
+    pub fn is_visual(&self) -> bool {
+        self.is_image() || self.is_video()
     }
 }
 
@@ -79,7 +94,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
             return None;
         }
         let attachments = parse_attachments(dm.get("attachments"));
-        // A picture with no caption is still a message worth answering.
+        // A photo or video without a caption is still a message.
         let (text, mentions) = message_and_mentions(dm);
         let delete = dm["remoteDelete"]["targetTimestamp"].as_i64();
         if text.is_empty() && attachments.is_empty() && delete.is_none() {
@@ -220,25 +235,21 @@ fn parse_attachments(list: Option<&Value>) -> Vec<Attachment> {
     };
     rows.iter()
         .filter_map(|a| {
-            let id = a.get("id").and_then(Value::as_str)?;
-            if !safe_id(id) {
-                eprintln!("[chai] ignoring an attachment with a suspicious id");
-                return None;
-            }
-            Some(Attachment {
-                id: id.to_string(),
+            let file = Attachment {
+                id: a["id"].as_str().filter(|id| safe_id(id)).map(str::to_owned),
                 content_type: a
                     .get("contentType")
                     .and_then(Value::as_str)
                     .unwrap_or("application/octet-stream")
-                    .to_string(),
+                    .to_ascii_lowercase(),
                 filename: a
                     .get("filename")
                     .and_then(Value::as_str)
                     .filter(|f| !f.is_empty())
                     .map(str::to_string),
                 size: a.get("size").and_then(Value::as_u64).unwrap_or(0),
-            })
+            };
+            (file.id.is_some() || file.is_visual()).then_some(file)
         })
         .collect()
 }
@@ -749,8 +760,8 @@ mod tests {
         assert_eq!(inc.attachments[0].filename.as_deref(), Some("cat.jpg"));
     }
 
-    /// The id is used as a file name, so anything that could escape the
-    /// attachments directory is dropped rather than cleaned up.
+    /// Unavailable media retain their type but never a path. Unusable
+    /// non-visual attachments are dropped altogether.
     #[test]
     fn hostile_attachment_ids_are_dropped() {
         for id in [
@@ -766,12 +777,33 @@ mod tests {
                 "timestamp": 21i64,
                 "dataMessage": {
                     "timestamp": 21i64, "message": "look",
-                    "attachments": [{"id": id, "contentType": "image/png", "size": 1u64}]
+                    "attachments": [{"id": id, "contentType": "image/png", "size": 1u64},
+                                    {"id": id, "contentType": "text/plain"}]
                 }
             });
             let inc = parse_envelope(&env, ME).unwrap();
-            assert!(inc.attachments.is_empty(), "accepted a bad id: {id:?}");
+            assert_eq!(inc.attachments.len(), 1);
+            assert!(inc.attachments[0].is_image());
+            assert_eq!(inc.attachments[0].id, None);
         }
+    }
+
+    #[test]
+    fn captionless_undownloaded_clips_survive_but_view_once_does_not() {
+        let mut env = json!({"sourceUuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "timestamp":21,"dataMessage":{"attachments":[
+            {"id":null,"contentType":"Video/MP4"},
+            {"filename":"clip.WEBM","contentType":"application/octet-stream"}
+        ]}});
+        let inc = parse_envelope(&env, ME).unwrap();
+        assert_eq!(inc.attachments.len(), 2);
+        assert!(
+            inc.attachments
+                .iter()
+                .all(|a| a.id.is_none() && a.is_video() && !a.is_image())
+        );
+        env["dataMessage"]["viewOnce"] = json!(true);
+        assert!(parse_envelope(&env, ME).is_none());
     }
 
     #[test]

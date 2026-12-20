@@ -186,7 +186,7 @@ example config is for.
 `task_temperature`, with no examples, because a verdict wants the job done rather
 than a voice imitated.
 
-### Pictures
+### Pictures and videos
 
 Set `[vision] url` and run the second backend to enable vision. The vision
 model privately describes each picture. The chat character responds to the
@@ -195,6 +195,15 @@ sender, original caption and separate fallible observations. This works even
 with stay off for allowed, logged groups. The observations are searchable and
 expire with the source. They are never used as the sender's style samples,
 interaction preferences, bridge evidence or Signal quote text.
+
+The same applies to videos, including captionless clips and mixed albums.
+With `ffmpeg` installed and vision enabled, the bot samples up to six frames
+from the opening seconds of supported MP4/MOV and WebM/Matroska files into one
+silent JPEG over local pipes. Only the preview goes to the vision server.
+`vision.max_bytes` applies to the input (4 MiB by default, hard ceiling of
+20 MiB for clips). Missing downloads, larger files and failed previews still
+count as media posts, with no guess about their contents. View-once messages
+stay out of memory.
 
 **It is a second `llama-server` on purpose.** Pictures do not use the chat
 server's private prefix slot.
@@ -349,6 +358,10 @@ requested log window. `/forget me` also invalidates affected working memory.
 Signal timers on newly received messages limit their lifetime; disappearing
 messages don't enter long-lived profiles. Remote deletes are matched against
 the sender, thread and target timestamp. Earlier logs lack these Signal fields.
+The bot checks for pending withdrawals before tokenizing or sending private
+conversation context to the model, including retries, and before delivery.
+Expiry is checked per thread, so one room's timer cannot block another room's
+reply or summary.
 
 Set `llm.context_tokens` to the server's per-slot capacity. Chat requests reserve
 generation space and estimate template overhead before sending. Older pairs,
@@ -357,7 +370,7 @@ examples and optional context can be omitted to fit the live request.
 ### The message log
 
 `/summarize` needs messages the bot was never asked to answer, so it appends what
-it sees to `~/.local/state/chaishire/log`, one JSONL file per local day,
+it sees to `~/.local/state/chaishire/log`, one encrypted `.chai` file per local day,
 including messages in threads it stays silent in. The directory is 0700 and the
 files 0600, `retention_days` is enforced rather than advisory, and commands are
 filtered out of a transcript before the model sees it so summaries do not
