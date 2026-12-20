@@ -135,7 +135,7 @@ name is what `/introduce` says.
 
 **One personality for the whole run.** There is no switching and no per-chat
 choice, which is the point: the system turn is assembled once at startup and
-stays byte-identical afterwards, so `--cache-reuse` keeps working. On four cores
+stays byte-identical afterwards, so exact prefix caching can work. On four cores
 prefill is three to five times decode, and a prompt that moves is the most
 expensive thing a feature can do here.
 
@@ -168,8 +168,7 @@ register it has been shown far more reliably than one it has been told about, so
 two or three demonstrations of the shape you want (a one-line answer to
 affection, a direct answer to a real question, a flat admission of not knowing)
 do more than any amount of instruction. They are sent as real turns before the
-thread, never trimmed as history, and they sit in the `--cache-reuse` prefix, so
-they cost prefill once rather than per message.
+thread and sit in the reusable prefix until a budget cut or cache reset.
 
 Mind where they go: `[[llm.examples]]` must come after every plain key in
 `[llm]`, because TOML quietly makes anything that follows a block part of *that
@@ -189,23 +188,24 @@ than a voice imitated.
 
 ### Pictures
 
-Send a picture and it says what it sees, with the caption and file name passed
-along as hints, since a caption is usually the actual question. Off by default:
-set `[vision] url` and run the second backend.
+Set `[vision] url` and run the second backend to enable vision. The vision
+model privately describes each picture. The chat character responds to the
+picture and caption in its own voice. The same sealed message stores the
+sender, original caption and separate fallible observations. This works even
+with stay off for allowed, logged groups. The observations are searchable and
+expire with the source. They are never used as the sender's style samples,
+interaction preferences, bridge evidence or Signal quote text.
 
-**It is a second `llama-server` on purpose.** Loading a vision projector into the
-chat server disables `--cache-reuse` for every request, and re-prefilling a whole
-thread on every message costs far more than the occasional picture is worth.
+**It is a second `llama-server` on purpose.** Pictures do not use the chat
+server's private prefix slot.
 `deploy/llama-vision.service` runs one on port 8090 from `CHAI_VISION_MODEL`,
 which needs a repo that ships an `mmproj` file (the unsloth Qwen3.5 repos do,
-which is why the chat unit passes `--no-mmproj`). Check the start logged
-`loaded multimodal model`: without a projector the server runs fine and answers
+which is why the chat unit passes `--no-mmproj`). Without a projector the server can answer
 `image input is not supported` to every picture, and the unit refuses to start
 on an empty `CHAI_VISION_MODEL` for that reason.
 
 The vision model is whichever repo carries the projector, which is usually a
-stock one, so pictures are answered by a model with its refusal behaviour intact
-even when the chat model is abliterated. To pair a projector with a different
+stock one. To pair a projector with a different
 language model, set `CHAI_VISION_MMPROJ` to an `mmproj-*.gguf` path: the unit
 passes it through, and the projector should still map into an abliterated model
 since that edit does not change the architecture. Unverified, so check the
@@ -218,8 +218,8 @@ that ships its own needs; leaving it off keeps the pairing already in place.
 
 Expect it to be slow. Image tokens dominate the context and the projector runs
 on the same four cores, so a photo is tens of seconds, and generation blocks the
-loop while it happens. Pictures over `max_bytes` are refused with a reason
-instead of queued, because there is no image library here to downscale with.
+worker while it happens. Pictures over `max_bytes` or with failed inference are
+marked as images with unavailable details.
 
 One thing that bites: a multimodal `llama-server` validates the model name and
 rejects a placeholder, answering `model 'local' not found` in milliseconds, while
@@ -267,7 +267,37 @@ All Signal participants use the same relationship labels, including replies
 to the current account. A follow-up to one's own message is identified by
 authorship. No account type or status is inferred.
 
-**Optional multilingual recall.** Set `MEMORY_MODEL_DIR` in the service's
+With `signal.quote_replies` enabled, older originals retrieved from the thread
+can be selected as real Signal swipe-reply targets, including after a restart.
+The model never supplies the author, timestamp or quoted body. A reset,
+ambiguous timestamp or withdrawal makes a target unavailable. `/summarize`
+uses the logged window, filtering it through the active graph when enabled.
+Incoming DMs use the Signal account UUID for private history, independently
+of a number-based allowlist. Phone-only requests can still be answered, but
+do not reopen or build DM history. Old number-keyed logs are not imported.
+
+### Exact prompt caching
+
+`llm.prompt_cache = true` (default) needs a dedicated local llama-server. Use
+the supplied service with one slot. Exact prefix reuse (`cache_prompt`) is
+independent of shifted chunk reuse (`--cache-reuse 0`). Secondary RAM caches,
+context checkpoints, slot inspection, the web UI and request logging are off.
+Do not configure a disk prompt cache or share this server with another client.
+
+On a thread switch or invalidation the bot replaces the private suffix with
+a card-only prompt. Tasks, timed inputs, excluded senders and draft revisions
+do not retain a private prefix for reuse. After failed cleanup the next request
+is cold. This controls logical reuse; it does not guarantee hardware memory
+erasure. Nothing replays a cached response. On a synthetic CPU llama.cpp
+b13526/Dolphin 3 run, 153 of 159 prompt tokens were reused in-thread, 40
+after a switch or reset and zero with caching off. Check the actual server
+counters for your model, especially hybrid or recurrent architectures.
+
+### Optional multilingual recall
+
+After `deploy/setup.sh install`, run `deploy/setup.sh memory` to install
+the pinned encoder and restart the bot. Reinstalls keep the directory.
+Alternatively set `MEMORY_MODEL_DIR` in the service's
 environment to a read-only directory containing these two files from
 [paraphrase-multilingual-MiniLM-L12-v2 at e8f8c211](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42):
 
@@ -283,6 +313,15 @@ The worker opens one retained source at a time between replies. Each thread
 keeps its own 384-dimensional vectors and neighbours in RAM. The query
 encoder sees at most 128 tokens per input. The original remains available
 for direct replies. No conversation text is cached by the tokenizer.
+
+A third message can get a tentative retrieval boost only if it is already
+reachable through authenticated Signal reply edges in the same thread.
+Bounded traversal precedes projection onto the arc between the two
+endpoints. Require distinct vocabulary from each end plus new information;
+retain all supporting path IDs and remove the hint when support disappears.
+It is not proof of intent or a new reply edge. In a tuned synthetic replay
+with Dolphin 3, top-three support went from 2/8 to 8/8 and exact answers
+from 5/16 to 10/16. One of eight overlapping distractors was nominated.
 
 With `persona.enabled` and `persona.in_replies`, the same index can suggest
 tentative interaction preferences in groups. It compares contrasting examples
@@ -412,10 +451,10 @@ rather than estimated from characters. After the first build a persona is revise
 rather than rebuilt, from itself plus whatever has been said since, while the
 worker has had nothing else to do for five minutes. `/persona correct <what is
 wrong>` puts the subject's own words on the record, and they are carried into
-every later revision and outrank anything inferred. `across_groups = true` builds
-one persona per person out of every room instead of one per room, and changes
-what the group notice promises accordingly, which is a decision rather than a
-setting. Cards use the SillyTavern V2
+every later revision and outrank anything inferred. Keep `across_groups = false`:
+the bot rejects merged profiles before opening any records. Without a database
+key, `crypt.required = false` allows running with persistent logging off.
+Cards use the SillyTavern V2
 shape, which is what crawly's `tavern.rs` reads, and
 `deploy/setup.sh cards DIR` is how one gets out in the clear.
 
@@ -491,10 +530,8 @@ Three things cost real throughput and are worth checking on any machine:
 - **llama.cpp's CPU backend dispatch** can pick a build older than the CPU supports,
   AVX2 where AVX-512 is available. Check with
   `grep -o 'libggml-cpu-[a-z0-9]*\.so' /proc/$(pgrep llama-server)/maps`.
-- **`--no-mmproj` and `--swa-full` are not optional.** A repo's vision projector
-  loads automatically, and some models use sliding-window attention. Either one
-  makes llama.cpp disable `--cache-reuse`, and then every message re-prefills the
-  whole thread.
+- **Check actual prefix hits.** The text service passes `--no-mmproj` and
+  `--swa-full`. Model architecture and llama.cpp version affect reuse.
 
 `deploy/setup.sh` installs `unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M` as a small, fast
 default. The model name lives in one place, `CHAI_MODEL` in
@@ -588,7 +625,9 @@ signal-cli -a +420000000000 receive
 
 ```sh
 llama-server -hf unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M --jinja --reasoning off \
-  --no-mmproj --swa-full -c 8192 -t 4 --cache-reuse 256 -lm mmap+mlock \
+  --no-mmproj --swa-full -c 8192 -t 4 -lm mmap+mlock --metrics --parallel 1 \
+  --cache-prompt --cache-reuse 0 --cache-ram 0 --ctx-checkpoints 0 \
+  --no-slots --no-webui --log-disable \
   --host 127.0.0.1 --port 8080
 ```
 

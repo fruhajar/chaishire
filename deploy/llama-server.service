@@ -4,20 +4,17 @@ After=network-online.target
 
 [Service]
 Type=simple
+LimitCORE=0
+UMask=0077
 EnvironmentFile=%h/.config/chaishire/env
 # -t 4: physical cores, not threads; counting hyperthreads is slower, not faster.
 # --reasoning off replaced --chat-template-kwargs enable_thinking in llama.cpp;
 # the per-request field in src/llm.rs is a separate mechanism and still sent.
 # -lm mmap+mlock: mmapped weights are clean page cache, which reclaim takes
 # regardless of swappiness; without the lock an idle week costs a re-read.
-# --no-mmproj: the unsloth repo ships a vision projector llama.cpp loads by
-# default; it disables --cache-reuse and chaishire is text only.
-# --swa-full: Qwen3.5 uses sliding-window attention, and llama.cpp refuses
-# prefix reuse without the full window. Costs KV memory, saves a re-prefill
-# of the whole thread on every message.
-# --parallel 1: one slot, so one cache that always holds the character. The bot
-# sends one request at a time, and several slots would split -c between them
-# and let a request land in a slot that never saw the prefix.
+# Keep text and vision separate. Use the full sliding window where supported.
+# One dedicated slot, no secondary snapshots, slot dumps or reuse of chunks
+# shifted past a changed prefix. The bot owns transitions between threads.
 # --metrics: chaishire reads llama.cpp's decode counter to notice a restart and
 # put the character back into the cache before anyone speaks.
 # $CHAI_MODEL_ARGS rather than -hf ${CHAI_MODEL}: unbraced, so systemd splits it
@@ -34,7 +31,8 @@ ExecStart=/usr/bin/env llama-server \
     --swa-full \
     -c 8192 \
     -t 4 \
-    --cache-reuse 256 \
+    --cache-prompt --cache-reuse 0 --cache-ram 0 --ctx-checkpoints 0 \
+    --no-slots --no-webui --log-disable \
     --parallel 1 \
     -lm mmap+mlock \
     --host 127.0.0.1 --port 8080

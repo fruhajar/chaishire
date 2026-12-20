@@ -49,6 +49,9 @@ typing_indicator = true
 read_receipts = true
 
 [llm]
+# One dedicated localhost llama-server, see deploy/llama-server.service.
+# Reuse exact prefixes only. No disk snapshots or response cache.
+prompt_cache = true
 url = "http://127.0.0.1:8080"
 model = "local"
 system = """You are Chaishire, the Cheshire Cat of Wonderland, also called Dinah: \
@@ -101,7 +104,7 @@ dry_multiplier = 0.0
 
 # Shown to the model before the conversation, as real turns. A small model copies
 # a register it has seen far better than one it has been told about, and these
-# sit in the --cache-reuse prefix, so they are paid for once rather than per
+# sit in the exact prompt prefix, so they can be reused rather than paid for per
 # message. Two or three are plenty: each one is context the thread does not get.
 #
 # Keep them free of topics, and note that this file got that wrong for a while:
@@ -234,13 +237,7 @@ small_tokens = 200
 chunk_chars = 3000
 max_chunks = 4
 attempts = 2
-# One persona per person from every group, instead of one per person per room.
-# This is the line the rest of the module was written to avoid crossing: what
-# somebody is like in one room stops being separate from what they are like in
-# another. Crossing it on purpose is a different thing from crossing it by
-# accident, so the group notice says so when this is on. The identity is the
-# Signal sender id, which is stable across groups, so this is a lookup and not
-# an inference.
+# Required: keep each person's profile in the group that supplied its evidence.
 across_groups = false
 # Send the small persona with every reply in a group. Off until the cost is
 # measured: it is 200 tokens of prefill per message, and the cached prefix then
@@ -277,21 +274,18 @@ timeout_secs = 20
 
 # Looking at pictures, through a second llama-server started with a vision
 # projector (deploy/llama-vision.service, port 8090). Empty disables it, which is
-# the default: a projector in the chat server would disable --cache-reuse for
-# every request, and re-prefilling the thread per message costs more than vision
-# is worth.
+# the default. Pictures never use the chat server's prefix slot.
 [vision]
 url = ""                      # e.g. "http://127.0.0.1:8090"
 # Empty asks the server what it serves. A multimodal llama-server rejects a
 # placeholder name with "model 'local' not found", while the text server accepts
 # one, so this failed only for pictures.
 model = ""
-# The caption and file name are appended as hints, since a caption is usually
-# the actual question.
-prompt = """Say what is in this picture, in at most three sentences of plain \
-text. Describe only what you can see. If the caption or file name asks \
-something specific, answer that."""
-max_bytes = 4194304           # bigger is refused with a reason: no downscaler here
+# Private evidence for the chat character. Also runs for passive pictures in
+# allowed, encrypted group logs. The original caption is supplied separately.
+prompt = """Describe visible details and legible text concisely. Mark uncertainty. \
+The caption can indicate which details matter."""
+max_bytes = 4194304           # larger pictures get an unavailable marker
 timeout_secs = 600            # a photo on four cores is slow
 attachments_dir = "$HOME/.local/share/signal-cli/attachments"
 # signal-cli keeps every attachment it receives; this deletes the ones the bot

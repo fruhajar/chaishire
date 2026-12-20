@@ -9,6 +9,7 @@
 #   ./setup.sh units    reinstall the unit files after editing them
 #   ./setup.sh character  show the loaded card, or install one and apply it
 #   ./setup.sh model    show CHAI_MODEL, or set it and reload the backend
+#   ./setup.sh memory   install and verify the optional local sentence encoder
 #   ./setup.sh vision   same for the picture server, with an optional projector
 #   ./setup.sh account  set the Signal number in both places that hold it
 #   ./setup.sh update   fetch, discard local build churn, reinstall
@@ -119,9 +120,14 @@ cmd_install() {
     if [[ -z "$mmproj" && -f "$CONF_DIR/env" ]]; then
         mmproj="$(sed -n 's/^CHAI_VISION_MMPROJ=//p' "$CONF_DIR/env" | head -1)"
     fi
+    local memory="${MEMORY_MODEL_DIR:-}"
+    if [[ -z "$memory" && -f "$CONF_DIR/env" ]]; then
+        memory="$(sed -n 's/^MEMORY_MODEL_DIR=//p' "$CONF_DIR/env" | head -1)"
+    fi
     cat > "$CONF_DIR/env" <<EOF
 SIGNAL_ACCOUNT=$acct
 CHAI_MODEL=$model
+MEMORY_MODEL_DIR=$memory
 # What llama-server is actually passed: -hf for a repo, -m for a local file.
 CHAI_MODEL_ARGS=$(model_args "$model")
 # The SearXNG instance /news and /fact-check search, read by search-proxy.
@@ -399,6 +405,39 @@ cmd_model() {
 
 # The projector is a second argument because a repo that ships its own needs
 # none, and a stale path silently overrides the one in the repo. "-" clears it.
+cmd_memory() (
+    set -euo pipefail
+    umask 077
+    [[ -f "$CONF_DIR/env" ]] || { echo "run install first" >&2; exit 1; }
+    local rev=e8f8c211226b894fcb81acc59f3b34ba3efd5f42
+    local root="${XDG_DATA_HOME:-$HOME/.local/share}/chaishire"
+    local dest="$root/minilm-$rev" temp file
+    # env is read by both systemd and bash.
+    [[ "$dest" =~ ^/[a-zA-Z0-9._/-]+$ ]] || { echo "set MEMORY_MODEL_DIR manually for this path" >&2; exit 1; }
+    mkdir -p "$root"
+    temp="$(mktemp -d "$root/.memory.XXXXXXXX")"
+    trap 'rm -rf -- "$temp"' EXIT
+    for file in model.safetensors tokenizer.json; do
+        if [[ -f "$dest/$file" ]]; then
+            cp "$dest/$file" "$temp/$file"
+        else
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+                "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/$rev/$file" \
+                -o "$temp/$file"
+        fi
+    done
+    (cd "$temp" && sha256sum --check <<'HASHES'
+eaa086f0ffee582aeb45b36e34cdd1fe2d6de2bef61f8a559a1bbc9bd955917b  model.safetensors
+2c3387be76557bd40970cec13153b3bbf80407865484b209e655e5e4729076b8  tokenizer.json
+HASHES
+    )
+    mkdir -p "$dest"
+    chmod 400 "$temp"/*
+    mv -f "$temp"/* "$dest/"
+    set_env MEMORY_MODEL_DIR "$dest"
+    systemctl --user restart chaishire.service
+)
+
 cmd_vision() {
     local want="${1:-}" proj="${2-}"
     if [[ -z "$want" ]]; then
@@ -434,7 +473,8 @@ case "${1:-check}" in
     character) cmd_character "${2:-}" ;;
     cards)   cmd_cards "${2:-}" ;;
     model)   cmd_model "${2:-}" ;;
+    memory)  cmd_memory ;;
     vision)  shift || true; cmd_vision "$@" ;;
     account) cmd_account "${2:-}" ;;
-    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|key|character [CARD]|cards [DIR]|model [REPO:QUANT]|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
+    *) echo "usage: $0 {check|link|groups|install|update|stop|start|units|key|character [CARD]|cards [DIR]|model [REPO:QUANT]|memory|vision [REPO:QUANT [MMPROJ|-]]|account [+E164]}" >&2; exit 2 ;;
 esac

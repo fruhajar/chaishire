@@ -44,9 +44,7 @@ pub struct Metrics {
     pub listen: String,
 }
 
-/// Looking at pictures. A second llama-server with a vision projector, because
-/// loading one into the chat server disables --cache-reuse for every request,
-/// and re-prefilling a whole thread per message costs more than vision is worth.
+/// The vision projector has its own server, isolated from the chat KV slot.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vision {
@@ -168,6 +166,11 @@ pub struct Example {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Llm {
+    /// Dedicated llama-server, exact prefix reuse only. Not a response cache.
+    #[serde(default = "yes")]
+    pub prompt_cache: bool,
+    #[serde(skip)]
+    pub(crate) slot: crate::llm::PromptSlot,
     #[serde(default = "default_url")]
     pub url: String,
     #[serde(default = "default_model")]
@@ -301,9 +304,8 @@ fn default_stay_max_minutes() -> i64 {
     30
 }
 fn default_vision_prompt() -> String {
-    "Say what is in this picture, in at most three sentences of plain text. \
-     Describe only what you can see. If the caption or file name asks something \
-     specific, answer that."
+    "Describe visible details and legible text concisely. Mark uncertainty. \
+     The caption can indicate which details matter."
         .into()
 }
 fn default_vision_max_bytes() -> u64 {
@@ -319,8 +321,14 @@ fn default_attachments_dir() -> String {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut cfg: Config =
-            toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&raw).map_err(|e: toml::de::Error| {
+            format!("{}: invalid TOML at {:?}", path.display(), e.span())
+        })?;
+        if cfg.persona.across_groups {
+            return Err(
+                "persona.across_groups must be false: profiles are scoped to one group".into(),
+            );
+        }
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
         cfg.persona.dir = expand(&cfg.persona.dir);

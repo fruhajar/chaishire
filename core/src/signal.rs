@@ -29,6 +29,9 @@ pub struct Incoming {
     pub thread: Thread,
     /// Signal's explicit parent only. Never copy a quoted body into another record.
     pub parent: Option<i64>,
+    /// Only a Signal account identifier can witness a semantic bridge.
+    #[serde(default)]
+    pub parent_aci: Option<String>,
     pub expires: Option<i64>,
     pub delete: Option<i64>,
     /// Who typed it: own account for sync transcripts, the sender otherwise.
@@ -48,6 +51,22 @@ pub struct Incoming {
     /// One recipient per mention in body order, using the same number/UUID
     /// preference as `sender`. A display name is not a recipient identifier.
     pub mentions: Vec<String>,
+}
+
+impl Incoming {
+    /// Local cache and derived-link scope. A delivery number is not a
+    /// durable identity: a reassigned number must not reuse the old scope.
+    pub fn memory_scope(&self) -> Option<Thread> {
+        match &self.thread {
+            Thread::Dm(_) => self
+                .sender_aci
+                .as_deref()
+                .filter(|s| is_aci(s))
+                .map(|s| Thread::Dm(s.to_ascii_lowercase())),
+            Thread::Group(id) if id.is_empty() => None,
+            thread => Some(thread.clone()),
+        }
+    }
 }
 
 /// Pulls the one shape we care about out of an envelope: a Signal user sent text
@@ -77,6 +96,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         return Some(Incoming {
             thread,
             parent: parent(dm),
+            parent_aci: parent_aci(dm),
             expires: expires(dm, timestamp),
             delete,
             sender,
@@ -126,6 +146,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     Some(Incoming {
         thread,
         parent: parent(sent),
+        parent_aci: parent_aci(sent),
         expires: expires(sent, timestamp),
         delete,
         sender: account.to_string(),
@@ -170,6 +191,16 @@ fn parent(message: &Value) -> Option<i64> {
         .get("id")?
         .as_i64()
         .filter(|id| *id > 0)
+}
+
+fn parent_aci(message: &Value) -> Option<String> {
+    parent(message)?;
+    let q = &message["quote"];
+    q["authorUuid"]
+        .as_str()
+        .or_else(|| q["author"].as_str())
+        .filter(|s| is_aci(s))
+        .map(str::to_ascii_lowercase)
 }
 
 /// The id becomes a path under the attachments directory, so anything that
@@ -554,6 +585,22 @@ mod tests {
             inc.thread,
             Thread::Dm("9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f".into())
         );
+    }
+
+    #[test]
+    fn quote_identity_and_cache_scope_come_from_aci_only() {
+        let a = "00000000-0000-4000-8000-000000000001";
+        let b = "00000000-0000-4000-8000-000000000002";
+        let mut env = json!({"sourceNumber":"+12345","sourceUuid":a,"timestamp":2,
+            "dataMessage":{"message":"hello","quote":{"id":1,"authorUuid":b,"authorNumber":"+12345","text":"old body"}}});
+        let m = parse_envelope(&env, ME).unwrap();
+        assert_eq!(m.parent_aci.as_deref(), Some(b));
+        assert_eq!(m.memory_scope(), Some(Thread::Dm(a.into())));
+        assert!(!serde_json::to_string(&m).unwrap().contains("old body"));
+        env["sourceUuid"] = Value::Null;
+        env["dataMessage"]["quote"]["authorUuid"] = Value::Null;
+        let m = parse_envelope(&env, ME).unwrap();
+        assert!(m.parent_aci.is_none() && m.memory_scope().is_none());
     }
 
     #[test]

@@ -22,6 +22,14 @@ fn fake_llm_opts(
     reply: &'static str,
     see_primes: bool,
 ) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    fake_backend(reply, see_primes, false)
+}
+
+fn fake_backend(
+    reply: &'static str,
+    see_primes: bool,
+    fail_warmup: bool,
+) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -60,8 +68,15 @@ fn fake_llm_opts(
                 "llamacpp:n_decode_total 0\n".to_string()
             } else {
                 let req: Value = serde_json::from_slice(&body).unwrap();
+                let failed = fail_warmup && req["max_tokens"] == 1;
                 if see_primes || req["max_tokens"] != 1 {
                     let _ = tx.send(req);
+                }
+                if failed {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                    continue;
                 }
                 // usage and timings are llama.cpp's own shape, and the
                 // numbers are fabricated: nothing here came off a real server.
@@ -109,6 +124,15 @@ fn fake_signal_closing(
     notifications: Vec<String>,
     close_after: Option<usize>,
 ) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+    fake_signal_interleaved(name, notifications, close_after, None)
+}
+
+fn fake_signal_interleaved(
+    name: &str,
+    notifications: Vec<String>,
+    close_after: Option<usize>,
+    mut after_send: Option<String>,
+) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
     let path = std::env::temp_dir().join(format!("chai-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
@@ -139,6 +163,11 @@ fn fake_signal_closing(
                 r#"{"timestamp":1700000000999}"#.to_string()
             };
             let res = format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#);
+            if method == "send"
+                && let Some(n) = after_send.take()
+            {
+                writeln!(writer, "{n}").unwrap();
+            }
             if writer.write_all(format!("{res}\n").as_bytes()).is_err() {
                 break;
             }
@@ -534,6 +563,7 @@ fn summarize_feeds_the_log_to_the_model() {
             store
                 .append(&Incoming {
                     parent: None,
+                    parent_aci: None,
                     expires: None,
                     delete: None,
                     thread: Thread::SelfNote,
@@ -947,6 +977,7 @@ fn long_windows_are_chunked_and_reduced() {
             store
                 .append(&Incoming {
                     parent: None,
+                    parent_aci: None,
                     expires: None,
                     delete: None,
                     thread: Thread::SelfNote,
@@ -1201,6 +1232,230 @@ fn a_caption_less_voice_note_is_declined_not_sent() {
     let _ = std::fs::remove_dir_all(log_dir("voice"));
 }
 
+#[test]
+fn pictures_survive_restart_as_private_evidence_and_only_captions_go_into_quotes() {
+    let name = "image-recall";
+    let now = chaishire::clock::now_ms();
+    let then = now - 6 * 86_400_000;
+    let sender = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let message = |ts: i64, text: &str, photo: bool| {
+        let mut data =
+            serde_json::json!({"timestamp":ts,"message":text,"groupInfo":{"groupId":"room"}});
+        if photo {
+            data["attachments"] =
+                serde_json::json!([{"id":"photo","contentType":"image/jpeg","size":4}]);
+        }
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceUuid":sender,"sourceName":"Sam","timestamp":ts,"dataMessage":data
+        }}})
+        .to_string()
+    };
+    let (vision, viewed, _v) = fake_llm("A turquoise canoe beside the reeds.");
+    let (chat, asked, _m) = fake_llm("[reply PickRef1] I would take that one out at dawn!");
+    let (socket, requests, _s) = fake_signal(name, message(then, "by the lake", true));
+    let extra = format!(
+        "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\nattachments_dir = \"{}\"",
+        log_dir(name).display()
+    );
+    let mut cfg = config_extra(name, &socket, &chat, &extra);
+    cfg.store.retention_days = 10;
+    let path = log_dir(name).join("photo");
+    std::fs::write(&path, [0xff, 0xd8, 0xff, 0xe0]).unwrap();
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    assert!(!path.exists());
+    assert_eq!(viewed.try_recv().unwrap()["cache_prompt"], false);
+    assert!(asked.try_recv().is_err());
+    assert!(!requests.try_iter().any(|r| r["method"] == "send"));
+    drop(bot);
+    let (socket, requests, _s2) = fake_signal_seq(
+        "image-restored",
+        vec![
+            message(now, "chai do you remember the canoe?", false),
+            message(now + 1, "chai do you like this one?", true),
+        ],
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    let prompt = asked.try_recv().unwrap()["messages"].to_string();
+    assert!(
+        prompt.contains("6d ago")
+            && prompt.contains("Sam: by the lake")
+            && prompt.contains("turquoise canoe")
+    );
+    let sent = requests.try_iter().find(|r| r["method"] == "send").unwrap();
+    assert_eq!(
+        sent["params"]["message"],
+        "I would take that one out at dawn!"
+    );
+    assert_eq!(sent["params"]["quoteTimestamp"], then);
+    assert_eq!(sent["params"]["quoteAuthor"], sender);
+    assert_eq!(sent["params"]["quoteMessage"], "by the lake");
+    std::fs::write(&path, [0xff, 0xd8, 0xff, 0xe0]).unwrap();
+    bot.run_once().unwrap();
+    let prompt = asked.try_recv().unwrap()["messages"].to_string();
+    assert!(prompt.contains("React to the picture") && prompt.contains("do you like this one?"));
+    assert!(viewed.try_recv().is_ok() && !path.exists());
+    let sent = requests.try_iter().find(|r| r["method"] == "send").unwrap();
+    assert_eq!(
+        sent["params"]["message"],
+        "I would take that one out at dawn!"
+    );
+    std::fs::remove_dir_all(log_dir(name)).unwrap();
+}
+
+#[test]
+fn private_history_and_prompt_slot_follow_the_aci_not_a_reassigned_number() {
+    let name = "dm-owner";
+    let (url, asked, _m) = fake_llm_opts("answered", true);
+    let now = chaishire::clock::now_ms();
+    let dm = |ts: i64, aci: &str, body: &str| {
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceNumber":"+420999888777","sourceUuid":aci,"timestamp":ts,
+            "dataMessage":{"timestamp":ts,"message":body}
+        }}})
+        .to_string()
+    };
+    let a = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let b = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let (socket, req, _s) = fake_signal_seq(
+        name,
+        vec![
+            dm(now, a, "golden canoe"),
+            dm(now + 1, a, "which colour?"),
+            dm(now + 2, b, "which colour?"),
+        ],
+    );
+    let cfg = config_extra(
+        name,
+        &socket,
+        &url,
+        "allow_dm = [\"+420999888777\"]\ntrigger_in_dm = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    for _ in 0..3 {
+        bot.run_once().unwrap();
+    }
+    let calls: Vec<_> = asked.try_iter().collect();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0]["cache_prompt"], false);
+    assert_eq!(calls[1]["cache_prompt"], true);
+    assert!(calls[1]["messages"].to_string().contains("golden canoe"));
+    assert_eq!(calls[2]["max_tokens"], 1);
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|c| !c["messages"].to_string().contains("golden canoe"))
+    );
+    let sent: Vec<_> = req.try_iter().filter(|v| v["method"] == "send").collect();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2]["params"].to_string().contains(b));
+    std::fs::remove_dir_all(log_dir(name)).unwrap();
+}
+
+#[test]
+fn withdrawal_queued_during_rpc_blocks_quotes_plain_replies_and_summaries() {
+    for (name, answer) in [
+        ("fence-plain", "private answer"),
+        ("fence-quote", "[reply PickRef1] private answer"),
+    ] {
+        let (url, asked, _m) = fake_llm(answer);
+        let now = chaishire::clock::now_ms();
+        let note = |ts: i64, data: Value| {
+            serde_json::json!({"method":"receive","params":{"envelope":{
+                "sourceUuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","timestamp":ts,
+                "dataMessage":data
+            }}})
+            .to_string()
+        };
+        let group = serde_json::json!({"groupId":"room"});
+        let (socket, req, _s) = fake_signal_seq(
+            name,
+            vec![
+                note(
+                    now - 5000,
+                    serde_json::json!({"message":"blue canoe","groupInfo":group}),
+                ),
+                note(
+                    now - 4000,
+                    serde_json::json!({"message":"chai which canoe?","groupInfo":group}),
+                ),
+                note(
+                    now - 3000,
+                    serde_json::json!({"message":"chai /summarize 6h","groupInfo":group}),
+                ),
+                note(
+                    now - 2000,
+                    serde_json::json!({"remoteDelete":{"targetTimestamp":now-5000},"groupInfo":group}),
+                ),
+                note(
+                    now - 1000,
+                    serde_json::json!({"message":"chai what colour was it?","groupInfo":group}),
+                ),
+            ],
+        );
+        let cfg = config_extra(
+            name,
+            &socket,
+            &url,
+            "allow_groups = [\"room\"]\nmention_only = false",
+        );
+        let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+        let mut bot = Bot::new(&cfg, rpc);
+        for _ in 0..4 {
+            bot.run_once().unwrap();
+        }
+        assert!(!req.try_iter().any(|r| r["method"] == "send"));
+        assert_eq!(asked.try_iter().count(), 1);
+        bot.run_once().unwrap();
+        assert!(
+            !asked.try_recv().unwrap()["messages"]
+                .to_string()
+                .contains("blue canoe")
+        );
+        let sent = req.try_iter().find(|r| r["method"] == "send").unwrap();
+        assert_ne!(sent["params"]["quoteTimestamp"], now - 5000);
+        assert_eq!(sent["params"]["message"], "private answer");
+        std::fs::remove_dir_all(log_dir(name)).unwrap();
+    }
+}
+
+#[test]
+fn failed_cache_cleanup_requires_cold_prefill_and_disabled_cache_never_primes() {
+    for disabled in [false, true] {
+        let name = if disabled { "disabledslot" } else { "coldslot" };
+        let (url, asked, _m) = fake_backend("answer", true, true);
+        let now = chaishire::clock::now_ms();
+        let notes = vec![
+            self_note("a private topic", now),
+            self_note("/reset", now + 1),
+            self_note("new topic", now + 2),
+        ];
+        let (socket, _requests, _s) = fake_signal_seq(name, notes);
+        let mut cfg = config(name, &socket, &url);
+        cfg.llm.prompt_cache = !disabled;
+        let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+        let mut bot = Bot::new(&cfg, rpc);
+        for _ in 0..3 {
+            bot.run_once().unwrap();
+        }
+        let calls: Vec<_> = asked.try_iter().collect();
+        assert_eq!(calls.len(), if disabled { 2 } else { 3 });
+        if !disabled {
+            assert_eq!(calls[1]["max_tokens"], 1);
+            assert!(!calls[1].to_string().contains("private topic"));
+        }
+        let last = calls.last().unwrap();
+        assert_eq!(last["cache_prompt"], false);
+        assert_eq!(last["n_cache_reuse"], 0);
+        assert!(!last.to_string().contains("private topic"));
+        std::fs::remove_dir_all(log_dir(name)).unwrap();
+    }
+}
+
 /// A catchphrase is offered in the live turn and never written into the
 /// system turn, where it would be recited in every reply and break the cache.
 #[test]
@@ -1263,13 +1518,17 @@ fn the_character_is_primed_before_anyone_speaks() {
     assert_eq!(prime["messages"][0], reply["messages"][0]);
     assert_eq!(prime["messages"][0]["role"], "system");
     assert_eq!(prime["chat_template_kwargs"], reply["chat_template_kwargs"]);
+    assert_eq!(prime["cache_prompt"], false);
+    assert_eq!(reply["cache_prompt"], true);
+    assert_eq!(reply["id_slot"], 0);
+    assert_eq!(reply["n_cache_reuse"], 0);
     let _ = std::fs::remove_dir_all(log_dir("prime"));
 }
 
 #[test]
 fn group_burst_keeps_branches_and_commands_separate() {
     let now = chaishire::clock::now_ms();
-    let notes = [
+    let mut notes: Vec<_> = [
         "chai first",
         "chai correction",
         "chai different branch",
@@ -1287,7 +1546,10 @@ fn group_burst_keeps_branches_and_commands_separate() {
     })
     .collect();
     let (url, asked, _llm) = fake_llm("received");
-    let (socket, requests, _signal) = fake_signal_closing("groupbatch", notes, Some(2));
+    // Reset arrives while the first send is in flight. Its ACK must not
+    // accidentally release the second branch from the worker queue.
+    let reset = notes.pop();
+    let (socket, requests, _signal) = fake_signal_interleaved("groupbatch", notes, Some(2), reset);
     let cfg = config_extra(
         "groupbatch",
         &socket,
@@ -1467,6 +1729,7 @@ fn forget_me_scrubs_the_log_and_stops_collecting() {
             store
                 .append(&Incoming {
                     parent: None,
+                    parent_aci: None,
                     expires: None,
                     delete: None,
                     thread: Thread::SelfNote,

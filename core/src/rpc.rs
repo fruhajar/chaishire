@@ -72,13 +72,18 @@ impl Rpc {
     }
 
     fn result_of(method: &str, msg: &Value) -> Result<Value, String> {
-        if let Some(err) = msg.get("error") {
-            return Err(format!("{method}: {err}"));
+        if msg.get("error").is_some() {
+            return Err(format!("{method}: daemon refused request"));
         }
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// Blocks until signal-cli pushes the next notification.
+    /// Also inspect notifications queued by an interleaved RPC response
+    /// before releasing a quote or digest derived from earlier records.
+    pub fn pending_any(&self, test: impl FnMut(&Value) -> bool) -> bool {
+        self.pending.iter().any(test)
+    }
+
     /// Blocks until signal-cli pushes the next notification.
     pub fn next_notification(&mut self) -> Result<Value, String> {
         loop {
@@ -116,7 +121,7 @@ impl Rpc {
             Ok(0) => Err("signal-cli closed the socket".into()),
             Ok(_) => serde_json::from_str(buf.trim())
                 .map(Some)
-                .map_err(|e| format!("bad json: {e}: {buf}")),
+                .map_err(|_| "invalid signal-cli response".to_string()),
             Err(e)
                 if matches!(
                     e.kind(),

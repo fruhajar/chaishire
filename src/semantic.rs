@@ -1,6 +1,10 @@
 //! Shared immutable weights; each thread of conversation owns its own Index.
 //! Inputs are opened one at a time by the owner. Only source IDs wait in line.
+mod bridge;
 mod encoder;
+#[cfg(test)]
+pub(crate) mod replay;
+pub use bridge::{Bridges, Method};
 use encoder::Encoder;
 use ndarray::Array1;
 use std::{
@@ -205,12 +209,14 @@ impl Model {
 
 struct Entry {
     vector: Vector,
+    words: BTreeSet<u64>,
     at: i64,
     tendency: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct Index<I> {
+    salt: std::hash::RandomState,
     pending: BTreeSet<I>,
     docs: BTreeMap<I, Entry>,
     // Each source nominates its three nearest neighbours above the floor.
@@ -283,6 +289,7 @@ impl<I: Copy + Ord> Index<I> {
             id,
             Entry {
                 vector,
+                words: bridge::words(&self.salt, text),
                 at,
                 tendency,
             },
@@ -469,6 +476,7 @@ mod tests {
                     id,
                     Entry {
                         vector,
+                        words: Default::default(),
                         at: id,
                         tendency: None,
                     },

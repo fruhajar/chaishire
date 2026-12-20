@@ -42,7 +42,7 @@ downgrade, which is the right failure.
 | `chai_commands_total{command}` | which commands people actually use |
 | `chai_replies_total{path}` | chat, command or picture |
 | `chai_llm_tokens_total{kind,direction}` | token usage: `prompt` sent, `cached` of those never evaluated, and `completion`. Prompt minus cached is the prefill actually paid |
-| `chai_history_cuts_total` | times a thread's history was cut back to half its limits; between cuts the history only grows, so the cache holds |
+| `chai_history_cuts_total` | times a thread's history was trimmed; trimming can shorten the next reusable prefix |
 | `chai_catchphrase_offers_total`, `chai_catchphrase_uses_total` | how often the card's catchphrases are offered, and how often one is actually said |
 | `chai_llm_seconds_total{kind}` | time spent waiting on the model |
 | `chai_llm_tokens_per_second{kind}` | the decode rate the backend reported last |
@@ -71,7 +71,13 @@ and this is not trying to compete.
 ## The backend's own numbers
 
 Both llama units now pass `--metrics`, so llama.cpp serves its own endpoint with
-prompt and generated token totals, KV cache usage and per-slot state:
+prompt and generated token totals and KV cache usage. The `/slots` endpoint
+is disabled. To measure chat prefix hits, compare `direction="cached"` with
+`direction="prompt"` for `kind="chat"` over the same interval. These are
+server-reported tokens (`usage.prompt_tokens_details.cached_tokens`), not
+replayed answers. Count `prime` separately for startup and privacy resets.
+Check the model and build if cached counts stay near zero: recurrent and
+hybrid models may not reuse partial prefixes with checkpoints disabled.
 
 ```
 curl -s http://127.0.0.1:8080/metrics | grep -v '^#'

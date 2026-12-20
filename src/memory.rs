@@ -14,10 +14,30 @@ struct Node {
     author: String,
     aci: Option<String>,
     text_start: usize,
+    /// Length of the original caption, excluding the private vision note.
+    caption: Option<usize>,
     mentions: Vec<String>,
     parent: Option<i64>,
+    parent_aci: Option<String>,
     body: Vec<u8>,
     own: bool,
+    support: Support,
+}
+
+/// Conservative provenance of delivered answers, including earlier answers
+/// and working notes. Keep the oldest day and authors rather than repeatedly
+/// serializing the transitive closure of a long conversation.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Support {
+    pub since: Option<i64>,
+    pub authors: BTreeSet<String>,
+}
+
+impl Support {
+    fn include(&mut self, ts: i64, authors: impl IntoIterator<Item = String>) {
+        self.since = Some(self.since.map_or(ts, |old| old.min(ts)));
+        self.authors.extend(authors);
+    }
 }
 
 type Scores = BTreeMap<i64, f64>;
@@ -43,6 +63,8 @@ pub struct Graph {
     children: HashMap<i64, Vec<i64>>,
     links: HashMap<i64, Vec<(i64, u64)>>,
     semantic: crate::semantic::Index<i64>,
+    bridges: crate::semantic::Bridges<i64>,
+    scope: Option<crate::signal::Thread>,
     until: i64,
     pending: Vec<i64>,
     offset: usize,
@@ -67,6 +89,8 @@ impl Graph {
             children: HashMap::new(),
             links: HashMap::new(),
             semantic: Default::default(),
+            bridges: Default::default(),
+            scope: None,
             until: i64::MAX,
             pending: Vec::new(),
             offset: 0,
@@ -102,6 +126,7 @@ impl Graph {
     pub fn reset(&mut self, ts: i64) {
         self.boundary = self.boundary.max(ts);
         self.semantic = Default::default();
+        self.bridges = Default::default();
         for &id in self
             .nodes
             .keys()
@@ -125,9 +150,22 @@ impl Graph {
         self.semantic.busy()
     }
 
+    pub fn has_timer(&self) -> bool {
+        !self.timed.is_empty()
+    }
+
+    pub fn bind_scope(&mut self, inc: &Incoming) {
+        let current = inc.memory_scope();
+        if self.scope != current {
+            self.bridges = Default::default();
+            self.scope = current;
+        }
+    }
+
     pub fn consolidate(&mut self, day: &str, profiles: bool) {
         if self.day != day || self.until <= crate::clock::now_ms() {
             self.semantic = Default::default();
+            self.bridges = Default::default();
             return;
         }
         let Some(id) = self.semantic.next() else {
@@ -145,8 +183,37 @@ impl Graph {
         else {
             return;
         };
-        let personal = profiles && n.aci.is_some() && !self.timed.contains(&id);
+        let personal =
+            profiles && n.aci.is_some() && n.caption.is_none() && !self.timed.contains(&id);
         self.semantic.observe(id, id, body, personal);
+        if !self.semantic.busy() {
+            self.rebuild_bridges(crate::semantic::Method::Validated);
+        }
+    }
+
+    fn rebuild_bridges(&mut self, method: crate::semantic::Method) {
+        // A timestamp alone cannot authenticate a parent. Only retained,
+        // unambiguous inbound ACI pairs in this one sealed thread qualify.
+        let anchors = self.nodes.iter().filter_map(|(&child, n)| {
+            let parent = n.parent?;
+            let p = self.node(parent)?;
+            let author = p.aci.as_ref()?;
+            match self.scope.as_ref()? {
+                crate::signal::Thread::Group(_) => {}
+                crate::signal::Thread::Dm(aci) if author == aci && n.aci.as_ref() == Some(aci) => {}
+                _ => return None,
+            }
+            (parent > self.boundary
+                && !self.ambiguous.contains(&child)
+                && !n.own
+                && !p.own
+                && n.caption.is_none()
+                && p.caption.is_none()
+                && n.aci.is_some()
+                && n.parent_aci.as_ref() == Some(author))
+            .then_some((parent, child))
+        });
+        self.bridges = self.semantic.bridges(method, anchors);
     }
 
     pub fn patterns(&self, inc: &Incoming) -> String {
@@ -253,8 +320,11 @@ impl Graph {
             return None;
         }
         for &id in &ids {
-            self.note_since = Some(self.note_since.map_or(id, |first| first.min(id)));
-            self.note_authors.insert(self.nodes[&id].author.clone());
+            let n = &self.nodes[&id];
+            let first = n.support.since.unwrap_or(id).min(id);
+            self.note_since = Some(self.note_since.map_or(first, |old| old.min(first)));
+            self.note_authors.insert(n.author.clone());
+            self.note_authors.extend(n.support.authors.iter().cloned());
             self.temporary_notes |= self.timed.contains(&id);
         }
         // A timeout or incomplete JSON cannot acknowledge the page.
@@ -299,7 +369,23 @@ impl Graph {
     }
 
     pub fn contains_sender(&self, sender: &str) -> bool {
-        self.note_authors.contains(sender) || self.nodes.values().any(|n| n.author == sender)
+        self.note_authors.contains(sender)
+            || self
+                .nodes
+                .values()
+                .any(|n| n.author == sender || n.support.authors.contains(sender))
+    }
+
+    fn support(&self, ids: impl IntoIterator<Item = i64>, support: &mut Support) {
+        for id in ids {
+            if let Some(n) = self.node(id) {
+                support.include(
+                    n.support.since.unwrap_or(id).min(id),
+                    n.support.authors.iter().cloned(),
+                );
+                support.authors.insert(n.author.clone());
+            }
+        }
     }
 
     /// A profile sees only the subject's own lines. Describe the relationship,
@@ -308,7 +394,7 @@ impl Graph {
         let Some(n) = self.node(ts).filter(|n| !n.own && n.author == subject) else {
             return;
         };
-        if let Some(p) = n.parent.and_then(|id| self.node(id)) {
+        if let Some(p) = self.parent_of(n).and_then(|id| self.node(id)) {
             // On a delivered row `author` is the requester for erasure,
             // not the author. All other-author replies have the same label.
             line.push_str(if !p.own && p.author == subject {
@@ -362,19 +448,33 @@ impl Graph {
         } else {
             row["name"].as_str().unwrap_or("Participant")
         };
+        let images = row["images"].as_array().filter(|v| !v.is_empty());
+        let observed = images.map(|v| format!("{text}{}", crate::store::visual_context(v)));
         self.add(
             ts,
             sender,
-            row["parent"].as_i64(),
+            (
+                row["parent"].as_i64(),
+                row["parent_aci"]
+                    .as_str()
+                    .filter(|s| crate::signal::is_aci(s)),
+            ),
             serde_json::from_value(row["mentions"].clone()).unwrap_or_default(),
             (
                 label,
-                text,
+                observed.as_deref().unwrap_or(text),
+                images.map(|_| text.len()),
                 row["sender_aci"]
                     .as_str()
                     .filter(|s| crate::signal::is_aci(s)),
             ),
-            own,
+            (
+                own,
+                Support {
+                    since: row["support_since"].as_i64(),
+                    authors: serde_json::from_value(row["authors"].clone()).unwrap_or_default(),
+                },
+            ),
         );
     }
 
@@ -382,18 +482,25 @@ impl Graph {
         &mut self,
         ts: i64,
         author: &str,
-        parent: Option<i64>,
+        (parent, parent_aci): (Option<i64>, Option<&str>),
         mentions: Vec<String>,
-        (label, text, aci): (&str, &str, Option<&str>),
-        own: bool,
+        (label, text, caption, aci): (&str, &str, Option<usize>, Option<&str>),
+        (own, support): (bool, Support),
     ) {
         if ts <= 0 {
             return;
         }
         if let Some(old) = self.nodes.get(&ts) {
-            if old.author != author || old.own != own || old.aci.as_deref() != aci {
+            if old.author != author
+                || old.own != own
+                || old.aci.as_deref() != aci
+                || !self.key.open(&ts.to_string(), &old.body).is_ok_and(|raw| {
+                    raw.get(old.text_start..) == Some(text.as_bytes()) && old.caption == caption
+                })
+            {
                 self.ambiguous.insert(ts);
                 self.semantic.remove(ts);
+                self.rebuild_bridges(crate::semantic::Method::Validated);
             }
             return;
         }
@@ -424,10 +531,13 @@ impl Graph {
                 author: author.into(),
                 aci: aci.map(str::to_owned),
                 text_start: label.len() + 2,
+                caption,
                 parent,
+                parent_aci: parent_aci.map(str::to_owned),
                 mentions,
                 body,
                 own,
+                support,
             },
         );
     }
@@ -436,6 +546,12 @@ impl Graph {
         self.nodes
             .get(&id)
             .filter(|_| !self.ambiguous.contains(&id))
+    }
+
+    fn parent_of(&self, n: &Node) -> Option<i64> {
+        let parent = n.parent?;
+        let p = self.node(parent)?;
+        (n.parent_aci.is_none() || p.own || p.aci == n.parent_aci).then_some(parent)
     }
 
     pub fn replies_to_us(&self, inc: &Incoming) -> bool {
@@ -448,8 +564,62 @@ impl Graph {
     pub fn parent_text(&self, inc: &Incoming) -> Option<String> {
         let id = inc.parent.filter(|id| *id < inc.timestamp)?;
         let node = self.node(id)?;
+        if self.until <= crate::clock::now_ms()
+            || (!node.own && inc.parent_aci.is_some() && node.aci != inc.parent_aci)
+        {
+            return None;
+        }
         let line = String::from_utf8(self.key.open(&id.to_string(), &node.body).ok()?).ok()?;
         Some(line.get(node.text_start..)?.to_owned())
+    }
+
+    pub fn deadline(&self) -> i64 {
+        self.until
+    }
+
+    pub fn digest_source(&self, ts: i64, sender: &str) -> bool {
+        ts > self.boundary
+            && self.until > crate::clock::now_ms()
+            && self.node(ts).is_some_and(|n| !n.own && n.author == sender)
+    }
+
+    /// The caller can only supply an ID from its own generated menu. Never
+    /// use the erasure owner as the Signal author of an outgoing message.
+    pub fn quote(
+        &self,
+        inc: &Incoming,
+        ts: i64,
+        account: &str,
+    ) -> Option<(String, String, String)> {
+        let n = self.node(ts)?;
+        if ts <= self.boundary
+            || ts >= inc.timestamp
+            || self.until <= crate::clock::now_ms()
+            || self.scope != inc.memory_scope()
+        {
+            return None;
+        }
+        if matches!(inc.thread, crate::signal::Thread::Dm(_))
+            && (inc.sender_aci.is_none() || (!n.own && n.aci != inc.sender_aci))
+        {
+            return None;
+        }
+        let author = if n.own {
+            account
+        } else {
+            n.aci.as_deref().unwrap_or(&n.author)
+        };
+        if author.is_empty() {
+            return None;
+        }
+        let raw = self.key.open(&ts.to_string(), &n.body).ok()?;
+        let text = std::str::from_utf8(&raw).ok()?.get(n.text_start..)?;
+        let caption = text.get(..n.caption.unwrap_or(text.len()))?;
+        Some((
+            author.to_owned(),
+            caption.chars().take(300).collect(),
+            n.author.clone(),
+        ))
     }
 
     // Project through rare shared body terms. Filter before sampling: an
@@ -522,11 +692,14 @@ impl Graph {
                     break;
                 }
             }
-            for next in self.nodes[&id]
-                .parent
-                .into_iter()
-                .chain(self.children.get(&id).into_iter().flatten().copied())
-            {
+            for next in self.parent_of(&self.nodes[&id]).into_iter().chain(
+                self.children
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|child| self.parent_of(&self.nodes[child]) == Some(id)),
+            ) {
                 queue.push(Reverse((cost + 333_333, next)));
             }
             for &(next, step) in self.links.get(&id).into_iter().flatten() {
@@ -636,6 +809,18 @@ impl Graph {
         } else {
             path
         };
+        if self.scope.is_some() && self.scope == inc.memory_scope() {
+            let bridges = self.bridges.candidates(origins.iter().copied(), visible);
+            fuse(
+                &mut scores,
+                bridges
+                    .into_iter()
+                    .filter(|&id| eligible(id))
+                    .filter(on_topic)
+                    .take(3),
+                0.65,
+            );
+        }
         let near = self.nearby(origins, visible);
         if full_match {
             // An exact reply can carry the answer without repeating any
@@ -657,17 +842,17 @@ impl Graph {
         // Time and participants only reorder evidence. Own rows carry the
         // requester's sender tag for erasure, not as the author of the reply.
         let newest: Vec<_> = scores.keys().rev().copied().collect();
-        let target = inc
-            .parent
-            .filter(|&id| visible(id))
-            .map(|id| &self.nodes[&id]);
+        let target = path
+            .first()
+            .filter(|&&id| visible(id))
+            .map(|id| &self.nodes[id]);
         let directed = newest.iter().copied().filter(|id| {
             let n = &self.nodes[id];
             !n.own
                 && (inc.mentions.contains(&n.author)
                     || target.is_some_and(|p| !p.own && p.author == n.author))
                 && (n.mentions.contains(&inc.sender)
-                    || n.parent.filter(|&p| visible(p)).is_some_and(|p| {
+                    || self.parent_of(n).filter(|&p| visible(p)).is_some_and(|p| {
                         let parent = &self.nodes[&p];
                         !parent.own && parent.author == inc.sender
                     }))
@@ -687,6 +872,7 @@ impl Graph {
 
     /// Exact ancestry first. Only the explicit path can cross a reset.
     /// Inferred topic and participant links never become reply edges.
+    #[cfg(test)]
     pub fn focus(
         &self,
         inc: &Incoming,
@@ -694,19 +880,36 @@ impl Graph {
         recent: &HashSet<i64>,
         budget: usize,
     ) -> String {
-        if self.until <= crate::clock::now_ms() {
+        self.focus_with(inc, query, recent, budget, None, &mut Support::default())
+    }
+
+    pub fn focus_with(
+        &self,
+        inc: &Incoming,
+        query: &str,
+        recent: &HashSet<i64>,
+        budget: usize,
+        mut picks: Option<&mut Vec<i64>>,
+        support: &mut Support,
+    ) -> String {
+        if self.until <= crate::clock::now_ms()
+            || self.scope.is_some() && self.scope != inc.memory_scope()
+        {
             return String::new();
         }
         let mut path = Vec::new();
         let mut seen = HashSet::new();
         let mut parent = inc.parent;
+        let mut expected = inc.parent_aci.as_ref();
         while let Some(id) = parent
             && id < inc.timestamp
             && seen.insert(id)
             && let Some(n) = self.node(id)
+            && (n.own || expected.is_none() || expected == n.aci.as_ref())
         {
             path.push(id);
             parent = n.parent;
+            expected = n.parent_aci.as_ref();
         }
         let mut included = crate::novelty::Evidence::default();
         for id in recent.iter().chain(&path) {
@@ -780,7 +983,19 @@ impl Graph {
         } else {
             (notes.len() + 48).min(budget / 3)
         };
-        for (i, id) in path.iter().chain(&related).enumerate() {
+        let mut cached = Vec::new();
+        self.support(recent.iter().copied(), support);
+        if picks.is_some() {
+            cached.extend(recent.iter().copied().filter(|&id| {
+                id > self.boundary
+                    && id < inc.timestamp
+                    && self.node(id).is_some()
+                    && !path.contains(&id)
+                    && !related.contains(&id)
+            }));
+            cached.sort_unstable_by_key(|&id| Reverse(id));
+        }
+        for (i, id) in path.iter().chain(&related).chain(&cached).enumerate() {
             let n = &self.nodes[id];
             let Ok(bytes) = self.key.open(&id.to_string(), &n.body) else {
                 continue;
@@ -789,17 +1004,42 @@ impl Graph {
                 "Direct reply to"
             } else if i < path.len() {
                 "Earlier ancestor"
+            } else if i < path.len() + related.len() {
+                "Related history"
             } else {
-                "Related, not a reply target"
+                "Recent history"
             };
-            let line = format!("{label}: {}\n", String::from_utf8_lossy(&bytes));
             let left = budget.saturating_sub(out.len() + if i < path.len() { 0 } else { reserve });
             if left < 64 {
                 break;
             }
+            let mut prefix = String::new();
+            self.support([*id], support);
+            if *id > self.boundary
+                && let Some(menu) = &mut picks
+            {
+                menu.push(*id);
+                let days = inc.timestamp.saturating_sub(*id) / 86_400_000;
+                prefix = format!("PickRef{} ", menu.len());
+                if days > 0 {
+                    prefix.push_str(&format!("({days}d ago) "));
+                }
+            }
+            let line = format!("{prefix}{label}: {}\n", String::from_utf8_lossy(&bytes));
+            let left = if i >= path.len() + related.len() {
+                left.min(128)
+            } else {
+                left
+            };
             out.push_str(&line[..line.floor_char_boundary(left.min(line.len()))]);
+            if left < line.len() && out.len() < budget {
+                out.push('\n');
+            }
         }
         if !notes.is_empty() && path.iter().all(|id| *id > self.boundary) {
+            if let Some(ts) = self.note_since {
+                support.include(ts, self.note_authors.iter().cloned());
+            }
             let note = format!("\nEarlier decisions and remaining work: {notes}");
             out.push_str(
                 &note[..note.floor_char_boundary(budget.saturating_sub(out.len()).min(note.len()))],
@@ -824,12 +1064,156 @@ mod tests {
             timestamp: 100,
             text: "engine".into(),
             parent: None,
+            parent_aci: None,
             expires: None,
             delete: None,
             from_own_device: false,
             attachments: vec![],
             mentions: vec![],
         }
+    }
+
+    fn bridge_fixture(rows: &[(&str, usize)]) -> Graph {
+        use crate::semantic::replay::author;
+        let mut g = Graph::new("today".into()).unwrap();
+        g.bind_scope(&incoming());
+        for (i, &(text, parent)) in rows.iter().enumerate() {
+            let id = i + 1;
+            g.load(
+                json!({"ts":id,"text":text,"sender":author(id),"sender_aci":author(id),
+                "parent":parent,"parent_aci":author(parent)}),
+            );
+        }
+        while g.indexing() {
+            g.consolidate("today", false);
+        }
+        g
+    }
+
+    #[test]
+    fn bridge_needs_authenticated_chain_and_live_thread() {
+        use crate::semantic::{
+            Method,
+            replay::{ALICE, BOB, geometry},
+        };
+        let fixture = || {
+            let mut g = bridge_fixture(&[
+                ("ferry", 0),
+                ("shuttle", 1),
+                ("route", 2),
+                ("ferry shuttle price", 3),
+            ]);
+            g.semantic = geometry();
+            g.rebuild_bridges(Method::Validated);
+            g
+        };
+        let links = |g: &Graph| g.bridges.candidates([1, 2], |_| true);
+        let mut g = fixture();
+        assert_eq!(links(&g), vec![4]);
+        g.nodes.get_mut(&3).unwrap().parent_aci = Some(ALICE.into());
+        g.rebuild_bridges(Method::Validated);
+        assert!(links(&g).is_empty());
+        let mut g = fixture();
+        g.load(json!({"ts":3,"sender":BOB,"sender_aci":BOB,"text":"ambiguous"}));
+        assert!(links(&g).is_empty());
+        let mut g = fixture();
+        let mut dm = incoming();
+        dm.thread = Thread::Dm("delivery".into());
+        dm.sender_aci = Some(ALICE.into());
+        g.bind_scope(&dm);
+        g.rebuild_bridges(Method::Validated);
+        assert!(links(&g).is_empty());
+        let mut g = fixture();
+        g.reset(3);
+        assert!(links(&g).is_empty());
+        let mut g = fixture();
+        g.until = 1;
+        assert!(
+            g.rank(&incoming(), "route", &HashSet::new(), &[1, 2])
+                .is_empty()
+        );
+        g.consolidate("today", false);
+        assert!(links(&g).is_empty());
+    }
+
+    #[test]
+    #[ignore = "pinned MEMORY_MODEL_DIR"]
+    fn multilingual_bridge_requires_the_actual_signal_path() {
+        use crate::semantic::replay::CASES;
+        crate::semantic::start();
+        let mut promoted = 0;
+        for (texts, _, _) in CASES {
+            let mut rows: Vec<_> = texts.into_iter().zip([0, 1, 1, 2, 2, 5, 1, 2]).collect();
+            rows.push((texts[5], 0));
+            let mut g = bridge_fixture(&rows);
+            let hits = g.bridges.candidates([1, 2], |_| true);
+            assert!(!hits.contains(&9));
+            promoted += usize::from(hits.contains(&6));
+            g.nodes.get_mut(&5).unwrap().parent_aci = None;
+            g.rebuild_bridges(crate::semantic::Method::Validated);
+            assert!(!g.bridges.candidates([1, 2], |_| true).contains(&6));
+            g.reset(2);
+            while g.indexing() {
+                g.consolidate("today", false);
+            }
+            assert!(g.bridges.candidates([1, 2], |_| true).is_empty());
+        }
+        assert!(promoted > 0);
+    }
+
+    #[test]
+    #[ignore = "pinned MEMORY_MODEL_DIR and synthetic CPU llama-server on localhost:19785"]
+    fn bridge_replay() {
+        crate::semantic::replay::compare(
+            bridge_fixture,
+            |g, method, question| {
+                g.rebuild_bridges(method);
+                let links = g.bridges.candidates([1, 2], |_| true);
+                let ranked = g.rank(&incoming(), question, &HashSet::new(), &[1, 2]);
+                (
+                    links.into_iter().map(|n| n as usize).collect(),
+                    ranked.into_iter().map(|n| n as usize).collect(),
+                )
+            },
+            |body| {
+                let response = crate::http::post_json(
+                    "http://127.0.0.1:19785/v1/chat/completions",
+                    body,
+                    std::time::Duration::from_secs(60),
+                )
+                .unwrap();
+                serde_json::from_str(&response).unwrap()
+            },
+        );
+    }
+
+    #[test]
+    fn historical_quote_is_scoped_and_derivatives_follow_the_original() {
+        use crate::semantic::replay::{ALICE, BOB};
+        let mut g = Graph::new("today".into()).unwrap();
+        let mut inc = incoming();
+        g.bind_scope(&inc);
+        g.load(json!({"ts":10,"sender":"alice","sender_aci":ALICE,"text":"caption","images":["Blue kayak"]}));
+        g.load(json!({"ts":12,"own":true,"sender":"bob","parent":10,"authors":["alice"],"support_since":10,"text":"paddle on"}));
+        g.load(json!({"ts":13,"sender":"bob","sender_aci":BOB,"text":"again"}));
+        let mut support = Support::default();
+        g.support([12, 13], &mut support);
+        assert_eq!(support.since, Some(10));
+        assert!(support.authors.contains("alice") && support.authors.contains("bob"));
+        assert_eq!(g.quote(&inc, 12, "myself").unwrap().0, "myself");
+        assert_eq!(g.quote(&inc, 10, "myself").unwrap().1, "caption");
+        inc.thread = Thread::Group("other".into());
+        assert!(g.quote(&inc, 10, "myself").is_none());
+        inc.thread = Thread::Dm(BOB.into());
+        inc.sender_aci = Some(BOB.into());
+        g.bind_scope(&inc);
+        assert!(g.quote(&inc, 10, "myself").is_none());
+        inc = incoming();
+        g.bind_scope(&inc);
+        g.load(json!({"ts":10,"sender":"alice","sender_aci":ALICE,"text":"different"}));
+        assert!(g.quote(&inc, 10, "myself").is_none());
+        g.reset(20);
+        assert!(g.quote(&inc, 12, "myself").is_none());
     }
 
     #[test]
@@ -874,7 +1258,7 @@ mod tests {
             // A populated prompt disables the restart fallback.
             graph.focus(&ask, query, &HashSet::from([now + 9, now + 10]), 512)
         };
-        let fact = "Related, not a reply target: Bob: Kestrel meets at gate 17 Tuesday";
+        let fact = "Related history: Bob: Kestrel meets at gate 17 Tuesday";
         assert!(recall(&store, "orchard").contains(fact));
         assert!(recall(&store, "falcon").contains(fact));
         store.forget("carol").unwrap();
@@ -927,12 +1311,10 @@ mod tests {
         let mut ask = incoming();
         let recent = HashSet::from([99, 100]);
         let result = g.focus(&ask, "engine", &recent, 512);
-        assert!(
-            result.starts_with("Related, not a reply target: Your earlier reply: engine shipped")
-        );
+        assert!(result.starts_with("Related history: Your earlier reply: engine shipped"));
         ask.mentions.push("bob".into());
         let result = g.focus(&ask, "engine", &recent, 512);
-        assert!(result.starts_with("Related, not a reply target: Bob: engine ready"));
+        assert!(result.starts_with("Related history: Bob: engine ready"));
         assert!(result.len() <= 512);
     }
 

@@ -7,7 +7,8 @@ at startup and stay byte-identical for every message afterwards.
 
 That matters more here than it would elsewhere. On four cores with no GPU,
 prefill runs three to five times the cost of decode, and llama.cpp's
-`--cache-reuse` only helps while the front of the prompt does not change. A
+exact prefix caching only helps while the front of the prompt does not change.
+`--cache-reuse 0` separately disables shifted chunk matching. A
 personality that moves is the most expensive thing a feature can do to this bot.
 
 ## Using a card

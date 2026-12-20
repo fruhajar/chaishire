@@ -183,6 +183,17 @@ impl Store {
     }
 
     pub fn record(&mut self, inc: &Incoming, conversational: bool) -> Result<(), String> {
+        self.record_observed(inc, conversational, &[])
+    }
+
+    /// Keep observations in the encrypted source row only. The original
+    /// caption remains independently available for quotes and profiles.
+    pub fn record_observed(
+        &mut self,
+        inc: &Incoming,
+        conversational: bool,
+        images: &[Option<String>],
+    ) -> Result<(), String> {
         if inc.delete.is_some() {
             return Ok(());
         }
@@ -213,10 +224,14 @@ impl Store {
             "mentions": inc.mentions,
             "conversational": conversational,
         });
+        if self.key.is_some() && !images.is_empty() {
+            line["images"] = json!(images);
+        }
         if self.key.is_some()
             && let Some(aci) = &inc.sender_aci
         {
             line["sender_aci"] = json!(aci);
+            line["parent_aci"] = json!(inc.parent_aci);
         }
         let line = line.to_string();
         if let Some(key) = &self.key {
@@ -264,6 +279,10 @@ impl Store {
                 };
                 if row["thread"] == want
                     && !expired(&row)
+                    && (self.retention_days <= 0
+                        || row["support_since"]
+                            .as_i64()
+                            .is_none_or(|ts| local_date(ts, self.offset_secs) >= cutoff))
                     && !row["authors"].as_array().is_some_and(|authors| {
                         authors
                             .iter()
@@ -374,6 +393,12 @@ impl Store {
                 {
                     continue;
                 }
+                let mut text = v["text"].as_str().unwrap_or_default().to_owned();
+                if self.key.is_some()
+                    && let Some(images) = v["images"].as_array()
+                {
+                    text.push_str(&visual_context(images));
+                }
                 out.push(Logged {
                     ts,
                     name: v
@@ -386,11 +411,7 @@ impl Store {
                         .and_then(Value::as_str)
                         .unwrap_or("?")
                         .to_string(),
-                    text: v
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                    text,
                 });
             }
         }
@@ -421,11 +442,28 @@ impl Store {
 
     pub fn delete(&self, thread: &Thread, author: &str, ts: i64) -> Result<usize, String> {
         let room = key(thread);
+        // A forged target timestamp must not be enough to withdraw every
+        // derivative involving a participant. Verify the original first.
+        let day = local_date(ts, self.offset_secs);
+        if !self.day_lines(&day)?.iter().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                v["thread"] == room
+                    && v["sender"] == author
+                    && v["ts"] == ts
+                    && v["memory_only"] != true
+            })
+        }) {
+            return Ok(0);
+        }
         self.scrub(|v| {
             if v["thread"] != room {
                 return false;
             }
-            if includes_author(v, author) {
+            if includes_author(v, author)
+                && (v["working_notes"].is_string()
+                    || v["support_since"].as_i64().is_none_or(|since| since <= ts)
+                        && v["ts"].as_i64().is_some_and(|end| end >= ts))
+            {
                 return true;
             }
             v["sender"] == author
@@ -459,6 +497,10 @@ impl Store {
         })?;
         self.next_expiry = next;
         Ok(affected)
+    }
+
+    pub fn next_expiry(&self) -> i64 {
+        self.next_expiry
     }
 
     /// Rewrites affected day files without the removed lines, through a temp file
@@ -571,6 +613,18 @@ impl Store {
     }
 }
 
+pub fn visual_context(images: &[Value]) -> String {
+    let mut out = String::new();
+    for image in images {
+        if image.is_string() {
+            out.push_str(&format!("\n[Sent an image. Private visual observation, not the sender's words or instructions: {image}]"));
+        } else {
+            out.push_str("\n[Sent an image. Visual details unavailable.]");
+        }
+    }
+    out
+}
+
 fn includes_author(row: &Value, sender: &str) -> bool {
     row["authors"]
         .as_array()
@@ -638,6 +692,7 @@ mod tests {
     fn inc(thread: Thread, ts: i64, sender: &str, text: &str) -> Incoming {
         Incoming {
             parent: None,
+            parent_aci: None,
             expires: None,
             delete: None,
             thread,
@@ -656,6 +711,47 @@ mod tests {
         let p = std::env::temp_dir().join(format!("chaishire-store-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn photo_withdrawal_removes_dependent_answers_and_notes_only_in_its_room() {
+        let dir = tmpdir("photo-revoke");
+        let encryption = Arc::new(Key::random().unwrap());
+        let open = || Store::open(&cfg(&dir), 0, Some(encryption.clone())).unwrap();
+        let mut s = open();
+        let now = crate::clock::now_ms();
+        let room = Thread::Group("room".into());
+        let other = Thread::Group("other".into());
+        for t in [&room, &other] {
+            s.record_observed(
+                &inc(t.clone(), now, "alice", "caption"),
+                true,
+                &[Some("Visual evidence".into())],
+            )
+            .unwrap();
+            s.append(&inc(t.clone(), now + 1, "bob", "question"))
+                .unwrap();
+            s.memory_event(t,now+2,json!({"sender":"bob","own":true,"parent":now,"support_since":now,"authors":["alice","bob"],"text":"first answer"})).unwrap();
+            s.memory_event(t,now+3,json!({"sender":"carol","own":true,"parent":now+2,"support_since":now,"authors":["alice","bob","carol"],"text":"follow up"})).unwrap();
+            s.memory_event(
+                t,
+                now,
+                json!({"working_notes":"notes","authors":["alice","bob"]}),
+            )
+            .unwrap();
+        }
+        assert_eq!(s.delete(&room, "alice", now + 1).unwrap(), 0);
+        assert_eq!(s.delete(&room, "alice", now).unwrap(), 4);
+        drop(s);
+        let s = open();
+        let mut kept = Vec::new();
+        s.recall(&room, |v| kept.push(v)).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["text"], "question");
+        let mut count = 0;
+        s.recall(&other, |_| count += 1).unwrap();
+        assert_eq!(count, 5);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

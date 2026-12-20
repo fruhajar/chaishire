@@ -219,7 +219,7 @@ fn describe(path: &std::path::Path) -> Result<(), String> {
                  confirms it. Otherwise the start is refused and chaishire --keygen writes {}",
                 cfg.crypt.credential, cfg.crypt.key_file
             ),
-            Ok(None) => "NOT ENCRYPTED (crypt.required = false)".to_string(),
+            Ok(None) => "no key: persistent logging disabled".to_string(),
             Err(e) => format!("key unusable: {e}"),
         }
     );
@@ -640,9 +640,8 @@ fn run(path: &std::path::Path, once: bool) -> Result<(), String> {
     let cfg = config::Config::load(path)?;
     if cfg.crypt.required && crypt::load(&cfg.crypt)?.is_none() {
         return Err(format!(
-            "no database key: the log and the analysis database would be written in the \
-             clear. Run `chaishire --keygen --config {}`, or set crypt.required = false to \
-             say that is what you want",
+            "no database key. Run `chaishire --keygen --config {}`, or set \
+             crypt.required = false to run without persistent logging",
             path.display()
         ));
     }

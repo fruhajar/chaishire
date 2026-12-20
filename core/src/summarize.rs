@@ -34,6 +34,25 @@ pub fn run(
     lines: &[String],
     limits: &Limits,
 ) -> Result<Summary, String> {
+    run_when(backend, label, lines, limits, || true)
+}
+
+pub fn run_when(
+    backend: &dyn Backend,
+    label: &str,
+    lines: &[String],
+    limits: &Limits,
+    valid: impl Fn() -> bool,
+) -> Result<Summary, String> {
+    let task = |prompt: &str| {
+        if !valid() {
+            return Err("withdrawn".into());
+        }
+        let text = backend.task(prompt)?;
+        valid()
+            .then_some(text)
+            .ok_or_else(|| "withdrawn".to_string())
+    };
     // Headroom for the instruction wrapped around each chunk, which is charged
     // to the same context as the transcript.
     let budget = limits.summary_chars.saturating_sub(500).max(500);
@@ -42,7 +61,7 @@ pub fn run(
     if chunks.len() <= 1 {
         let text = chunks.first().cloned().unwrap_or_default();
         return Ok(Summary {
-            text: backend.task(&summary_prompt(label, &text))?,
+            text: task(&summary_prompt(label, &text))?,
             parts: 1,
             dropped: 0,
             total_parts: 1,
@@ -55,14 +74,12 @@ pub fn run(
     let mut parts = Vec::with_capacity(kept.len());
     for (i, chunk) in kept.iter().enumerate() {
         parts.push(
-            backend
-                .task(&part_prompt(label, i + 1, kept.len(), chunk))
+            task(&part_prompt(label, i + 1, kept.len(), chunk))
                 .map_err(|e| format!("part {} of {}: {e}", i + 1, kept.len()))?,
         );
     }
 
-    let text = backend
-        .task(&reduce_prompt(label, &parts))
+    let text = task(&reduce_prompt(label, &parts))
         .map_err(|e| format!("combining {} parts: {e}", parts.len()))?;
     Ok(Summary {
         text,
@@ -97,6 +114,25 @@ mod tests {
         (0..n)
             .map(|i| format!("12:0{i} someone: {}", "x".repeat(300)))
             .collect()
+    }
+
+    #[test]
+    fn withdrawn_window_stops_before_the_next_part() {
+        let r = Recorder {
+            seen: RefCell::new(Vec::new()),
+        };
+        let result = run_when(
+            &r,
+            "today",
+            &lines(10),
+            &Limits {
+                summary_chars: 1200,
+                max_chunks: 5,
+            },
+            || r.seen.borrow().is_empty(),
+        );
+        assert!(result.is_err());
+        assert_eq!(r.seen.borrow().len(), 1);
     }
 
     #[test]
