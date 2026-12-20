@@ -9,12 +9,28 @@ use std::{
 };
 
 struct Node {
+    terms: Vec<u64>,
     phrases: Vec<u64>,
     author: String,
     mentions: Vec<String>,
     parent: Option<i64>,
     body: Vec<u8>,
     own: bool,
+}
+
+type Scores = BTreeMap<i64, f64>;
+
+fn ordered(scores: Scores) -> Vec<i64> {
+    let mut items: Vec<_> = scores.into_iter().collect();
+    items.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+    items.into_iter().map(|(id, _)| id).collect()
+}
+
+// Each input is a distinct ranking, with one entry per message.
+fn fuse(scores: &mut Scores, ids: impl IntoIterator<Item = i64>, weight: f64) {
+    for (rank, id) in ids.into_iter().enumerate() {
+        *scores.entry(id).or_default() += weight / (61 + rank) as f64;
+    }
 }
 
 pub struct Graph {
@@ -58,14 +74,16 @@ impl Graph {
         })
     }
 
+    fn words_in(&self, text: &str) -> impl Iterator<Item = u64> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 3)
+            .map(|w| self.hash.hash_one(w.to_lowercase()))
+    }
+
     fn terms(&self, text: &str) -> BTreeSet<u64> {
         let mut terms = BTreeSet::new();
         let mut prev = None;
-        for word in text
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.chars().count() >= 3)
-        {
-            let term = self.hash.hash_one(word.to_lowercase());
+        for term in self.words_in(text) {
             terms.insert(term);
             if let Some(p) = prev {
                 terms.insert(self.hash.hash_one((p, term)));
@@ -272,18 +290,18 @@ impl Graph {
             sender,
             row["parent"].as_i64(),
             serde_json::from_value(row["mentions"].clone()).unwrap_or_default(),
-            &format!("{label}: {text}"),
+            (label, text),
             own,
         );
     }
 
-    pub fn add(
+    fn add(
         &mut self,
         ts: i64,
         author: &str,
         parent: Option<i64>,
         mentions: Vec<String>,
-        text: &str,
+        (label, text): (&str, &str),
         own: bool,
     ) {
         if ts <= 0 {
@@ -295,23 +313,26 @@ impl Graph {
             }
             return;
         }
-        let Ok(body) = self.key.seal(&ts.to_string(), text.as_bytes()) else {
+        let Ok(body) = self
+            .key
+            .seal(&ts.to_string(), format!("{label}: {text}").as_bytes())
+        else {
             return;
         };
-        for term in self.terms(text) {
+        // Speaker labels remain searchable but never form distributional bridges.
+        let terms = self.terms(text);
+        for &term in terms.union(&self.terms(label)) {
             self.words.entry(term).or_default().push(ts);
         }
         let parent = parent.filter(|p| *p > 0 && *p < ts);
         if let Some(p) = parent {
             self.children.entry(p).or_default().push(ts);
         }
-        let phrases = crate::novelty::phrases(
-            &self.hash,
-            text.split_once(": ").map_or(text, |(_, body)| body),
-        );
+        let phrases = crate::novelty::phrases(&self.hash, text);
         self.nodes.insert(
             ts,
             Node {
+                terms: terms.into_iter().collect(),
                 phrases,
                 author: author.into(),
                 parent,
@@ -342,6 +363,231 @@ impl Graph {
         Some(line.split_once(": ")?.1.to_owned())
     }
 
+    // Project through rare shared body terms. Filter before sampling: an
+    // invisible message must not connect two otherwise unrelated topics.
+    fn distributional(
+        &self,
+        query: &BTreeSet<u64>,
+        mut hits: Vec<(usize, Vec<i64>)>,
+        corpus: f64,
+        eligible: impl Fn(i64) -> bool + Copy,
+    ) -> Vec<i64> {
+        // Six related lines fit the focus block. Bound both projection passes
+        // on the synchronous reply path, even for long pasted messages.
+        hits.sort_by_key(|(df, _)| *df);
+        let mut visited = HashSet::new();
+        let mut context = BTreeMap::<u64, f64>::new();
+        for (_, postings) in hits.into_iter().take(12) {
+            for id in postings {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let terms = &self.nodes[&id].terms;
+                for &term in terms.iter().take(128) {
+                    if !query.contains(&term) && self.words[&term].len() >= 2 {
+                        *context.entry(term).or_default() += 1. / (terms.len() as f64).sqrt();
+                    }
+                }
+            }
+        }
+        let mut axes = Vec::new();
+        let limit = (corpus / 3.).clamp(2., 256.) as usize;
+        let postings = |term| {
+            self.words[&term].iter().copied().filter(move |&id| {
+                eligible(id) && self.nodes[&id].terms.binary_search(&term).is_ok()
+            })
+        };
+        for (term, weight) in context {
+            let df = postings(term).take(limit + 1).count();
+            if (2..=limit).contains(&df) {
+                axes.push((weight * ((corpus + 1.) / df as f64).ln(), term));
+            }
+        }
+        axes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut projection = Scores::new();
+        for (weight, term) in axes.into_iter().take(24) {
+            for id in postings(term) {
+                if !visited.contains(&id) {
+                    *projection.entry(id).or_default() +=
+                        weight / (self.nodes[&id].terms.len() as f64).sqrt();
+                }
+            }
+        }
+        ordered(projection)
+    }
+
+    fn nearby(&self, origins: &[i64], visible: impl Fn(i64) -> bool) -> Vec<i64> {
+        let mut queue = BinaryHeap::new();
+        for &id in origins {
+            queue.push(Reverse((0_u64, id)));
+        }
+        let mut visited = HashSet::new();
+        let mut near = Vec::new();
+        while let Some(Reverse((cost, id))) = queue.pop() {
+            if !visible(id) || !visited.insert(id) {
+                continue;
+            }
+            if cost > 0 {
+                near.push(id);
+                if near.len() == 32 {
+                    break;
+                }
+            }
+            for next in self.nodes[&id]
+                .parent
+                .into_iter()
+                .chain(self.children.get(&id).into_iter().flatten().copied())
+            {
+                queue.push(Reverse((cost + 333_333, next)));
+            }
+            for &(next, step) in self.links.get(&id).into_iter().flatten() {
+                queue.push(Reverse((cost + step, next)));
+            }
+        }
+        near
+    }
+
+    fn rank(&self, inc: &Incoming, query: &str, recent: &HashSet<i64>, path: &[i64]) -> Vec<i64> {
+        if inc.timestamp <= self.boundary {
+            return Vec::new();
+        }
+        let visible = |id| id > self.boundary && id < inc.timestamp && self.node(id).is_some();
+        let eligible = |id| visible(id) && !recent.contains(&id);
+        let mut corpus = 0.;
+        let mut length = 0.;
+        for (&id, node) in self.nodes.range(self.boundary + 1..inc.timestamp) {
+            if !self.ambiguous.contains(&id) {
+                corpus += 1.;
+                length += node.terms.len().max(1) as f64;
+            }
+        }
+        if corpus == 0. {
+            return vec![];
+        }
+        let average = length / corpus;
+        let words: BTreeSet<_> = self.words_in(query).collect();
+        let query = self.terms(query);
+        let mut literal = Scores::new();
+        let mut hits = Vec::new();
+        for term in &query {
+            let Some(ids) = self.words.get(term) else {
+                continue;
+            };
+            let ids: Vec<_> = ids.iter().copied().filter(|&id| eligible(id)).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let df = ids.len() as f64;
+            let weight = ((corpus + 1.) / df).ln() / (2. * df).log2();
+            for &id in &ids {
+                // Binary term frequencies: repeating a word earns no extra votes.
+                let size = self.nodes[&id].terms.len().max(1) as f64;
+                *literal.entry(id).or_default() +=
+                    weight * 2.2 / (1. + 1.2 * (0.25 + 0.75 * size / average));
+            }
+            let sample: Vec<_> = ids
+                .iter()
+                .rev()
+                .copied()
+                .filter(|id| self.nodes[id].terms.binary_search(term).is_ok())
+                .take(16)
+                .collect();
+            if !sample.is_empty() {
+                hits.push((ids.len(), sample));
+            }
+        }
+        let literal = ordered(literal);
+        let mut scores = Scores::new();
+        fuse(&mut scores, literal.iter().copied(), 1.);
+        // A reply with no query words borrows its topic from its parent.
+        // Keep a correction on another branch from overriding a full match.
+        let covers = |id: i64| {
+            words
+                .iter()
+                .all(|word| self.nodes[&id].terms.binary_search(word).is_ok())
+        };
+        let full_match = path.is_empty() && words.len() >= 2 && literal.iter().copied().any(covers);
+        if full_match {
+            fuse(
+                &mut scores,
+                literal.iter().copied().filter(|&id| covers(id)),
+                1.,
+            );
+        }
+        let on_topic = |id: &i64| {
+            !full_match
+                || self.nodes[id]
+                    .parent
+                    .is_none_or(|p| visible(p) && covers(p))
+        };
+        fuse(
+            &mut scores,
+            self.distributional(&query, hits, corpus, eligible)
+                .into_iter()
+                .filter(on_topic),
+            0.45,
+        );
+        let matches: Vec<_>;
+        let origins = if path.is_empty() {
+            matches = literal
+                .iter()
+                .copied()
+                .filter(|&id| !full_match || covers(id))
+                .take(4)
+                .collect();
+            &matches[..]
+        } else {
+            path
+        };
+        let near = self.nearby(origins, visible);
+        if full_match {
+            // An exact reply can carry the answer without repeating any
+            // query words. Keep it ahead of partial lexical matches.
+            fuse(
+                &mut scores,
+                near.iter().copied().filter(|&id| {
+                    eligible(id) && self.nodes[&id].parent.is_some_and(|p| origins.contains(&p))
+                }),
+                1.25,
+            );
+        }
+        fuse(
+            &mut scores,
+            near.into_iter().filter(|&id| eligible(id)).filter(on_topic),
+            0.55,
+        );
+
+        // Time and participants only reorder evidence. Own rows carry the
+        // requester's sender tag for erasure, not as the author of the reply.
+        let newest: Vec<_> = scores.keys().rev().copied().collect();
+        let target = inc
+            .parent
+            .filter(|&id| visible(id))
+            .map(|id| &self.nodes[&id]);
+        let directed = newest.iter().copied().filter(|id| {
+            let n = &self.nodes[id];
+            !n.own
+                && (inc.mentions.contains(&n.author)
+                    || target.is_some_and(|p| !p.own && p.author == n.author))
+                && (n.mentions.contains(&inc.sender)
+                    || n.parent.filter(|&p| visible(p)).is_some_and(|p| {
+                        let parent = &self.nodes[&p];
+                        !parent.own && parent.author == inc.sender
+                    }))
+        });
+        fuse(&mut scores, directed, 0.2);
+        fuse(
+            &mut scores,
+            newest.iter().copied().filter(|id| {
+                let n = &self.nodes[id];
+                !n.own && n.author == inc.sender
+            }),
+            0.12,
+        );
+        fuse(&mut scores, newest, 0.08);
+        ordered(scores)
+    }
+
     /// Exact ancestry first. Only the explicit path can cross a reset.
     /// Inferred topic and participant links never become reply edges.
     pub fn focus(
@@ -362,70 +608,18 @@ impl Graph {
             path.push(id);
             parent = n.parent;
         }
-        let mut ranked = BTreeMap::<i64, f64>::new();
-        for term in self.terms(query) {
-            let Some(ids) = self.words.get(&term) else {
-                continue;
-            };
-            let df = ids.len() as f64;
-            let w = ((self.nodes.len() + 1) as f64 / df).ln() / (2. * df).log2();
-            for &id in ids {
-                if id > self.boundary && id < inc.timestamp && !recent.contains(&id) {
-                    *ranked.entry(id).or_default() += w;
-                }
-            }
-        }
-        for (id, w) in &mut ranked {
-            let n = &self.nodes[id];
-            if !n.own && n.author == inc.sender {
-                *w *= 1.6
-            }
-            if inc
-                .mentions
-                .iter()
-                .any(|m| (!n.own && m == &n.author) || n.mentions.contains(m))
-            {
-                *w *= 1.3
-            }
-        }
-        let mut ranked: Vec<_> = ranked.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-        let mut queue = BinaryHeap::new();
-        let mut evidence = crate::novelty::Evidence::default();
+        let mut included = crate::novelty::Evidence::default();
         for id in recent.iter().chain(&path) {
-            if *id != inc.timestamp
+            if *id > self.boundary
+                && *id < inc.timestamp
                 && let Some(n) = self.node(*id)
             {
-                evidence.adds(&n.phrases);
-            }
-        }
-        let mut chosen = 0;
-        for (id, w) in ranked {
-            let Some(n) = self.node(id) else { continue };
-            if !evidence.adds(&n.phrases) {
-                continue;
-            }
-            let i = chosen;
-            let weight = (1. - (-w).exp()) * 61. / (61 + i) as f64;
-            queue.push(Reverse(((1e6 / weight) as u64, id)));
-            chosen += 1;
-            if chosen == 6 {
-                break;
-            }
-        }
-        for &id in &path {
-            if id > self.boundary {
-                queue.push(Reverse((0, id)));
+                included.adds(&n.phrases);
             }
         }
         let mut related = Vec::new();
-        let mut included = crate::novelty::Evidence::default();
-        let mut visited = HashSet::new();
-        while let Some(Reverse((cost, id))) = queue.pop() {
-            if id <= self.boundary || id >= inc.timestamp || !visited.insert(id) {
-                continue;
-            }
-            let Some(n) = self.node(id) else { continue };
+        for id in self.rank(inc, query, recent, &path) {
+            let n = &self.nodes[&id];
             if !seen.contains(&id)
                 && !recent.contains(&id)
                 && (included.adds(&n.phrases)
@@ -438,16 +632,6 @@ impl Graph {
                 if related.len() == 6 {
                     break;
                 }
-            }
-            for next in n
-                .parent
-                .into_iter()
-                .chain(self.children.get(&id).into_iter().flatten().copied())
-            {
-                queue.push(Reverse((cost.saturating_add(333_333), next)));
-            }
-            for &(next, step) in self.links.get(&id).into_iter().flatten() {
-                queue.push(Reverse((cost.saturating_add(step), next)));
             }
         }
         // Restore the last exchange for a context-free follow-up after restart.
@@ -545,6 +729,110 @@ mod tests {
             attachments: vec![],
             mentions: vec![],
         }
+    }
+
+    #[test]
+    fn sealed_bridge_reuses_another_authors_fact_until_revoked() {
+        use crate::store::Store;
+        use chaishire_core::config::{LogScope, Store as StoreCfg};
+        use std::sync::Arc;
+
+        let now = crate::clock::now_ms();
+        let dir = std::env::temp_dir().join(format!("chai-bridge-{}-{now}", std::process::id()));
+        let cfg = StoreCfg {
+            enabled: true,
+            scope: LogScope::All,
+            dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let key = Arc::new(Key::random().unwrap());
+        let open = || Store::open(&cfg, 0, Some(key.clone())).unwrap();
+        let mut store = open();
+        let mut msg = incoming();
+        msg.timestamp = now;
+        for (name, sender, text) in [
+            ("Bob", "bob", "Kestrel meets at gate 17 Tuesday"),
+            ("Carol", "carol", "Orchard codename Kestrel"),
+            ("Dan", "dan", "Falcon project Tuesday"),
+        ] {
+            msg.timestamp += 1;
+            msg.sender = sender.into();
+            msg.sender_name = Some(name.into());
+            msg.text = text.into();
+            store.append(&msg).unwrap();
+        }
+        drop(store);
+        let mut store = open();
+        let ask = Incoming {
+            timestamp: now + 10,
+            ..incoming()
+        };
+        let recall = |s: &Store, query| {
+            let mut graph = Graph::new(String::new()).unwrap();
+            s.recall(&ask.thread, |row| graph.load(row)).unwrap();
+            // A populated prompt disables the restart fallback.
+            graph.focus(&ask, query, &HashSet::from([now + 9, now + 10]), 512)
+        };
+        let fact = "Related, not a reply target: Bob: Kestrel meets at gate 17 Tuesday";
+        assert!(recall(&store, "orchard").contains(fact));
+        assert!(recall(&store, "falcon").contains(fact));
+        store.forget("carol").unwrap();
+        assert!(recall(&store, "orchard").is_empty());
+        assert!(recall(&store, "falcon").contains(fact));
+        store.delete(&ask.thread, "dan", now + 3).unwrap();
+        assert!(recall(&store, "falcon").is_empty());
+        assert!(recall(&store, "kestrel").contains(fact));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_correction_belongs_to_the_branch_it_answers() {
+        let mut g = Graph::new(String::new()).unwrap();
+        g.load(json!({"ts":1,"sender":"alice","text":"The south hall opens at four."}));
+        g.load(json!({"ts":2,"sender":"bob","text":"The hall on the west opens at eight."}));
+        g.load(json!({"ts":3,"sender":"alice","parent":1,"text":"Five instead."}));
+        g.load(json!({"ts":4,"sender":"alice","text":"The south entrance opens at four."}));
+        g.load(json!({"ts":5,"sender":"alice","text":"The hall opens on a new schedule."}));
+        let rank = |topic, path: &[i64]| g.rank(&incoming(), topic, &HashSet::new(), path);
+        assert_eq!(&rank("south hall", &[])[..2], &[1, 3]);
+        assert!(!rank("west hall", &[]).contains(&3));
+        assert!(rank("west hall", &[1]).contains(&3));
+    }
+
+    #[test]
+    fn hidden_bridges_cannot_reach_a_visible_fact() {
+        let mut g = Graph::new(String::new()).unwrap();
+        g.load(json!({"ts":1,"sender":"alice","text":"engine turbine"}));
+        g.reset(2);
+        g.load(json!({"ts":3,"sender":"bob","text":"turbine delivery"}));
+        for ts in [4, 5, 101] {
+            g.load(json!({"ts":ts,"sender":"alice","text":"engine turbine"}));
+        }
+        g.load(json!({"ts":4,"sender":"eve","text":"collision"}));
+        assert!(
+            g.focus(&incoming(), "engine", &HashSet::from([5, 100]), 512)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn concise_matches_and_reciprocal_mentions_win_without_relabeling_bot_rows() {
+        let mut g = Graph::new(String::new()).unwrap();
+        g.load(
+            json!({"ts":1,"sender":"bob","name":"Bob","mentions":["alice"],"text":"engine ready"}),
+        );
+        g.load(json!({"ts":2,"sender":"alice","own":true,"text":"engine shipped"}));
+        g.load(json!({"ts":3,"sender":"eve","text":format!("engine {}", "long unrelated status update ".repeat(80))}));
+        let mut ask = incoming();
+        let recent = HashSet::from([99, 100]);
+        let result = g.focus(&ask, "engine", &recent, 512);
+        assert!(
+            result.starts_with("Related, not a reply target: Your earlier reply: engine shipped")
+        );
+        ask.mentions.push("bob".into());
+        let result = g.focus(&ask, "engine", &recent, 512);
+        assert!(result.starts_with("Related, not a reply target: Bob: engine ready"));
+        assert!(result.len() <= 512);
     }
 
     #[test]

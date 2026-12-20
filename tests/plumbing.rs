@@ -675,6 +675,44 @@ fn trigger_free_dms_are_still_allowlisted() {
     let _ = std::fs::remove_dir_all(log_dir("stranger"));
 }
 
+/// A real range addresses the bot with either supported wire encoding.
+#[test]
+fn ranged_command_addresses_dispatch_locally() {
+    for (name, body, len) in [
+        ("range", "\u{fffc} /help", 1),
+        ("literal", "@Finch /help", 6),
+    ] {
+        let notification = serde_json::json!({"jsonrpc":"2.0","method":"receive","params":{"envelope":{
+            "sourceNumber":"+420999888777","timestamp":1700000005000i64,"dataMessage":{
+                "message":body,"groupInfo":{"groupId":"Z3JvdXA="},
+                "mentions":[{"uuid":"11111111-2222-3333-4444-555555555555","start":0,"length":len}]
+            }
+        }}}).to_string();
+        let (url, asked, _llm) = fake_llm("not a command");
+        let (socket, requests, _signal) = fake_signal(name, notification);
+        let cfg = config_extra(
+            name,
+            &socket,
+            &url,
+            "allow_groups = [\"Z3JvdXA=\"]\nmention_only = true\nself_chat = false",
+        );
+        let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+        Bot::new(&cfg, rpc).run_once().unwrap();
+        let sent = requests
+            .try_iter()
+            .find(|r| r["method"] == "send")
+            .expect("command reply");
+        assert!(
+            sent["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("/introduce")
+        );
+        assert!(asked.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(log_dir(name));
+    }
+}
+
 /// mention_only: being named is the whole address, and the trigger word stops
 /// working in that group.
 #[test]

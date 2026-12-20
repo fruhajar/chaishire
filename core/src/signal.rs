@@ -42,8 +42,8 @@ pub struct Incoming {
     /// True when this arrived as a sync transcript from another of our devices.
     pub from_own_device: bool,
     pub attachments: Vec<Attachment>,
-    /// Every identifier Signal attached to an @mention in this message: number,
-    /// uuid and name as sent, since which of them is populated varies.
+    /// One recipient per mention in body order, using the same number/UUID
+    /// preference as `sender`. A display name is not a recipient identifier.
     pub mentions: Vec<String>,
 }
 
@@ -58,7 +58,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         }
         let attachments = parse_attachments(dm.get("attachments"));
         // A picture with no caption is still a message worth answering.
-        let text = nonempty(dm.get("message")).unwrap_or_default();
+        let (text, mentions) = message_and_mentions(dm);
         let delete = dm["remoteDelete"]["targetTimestamp"].as_i64();
         if text.is_empty() && attachments.is_empty() && delete.is_none() {
             return None;
@@ -85,7 +85,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
                 .unwrap_or(timestamp),
             from_own_device: false,
             attachments,
-            mentions: mention_ids(dm),
+            mentions,
         });
     }
 
@@ -96,7 +96,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         return None;
     }
     let attachments = parse_attachments(sent.get("attachments"));
-    let text = nonempty(sent.get("message")).unwrap_or_default();
+    let (text, mentions) = message_and_mentions(sent);
     let delete = sent["remoteDelete"]["targetTimestamp"].as_i64();
     if text.is_empty() && attachments.is_empty() && delete.is_none() {
         return None;
@@ -130,7 +130,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
             .unwrap_or(timestamp),
         from_own_device: true,
         attachments,
-        mentions: mention_ids(sent),
+        mentions,
     })
 }
 
@@ -192,22 +192,63 @@ fn parse_attachments(list: Option<&Value>) -> Vec<Attachment> {
         .collect()
 }
 
-/// Which account each @mention points at. Clients populate different keys, so
-/// all three are collected and the caller matches whichever it knows.
-fn mention_ids(msg: &Value) -> Vec<String> {
-    let Some(rows) = msg.get("mentions").and_then(Value::as_array) else {
-        return Vec::new();
+/// Some signal-cli senders mark a literal "@Name" rather than sending
+/// U+FFFC. Normalize only the ranges Signal actually marked, before trimming:
+/// otherwise "@Name /help" goes to chat instead of the command dispatcher.
+fn message_and_mentions(msg: &Value) -> (String, Vec<String>) {
+    let raw = msg["message"].as_str().unwrap_or_default();
+    let plain = || (raw.trim().to_owned(), Vec::new());
+    let Some(rows) = msg["mentions"].as_array().filter(|v| !v.is_empty()) else {
+        return plain();
     };
-    rows.iter()
-        .flat_map(|m| {
-            ["number", "uuid", "name"]
-                .iter()
-                .filter_map(|k| m.get(*k).and_then(Value::as_str))
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    let mut rows: Vec<_> = rows.iter().collect();
+    rows.sort_by_key(|r| r["start"].as_u64());
+    let body: Vec<_> = raw.encode_utf16().collect();
+    let mut cursor = 0;
+    let mut text = String::new();
+    let mut ids = Vec::new();
+    for row in rows {
+        let offset = |key: &str| usize::try_from(row[key].as_u64()?).ok();
+        let (Some(start), Some(len), Some(id)) = (
+            offset("start"),
+            offset("length"),
+            first_str(row, &["number", "uuid"]),
+        ) else {
+            return plain();
+        };
+        let Some(end) = start.checked_add(len) else {
+            return plain();
+        };
+        let Some(prefix) = body
+            .get(cursor..start)
+            .and_then(|v| String::from_utf16(v).ok())
+        else {
+            return plain();
+        };
+        let Some(mark) = body
+            .get(start..end)
+            .and_then(|v| String::from_utf16(v).ok())
+        else {
+            return plain();
+        };
+        if prefix.contains('\u{fffc}')
+            || !(mark == "\u{fffc}"
+                || mark.starts_with('@')
+                    && mark.len() > 1
+                    && !mark.contains(['\n', '\r', '/', '!', '\u{fffc}']))
+        {
+            return plain();
+        }
+        text.push_str(&prefix);
+        text.push('\u{fffc}');
+        ids.push(id);
+        cursor = end;
+    }
+    let Ok(tail) = String::from_utf16(&body[cursor..]) else {
+        return plain();
+    };
+    text.push_str(&tail);
+    (text.trim().to_owned(), ids)
 }
 
 /// Signal puts U+FFFC where a mention sits in the body, so the model would
@@ -288,11 +329,6 @@ fn group_id(msg: &Value) -> Option<String> {
         .get("groupId")?
         .as_str()
         .map(str::to_string)
-}
-
-fn nonempty(v: Option<&Value>) -> Option<String> {
-    let s = v?.as_str()?.trim();
-    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// The message a reply hangs off: its timestamp, who wrote it, and what it said.
@@ -543,8 +579,7 @@ mod tests {
             }
         });
         let inc = parse_envelope(&env, ME).unwrap();
-        assert!(inc.mentions.contains(&ME.to_string()));
-        assert!(inc.mentions.contains(&"abc-123".to_string()));
+        assert_eq!(inc.mentions, [ME]);
         assert_eq!(strip_mentions(&inc.text), "what time is it");
 
         // no mentions key at all is the common case
@@ -554,6 +589,23 @@ mod tests {
             "dataMessage": {"message": "chai ping", "groupInfo": {"groupId": "Z3JvdXA="}}
         });
         assert!(parse_envelope(&env, ME).unwrap().mentions.is_empty());
+    }
+
+    #[test]
+    fn ranged_names_do_not_shift_the_next_recipient_or_make_typed_names_commands() {
+        let mut m = json!({"message":"  😀 @Alex and \u{fffc} /help",
+            "mentions":[{"uuid":"second","start":15,"length":1},
+                        {"uuid":"first","number":ME,"name":ME,"start":5,"length":5}]});
+        let (text, ids) = message_and_mentions(&m);
+        assert_eq!(ids, [ME, "second"]);
+        assert_eq!(
+            render_mentions(&text, &[None, Some("Rin".into())]),
+            "😀 and @Rin /help"
+        );
+        m["mentions"][0]["start"] = json!(3); // halfway through the emoji
+        assert!(message_and_mentions(&m).1.is_empty());
+        let plain = json!({"message":"@Alex /help"});
+        assert_eq!(message_and_mentions(&plain), ("@Alex /help".into(), vec![]));
     }
 
     /// Quoting a message that mentioned the bot is not addressing the bot.
