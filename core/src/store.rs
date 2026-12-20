@@ -202,7 +202,7 @@ impl Store {
             }
             self.last_day = day.clone();
         }
-        let line = json!({
+        let mut line = json!({
             "ts": inc.timestamp,
             "thread": key(&inc.thread),
             "sender": inc.sender,
@@ -213,6 +213,11 @@ impl Store {
             "mentions": inc.mentions,
             "conversational": conversational,
         });
+        if self.key.is_some()
+            && let Some(aci) = &inc.sender_aci
+        {
+            line["sender_aci"] = json!(aci);
+        }
         let line = line.to_string();
         if let Some(key) = &self.key {
             return crypt::append_record(
@@ -637,6 +642,7 @@ mod tests {
             delete: None,
             thread,
             sender: sender.to_string(),
+            sender_aci: None,
             text: text.to_string(),
             timestamp: ts,
             sender_name: None,

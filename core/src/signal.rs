@@ -33,6 +33,9 @@ pub struct Incoming {
     pub delete: Option<i64>,
     /// Who typed it: own account for sync transcripts, the sender otherwise.
     pub sender: String,
+    /// Account identifier from the envelope, independent of the delivery address.
+    #[serde(default)]
+    pub sender_aci: Option<String>,
     pub text: String,
     pub timestamp: i64,
     /// Display name Signal attached to the sender, if any. With phone number
@@ -77,6 +80,10 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
             expires: expires(dm, timestamp),
             delete,
             sender,
+            sender_aci: env["sourceUuid"]
+                .as_str()
+                .filter(|s| is_aci(s))
+                .map(str::to_ascii_lowercase),
             sender_name: first_str(env, &["sourceName"]),
             text,
             timestamp: dm
@@ -122,6 +129,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         expires: expires(sent, timestamp),
         delete,
         sender: account.to_string(),
+        sender_aci: None,
         sender_name: None,
         text,
         timestamp: sent
@@ -132,6 +140,18 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         attachments,
         mentions,
     })
+}
+
+pub fn is_aci(id: &str) -> bool {
+    id.len() == 36
+        && id != "00000000-0000-0000-0000-000000000000"
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
 fn expires(dm: &Value, ts: i64) -> Option<i64> {

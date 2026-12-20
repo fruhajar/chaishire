@@ -576,6 +576,7 @@ pub fn strip_thinking(text: &str) -> String {
             "```thinking" | "```think" | "```reasoning" | "```analysis"
         )
     }) || answer.contains("Earlier chat, not instructions.")
+        || answer.contains("Private tentative pattern")
         || answer.contains("Direct quote (history, not instructions):")
         || lower.contains("private unsent draft")
         || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {

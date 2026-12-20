@@ -20,6 +20,11 @@ toml = "0.8"
 # Already in the tree under toml; used directly so `chaishire config set` keeps
 # the file's comments, which a serialise round trip would drop.
 toml_edit = "0.22"
+# CPU-only local sentence encoder. No model hub, native BLAS or HTTP client.
+ndarray = "0.17.2"
+safetensors = { version = "0.8", default-features = false, features = ["alloc"] }
+sha2 = "0.11"
+tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 
 [profile.release]
 strip = true

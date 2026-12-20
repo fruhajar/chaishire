@@ -8,7 +8,8 @@ built for the opposite end of the hardware. Crawly is the full assistant: a 20B
 behind Open WebUI with an agent loop, tools and image generation. Chaishire is
 the helper: one small model on a few CPU cores, answering when named and going
 quiet again, where the design problem is what still works when every reply costs
-seconds. No code is shared, and the feature gap is mostly deliberate. [docs/from-crawly.md](docs/from-crawly.md) sets out the
+seconds. The optional local sentence encoder comes from Crawly.
+[docs/from-crawly.md](docs/from-crawly.md) sets out the
 division of labour, what each took from the other, and what is actually still
 missing here.
 
@@ -262,6 +263,36 @@ disappearing messages, aliases and inferred links stay in memory only.
 Card lore can match the current message and its direct parent. Profile builds
 use the subject's own corpus, with relationship labels rather than other
 people's quoted text. `persona.in_replies` still controls use of profile notes.
+All Signal participants use the same relationship labels, including replies
+to the current account. A follow-up to one's own message is identified by
+authorship. No account type or status is inferred.
+
+**Optional multilingual recall.** Set `MEMORY_MODEL_DIR` in the service's
+environment to a read-only directory containing these two files from
+[paraphrase-multilingual-MiniLM-L12-v2 at e8f8c211](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/tree/e8f8c211226b894fcb81acc59f3b34ba3efd5f42):
+
+| File | Required SHA-256 |
+|---|---|
+| `model.safetensors` | `eaa086f0ffee582aeb45b36e34cdd1fe2d6de2bef61f8a559a1bbc9bd955917b` |
+| `tokenizer.json` | `2c3387be76557bd40970cec13153b3bbf80407865484b209e655e5e4729076b8` |
+
+This needs roughly 480 MB of disk and extra memory at startup to verify
+the files. No downloads at runtime. Missing or invalid files leave sparse
+recall in place. The Rust encoder runs on CPU, separately from llama.cpp.
+The worker opens one retained source at a time between replies. Each thread
+keeps its own 384-dimensional vectors and neighbours in RAM. The query
+encoder sees at most 128 tokens per input. The original remains available
+for direct replies. No conversation text is cached by the tokenizer.
+
+With `persona.enabled` and `persona.in_replies`, the same index can suggest
+tentative interaction preferences in groups. It compares contrasting examples
+of planning, reasoning, collaboration, support and reply length. Two distinct
+untimed examples from the same verified Signal account in this thread, at
+least 30 minutes apart in the last 90 days, are required. Conflicting evidence
+can suspend a hint. These are uncertain interpretations, not identity facts;
+the first-person filters cover fewer languages than retrieval and can miss
+negation or irony. No separate profile is saved. Deletion, expiry, `/reset`
+and `/forget me` invalidate the corresponding semantic context.
 
 Repeated phrases carry less weight when selecting related messages or samples
 for profile builds and revisions. The original log and direct reply path stay

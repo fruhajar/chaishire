@@ -238,6 +238,9 @@ impl<'a> Bot<'a> {
                 Self::open_corpus(cfg, key),
             ),
         };
+        if cfg.llm.history_turns > 0 && store.as_ref().is_some_and(Store::encrypted) {
+            crate::semantic::start();
+        }
         let mut bot = Self {
             cfg,
             rpc: Arc::new(Mutex::new(rpc)),
@@ -356,6 +359,7 @@ impl<'a> Bot<'a> {
                 // idle_secs rather than for one gap between two messages.
                 let idle = Duration::from_secs(self.cfg.persona.idle_secs.max(30));
                 let mut last = std::time::Instant::now();
+                let mut heartbeat = Instant::now();
                 self.keep_primed();
                 let mut pending = None;
                 loop {
@@ -368,7 +372,8 @@ impl<'a> Bot<'a> {
                     if self.flush_ready(next.as_ref()).is_err() {
                         eprintln!("[chai] could not deliver prepared reply");
                     }
-                    let wait = if self.drafts.is_empty() {
+                    let indexing = self.graphs.values().any(Graph::indexing);
+                    let wait = if self.drafts.is_empty() && !indexing {
                         TICK
                     } else {
                         Duration::from_millis(100)
@@ -416,6 +421,25 @@ impl<'a> Bot<'a> {
                             if !self.drafts.is_empty() {
                                 continue;
                             }
+                            if indexing {
+                                // Same worker as inference. Never queue opened inputs
+                                // or let a stale worker outlive deletion or reset.
+                                let day = clock::local_date(clock::now_ms(), self.offset_secs);
+                                if worker_waiting.load(Ordering::SeqCst) == 0
+                                    && self.expire().is_ok()
+                                    && let Some((thread, graph)) =
+                                        self.graphs.iter_mut().find(|(_, g)| g.indexing())
+                                {
+                                    let profiles = matches!(thread, Thread::Group(_))
+                                        && self.cfg.persona.enabled
+                                        && self.cfg.persona.in_replies;
+                                    graph.consolidate(&day, profiles);
+                                }
+                                if heartbeat.elapsed() < TICK {
+                                    continue;
+                                }
+                            }
+                            heartbeat = Instant::now();
                             self.tick();
                             self.keep_primed();
                             if let Some((thread, graph)) =
@@ -502,6 +526,7 @@ impl<'a> Bot<'a> {
     fn same_branch(&self, a: &Incoming, b: &Incoming) -> bool {
         a.thread == b.thread
             && a.sender == b.sender
+            && a.sender_aci == b.sender_aci
             && a.parent == b.parent
             && a.expires == b.expires
             && a.mentions == b.mentions
@@ -632,7 +657,7 @@ impl<'a> Bot<'a> {
         if ordinary && !self.excluded(inc) {
             self.prepare_graph(&inc.thread);
             if let Some(g) = self.graphs.get_mut(&inc.thread) {
-                g.load(json!({"ts":inc.timestamp,"sender":inc.sender,"parent":inc.parent,
+                g.load(json!({"ts":inc.timestamp,"sender":inc.sender,"sender_aci":inc.sender_aci,"parent":inc.parent,
                     "mentions":inc.mentions,"name":inc.sender_name,"text":inc.text,"expires":inc.expires}));
             }
             // A long-lived style profile cannot outlive a disappearing source.
@@ -2237,12 +2262,16 @@ impl<'a> Bot<'a> {
         let (Some(vault), Thread::Group(group)) = (self.vault.as_ref(), &inc.thread) else {
             return String::new();
         };
-        vault
+        let mut block = vault
             .load(&self.room_key(group), &inc.sender)
             .ok()
             .flatten()
             .map(|p| persona::prompt_block(&p))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(graph) = self.graphs.get(&inc.thread) {
+            block.push_str(&graph.patterns(inc));
+        }
+        block
     }
 
     fn summarize(&mut self, inc: &Incoming, args: &str) -> String {

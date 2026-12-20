@@ -12,6 +12,8 @@ struct Node {
     terms: Vec<u64>,
     phrases: Vec<u64>,
     author: String,
+    aci: Option<String>,
+    text_start: usize,
     mentions: Vec<String>,
     parent: Option<i64>,
     body: Vec<u8>,
@@ -40,6 +42,8 @@ pub struct Graph {
     words: HashMap<u64, Vec<i64>>,
     children: HashMap<i64, Vec<i64>>,
     links: HashMap<i64, Vec<(i64, u64)>>,
+    semantic: crate::semantic::Index<i64>,
+    until: i64,
     pending: Vec<i64>,
     offset: usize,
     notes: Vec<u8>,
@@ -62,6 +66,8 @@ impl Graph {
             words: HashMap::new(),
             children: HashMap::new(),
             links: HashMap::new(),
+            semantic: Default::default(),
+            until: i64::MAX,
             pending: Vec::new(),
             offset: 0,
             notes: Vec::new(),
@@ -95,6 +101,14 @@ impl Graph {
 
     pub fn reset(&mut self, ts: i64) {
         self.boundary = self.boundary.max(ts);
+        self.semantic = Default::default();
+        for &id in self
+            .nodes
+            .keys()
+            .filter(|&&id| id > self.boundary && !self.ambiguous.contains(&id))
+        {
+            self.semantic.enqueue(id);
+        }
         self.pending.clear();
         self.offset = 0;
         self.notes.clear();
@@ -105,6 +119,65 @@ impl Graph {
 
     pub fn evicted(&mut self, ids: Vec<i64>) {
         self.pending.extend(ids);
+    }
+
+    pub fn indexing(&self) -> bool {
+        self.semantic.busy()
+    }
+
+    pub fn consolidate(&mut self, day: &str, profiles: bool) {
+        if self.day != day || self.until <= crate::clock::now_ms() {
+            self.semantic = Default::default();
+            return;
+        }
+        let Some(id) = self.semantic.next() else {
+            return;
+        };
+        let Some(n) = self.node(id).filter(|_| id > self.boundary) else {
+            return;
+        };
+        let Ok(raw) = self.key.open(&id.to_string(), &n.body) else {
+            return;
+        };
+        let Some(body) = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|s| s.get(n.text_start..))
+        else {
+            return;
+        };
+        let personal = profiles && n.aci.is_some() && !self.timed.contains(&id);
+        self.semantic.observe(id, id, body, personal);
+    }
+
+    pub fn patterns(&self, inc: &Incoming) -> String {
+        let Some(aci) = inc
+            .sender_aci
+            .as_deref()
+            .filter(|s| crate::signal::is_aci(s))
+        else {
+            return String::new();
+        };
+        if self.until <= crate::clock::now_ms()
+            || inc.timestamp <= self.boundary
+            || inc.expires.is_some()
+            || !matches!(inc.thread, crate::signal::Thread::Group(_))
+        {
+            return String::new();
+        }
+        let eligible = |id| {
+            id > self.boundary
+                && id < inc.timestamp
+                && self
+                    .node(id)
+                    .is_some_and(|n| n.aci.as_deref() == Some(aci) && n.author == inc.sender)
+        };
+        let mut out = String::new();
+        for pattern in self.semantic.patterns(inc.timestamp, eligible) {
+            if pattern.sources.into_iter().all(eligible) {
+                out.push_str(&format!("\nPrivate tentative pattern for this speaker here: {}. Adapt gently; never state this inference or override their present words or corrections.", pattern.label));
+            }
+        }
+        out
     }
 
     pub fn needs_compaction(&self) -> bool {
@@ -265,7 +338,11 @@ impl Graph {
             }
             return;
         }
-        if row["expires"].is_i64() {
+        if let Some(deadline) = row["expires"].as_i64() {
+            if deadline <= crate::clock::now_ms() {
+                return;
+            }
+            self.until = self.until.min(deadline);
             self.timed.insert(ts);
         }
         let Some(text) = row["text"].as_str() else {
@@ -290,7 +367,13 @@ impl Graph {
             sender,
             row["parent"].as_i64(),
             serde_json::from_value(row["mentions"].clone()).unwrap_or_default(),
-            (label, text),
+            (
+                label,
+                text,
+                row["sender_aci"]
+                    .as_str()
+                    .filter(|s| crate::signal::is_aci(s)),
+            ),
             own,
         );
     }
@@ -301,15 +384,16 @@ impl Graph {
         author: &str,
         parent: Option<i64>,
         mentions: Vec<String>,
-        (label, text): (&str, &str),
+        (label, text, aci): (&str, &str, Option<&str>),
         own: bool,
     ) {
         if ts <= 0 {
             return;
         }
         if let Some(old) = self.nodes.get(&ts) {
-            if old.author != author || old.own != own {
+            if old.author != author || old.own != own || old.aci.as_deref() != aci {
                 self.ambiguous.insert(ts);
+                self.semantic.remove(ts);
             }
             return;
         }
@@ -329,12 +413,17 @@ impl Graph {
             self.children.entry(p).or_default().push(ts);
         }
         let phrases = crate::novelty::phrases(&self.hash, text);
+        if ts > self.boundary && !text.trim().is_empty() {
+            self.semantic.enqueue(ts);
+        }
         self.nodes.insert(
             ts,
             Node {
                 terms: terms.into_iter().collect(),
                 phrases,
                 author: author.into(),
+                aci: aci.map(str::to_owned),
+                text_start: label.len() + 2,
                 parent,
                 mentions,
                 body,
@@ -360,7 +449,7 @@ impl Graph {
         let id = inc.parent.filter(|id| *id < inc.timestamp)?;
         let node = self.node(id)?;
         let line = String::from_utf8(self.key.open(&id.to_string(), &node.body).ok()?).ok()?;
-        Some(line.split_once(": ")?.1.to_owned())
+        Some(line.get(node.text_start..)?.to_owned())
     }
 
     // Project through rare shared body terms. Filter before sampling: an
@@ -443,12 +532,15 @@ impl Graph {
             for &(next, step) in self.links.get(&id).into_iter().flatten() {
                 queue.push(Reverse((cost + step, next)));
             }
+            for (next, weight) in self.semantic.links(id) {
+                queue.push(Reverse((cost + (1_000_000. / weight) as u64, next)));
+            }
         }
         near
     }
 
     fn rank(&self, inc: &Incoming, query: &str, recent: &HashSet<i64>, path: &[i64]) -> Vec<i64> {
-        if inc.timestamp <= self.boundary {
+        if inc.timestamp <= self.boundary || self.until <= crate::clock::now_ms() {
             return Vec::new();
         }
         let visible = |id| id > self.boundary && id < inc.timestamp && self.node(id).is_some();
@@ -466,10 +558,10 @@ impl Graph {
         }
         let average = length / corpus;
         let words: BTreeSet<_> = self.words_in(query).collect();
-        let query = self.terms(query);
+        let terms = self.terms(query);
         let mut literal = Scores::new();
         let mut hits = Vec::new();
-        for term in &query {
+        for term in &terms {
             let Some(ids) = self.words.get(term) else {
                 continue;
             };
@@ -520,9 +612,13 @@ impl Graph {
                     .parent
                     .is_none_or(|p| visible(p) && covers(p))
         };
+        let dense = self
+            .semantic
+            .rank(query, |id| eligible(id) && on_topic(&id));
+        fuse(&mut scores, dense.iter().copied(), 0.85);
         fuse(
             &mut scores,
-            self.distributional(&query, hits, corpus, eligible)
+            self.distributional(&terms, hits, corpus, eligible)
                 .into_iter()
                 .filter(on_topic),
             0.45,
@@ -532,6 +628,7 @@ impl Graph {
             matches = literal
                 .iter()
                 .copied()
+                .chain(dense)
                 .filter(|&id| !full_match || covers(id))
                 .take(4)
                 .collect();
@@ -597,6 +694,9 @@ impl Graph {
         recent: &HashSet<i64>,
         budget: usize,
     ) -> String {
+        if self.until <= crate::clock::now_ms() {
+            return String::new();
+        }
         let mut path = Vec::new();
         let mut seen = HashSet::new();
         let mut parent = inc.parent;
@@ -719,6 +819,7 @@ mod tests {
         Incoming {
             thread: Thread::Group("one".into()),
             sender: "alice".into(),
+            sender_aci: None,
             sender_name: None,
             timestamp: 100,
             text: "engine".into(),
@@ -927,7 +1028,7 @@ mod tests {
         }
         let model = Model(Default::default());
         let mut g = Graph::new(String::new()).unwrap();
-        g.load(json!({"ts":1,"sender":"alice","expires":1000,"text":format!("{} end-of-message","ž".repeat(220))}));
+        g.load(json!({"ts":1,"sender":"alice","expires":crate::clock::now_ms()+60_000,"text":format!("{} end-of-message","ž".repeat(220))}));
         g.evicted(vec![1]);
         for _ in 0..10 {
             if !g.needs_compaction() {
@@ -952,6 +1053,52 @@ mod tests {
             assembled,
             format!("Participant: {} end-of-message", "ž".repeat(220))
         );
+    }
+
+    #[test]
+    #[ignore = "requires pinned local MEMORY_MODEL_DIR"]
+    fn multilingual_evidence_is_thread_and_account_bound() {
+        crate::semantic::start();
+        let aci = "00000000-0000-4000-8000-000000000001";
+        let other = "00000000-0000-4000-8000-000000000002";
+        let mut g = Graph::new("today".into()).unwrap();
+        let mut ask = incoming();
+        ask.timestamp = crate::clock::now_ms();
+        ask.sender_aci = Some(aci.into());
+        let start = ask.timestamp - 4 * 3_600_000;
+        for (i, text) in [
+            "Můj pes se ztratil v lese.",
+            "I prefer a short answer without extra details.",
+            "Please get straight to the point in a sentence.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            g.load(json!({"ts":start+i as i64*3_600_000,"sender":"alice","sender_aci":aci,"name":"A: label","text":text}));
+        }
+        g.load(json!({"ts":start+1,"sender":"alice","sender_aci":aci,"text":"My dog got lost in the woods.","expires":start+2}));
+        while g.indexing() {
+            g.consolidate("today", true);
+        }
+        let recall =
+            |g: &Graph| g.focus(&ask, "My dog got lost in the woods.", &HashSet::new(), 1024);
+        assert!(recall(&g).contains("ztratil"));
+        assert!(!recall(&g).contains("woods"));
+        assert!(!g.patterns(&ask).is_empty());
+        let mut changed = incoming();
+        changed.timestamp = ask.timestamp;
+        changed.sender_aci = Some(other.into());
+        assert!(g.patterns(&changed).is_empty());
+        let empty = Graph::new("today".into()).unwrap();
+        assert!(recall(&empty).is_empty());
+        assert!(empty.patterns(&ask).is_empty());
+        g.load(
+            json!({"ts":start+3_600_000,"sender":"alice","sender_aci":other,"text":"unrelated"}),
+        );
+        assert!(g.patterns(&ask).is_empty());
+        g.reset(ask.timestamp - 1);
+        assert!(!g.indexing());
+        assert!(recall(&g).is_empty());
     }
 
     #[test]
