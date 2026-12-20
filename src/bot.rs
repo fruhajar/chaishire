@@ -19,12 +19,72 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How many messages may wait while one is being answered. Past this they are
-/// dropped with a log line rather than queued: a pile of stale questions
-/// answered ten minutes late is worse than none.
-const QUEUE_DEPTH: usize = 8;
+#[derive(Default)]
+struct Typing(HashMap<(Thread, String), Instant>);
+
+impl Typing {
+    fn observe(&mut self, env: &Value, account: &str, uuid: &str, now: Instant) {
+        let Some(sender) = ["sourceNumber", "source", "sourceUuid"]
+            .iter()
+            .filter_map(|k| env[*k].as_str())
+            .find(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let who = env["sourceUuid"].as_str().unwrap_or(sender);
+        if sender == account || who == uuid {
+            return;
+        }
+        let typing = &env["typingMessage"];
+        let data = &env["dataMessage"];
+        let thread = typing["groupId"]
+            .as_str()
+            .or_else(|| data["groupInfo"]["groupId"].as_str())
+            .map_or_else(|| Thread::Dm(sender.into()), |g| Thread::Group(g.into()));
+        let key = (thread, who.into());
+        let grace = now + Duration::from_secs(10);
+        self.0.retain(|_, until| *until > now);
+        match typing["action"].as_str() {
+            Some("STARTED") => {
+                self.0.insert(key, grace + Duration::from_secs(15));
+            }
+            Some("STOPPED") => {
+                self.0.insert(key, grace);
+            }
+            _ if data.is_object() && data["reaction"].is_null() => {
+                if let Some(end) = self.0.get_mut(&key) {
+                    *end = grace
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn blocked(&self, thread: &Thread, now: Instant) -> bool {
+        self.0
+            .iter()
+            .any(|((room, _), until)| room == thread && *until > now)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Draft {
+    target: Incoming,
+    ids: Vec<i64>,
+    prompt: String,
+    reply: String,
+}
+
+// Only routing information remains readable while waiting for the worker.
+fn seal<T: serde::Serialize>(key: &Key, kind: &str, item: &T) -> Result<Vec<u8>, String> {
+    key.seal(kind, &serde_json::to_vec(item).map_err(|e| e.to_string())?)
+}
+
+fn open<T: serde::de::DeserializeOwned>(key: &Key, kind: &str, bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(&key.open(kind, bytes)?).map_err(|e| e.to_string())
+}
 
 /// Heartbeat for the things that have to happen on time rather than cheaply.
 const TICK: Duration = Duration::from_secs(20);
@@ -37,6 +97,9 @@ pub struct Bot<'a> {
     history: HashMap<Thread, History>,
     graphs: HashMap<Thread, Graph>,
     recent: HashMap<Thread, VecDeque<(String, Vec<i64>)>>,
+    drafts: VecDeque<(Thread, Vec<u8>)>,
+    volatile: Arc<Key>,
+    typing: Arc<Mutex<Typing>>,
     /// When each thread last heard a catchphrase, and which comes next.
     rhythm: HashMap<Thread, Rhythm>,
     /// Timestamps of our own sends, so their sync transcripts are not answered.
@@ -75,7 +138,7 @@ pub struct Bot<'a> {
     /// Sender id to the name Signal attached, from every message seen. Signal
     /// sends mentions as ids with no names, so without this a mention of
     /// somebody renders as the tail of a uuid.
-    seen_names: HashMap<String, String>,
+    seen_names: HashMap<Thread, HashMap<String, String>>,
 }
 
 impl<'a> Bot<'a> {
@@ -181,6 +244,9 @@ impl<'a> Bot<'a> {
             history: HashMap::new(),
             graphs: HashMap::new(),
             recent: HashMap::new(),
+            drafts: VecDeque::new(),
+            volatile: Arc::new(Key::random().expect("ephemeral queue key")),
+            typing: Arc::new(Mutex::new(Typing::default())),
             rhythm: HashMap::new(),
             own_sent: VecDeque::new(),
             store,
@@ -269,11 +335,13 @@ impl<'a> Bot<'a> {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(|e| format!("read timeout: {e}"))?;
 
-        let (tx, rx) = mpsc::channel::<Incoming>();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let key = Arc::clone(&self.volatile);
+        let typing = Arc::clone(&self.typing);
+        let uuid = self.uuid.clone();
         let waiting = Arc::new(AtomicUsize::new(0));
         let worker_waiting = Arc::clone(&waiting);
-        // Cloned before the scope takes self: the reader loop counts what it
-        // queues and drops, the worker counts what it finishes.
+        // The reader counts queued messages, the worker counts what it finishes.
         let metrics = Arc::clone(&self.metrics);
 
         // `move`, so the sender is dropped when this closure returns: left
@@ -289,37 +357,53 @@ impl<'a> Bot<'a> {
                 let idle = Duration::from_secs(self.cfg.persona.idle_secs.max(30));
                 let mut last = std::time::Instant::now();
                 self.keep_primed();
-                let mut pending = VecDeque::new();
+                let mut pending = None;
                 loop {
-                    match pending
-                        .pop_front()
-                        .map_or_else(|| rx.recv_timeout(TICK), Ok)
-                    {
+                    if pending.is_none() {
+                        pending = rx.try_recv().ok();
+                    }
+                    let next = pending.take().map(|bytes| {
+                        open::<Incoming>(&self.volatile, "queue", &bytes).expect("sealed queue")
+                    });
+                    if self.flush_ready(next.as_ref()).is_err() {
+                        eprintln!("[chai] could not deliver prepared reply");
+                    }
+                    let wait = if self.drafts.is_empty() {
+                        TICK
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    match next.map_or_else(
+                        || {
+                            rx.recv_timeout(wait).map(|bytes| {
+                                open(&self.volatile, "queue", &bytes).expect("sealed queue")
+                            })
+                        },
+                        Ok,
+                    ) {
                         Ok(inc) => {
                             last = std::time::Instant::now();
-                            pending.extend(rx.try_iter());
                             let mut batch = vec![inc];
-                            while batch.len() < QUEUE_DEPTH {
+                            loop {
                                 let prev = batch.last().unwrap();
-                                if pending.is_empty() && self.burst_candidate(prev) {
-                                    let remaining = 4000i64
-                                        .saturating_sub(
-                                            clock::now_ms().saturating_sub(prev.timestamp),
-                                        )
-                                        .clamp(0, 4000);
-                                    if let Ok(next) =
-                                        rx.recv_timeout(Duration::from_millis(remaining as u64))
-                                    {
-                                        pending.push_back(next);
-                                    }
-                                }
-                                if !pending
-                                    .front()
-                                    .is_some_and(|next| self.same_burst(prev, next))
-                                {
+                                if !self.burst_candidate(prev) {
                                     break;
                                 }
-                                batch.push(pending.pop_front().unwrap());
+                                let remaining = 4000i64
+                                    .saturating_sub(clock::now_ms().saturating_sub(prev.timestamp))
+                                    .clamp(0, 4000);
+                                let Ok(bytes) =
+                                    rx.recv_timeout(Duration::from_millis(remaining as u64))
+                                else {
+                                    break;
+                                };
+                                let next =
+                                    open(&self.volatile, "queue", &bytes).expect("sealed queue");
+                                if !self.same_burst(prev, &next) {
+                                    pending = Some(bytes);
+                                    break;
+                                }
+                                batch.push(next);
                             }
                             let left = worker_waiting.fetch_sub(batch.len(), Ordering::SeqCst)
                                 - batch.len();
@@ -329,14 +413,22 @@ impl<'a> Bot<'a> {
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !self.drafts.is_empty() {
+                                continue;
+                            }
                             self.tick();
                             self.keep_primed();
-                            if let Some(graph) =
-                                self.graphs.values_mut().find(|g| g.needs_compaction())
+                            if let Some((thread, graph)) =
+                                self.graphs.iter_mut().find(|(_, g)| g.needs_compaction())
                             {
                                 let model = Llm::new(&self.cfg.llm).with_metrics(&self.metrics);
-                                graph
-                                    .compact(&model, self.cfg.llm.context_tokens.clamp(512, 12000));
+                                if let Some((since, note)) = graph
+                                    .compact(&model, self.cfg.llm.context_tokens.clamp(512, 12000))
+                                    && let Some(store) = &self.store
+                                    && store.memory_event(thread, since, note).is_err()
+                                {
+                                    eprintln!("[chai] could not checkpoint working notes");
+                                }
                             }
                             if last.elapsed() >= idle {
                                 self.maintain();
@@ -359,17 +451,19 @@ impl<'a> Bot<'a> {
                     Ok(None) => continue,
                     Err(e) => return Err(e),
                 };
+                if let Some(env) = envelope(&msg) {
+                    typing
+                        .lock()
+                        .expect("typing")
+                        .observe(env, &account, &uuid, Instant::now());
+                }
                 let Some(inc) = incoming_from(&msg, &account) else {
                     continue;
                 };
-                if inc.delete.is_none() && waiting.load(Ordering::SeqCst) >= QUEUE_DEPTH {
-                    eprintln!("[chai] busy: dropped a message, {QUEUE_DEPTH} already waiting");
-                    metrics.incr("chai_queue_dropped_total", &[]);
-                    continue;
-                }
+                let bytes = seal(&key, "queue", &inc)?;
                 let queued = waiting.fetch_add(1, Ordering::SeqCst) + 1;
                 metrics.set("chai_queue_waiting", &[], queued as f64);
-                if tx.send(inc).is_err() {
+                if tx.send(bytes).is_err() {
                     return Err("the worker stopped".into());
                 }
             }
@@ -387,7 +481,8 @@ impl<'a> Bot<'a> {
     /// Everything after an envelope has been parsed: logging, the accept rules,
     /// the reply. Runs on the worker in `run` and inline in `run_once`.
     fn handle(&mut self, inc: Incoming) -> Result<(), String> {
-        self.handle_batch(vec![inc])
+        self.handle_batch(vec![inc])?;
+        self.flush_ready(None)
     }
 
     fn burst_candidate(&self, m: &Incoming) -> bool {
@@ -395,21 +490,63 @@ impl<'a> Bot<'a> {
             && m.thread != Thread::SelfNote
             && !m.from_own_device
             && m.attachments.is_empty()
-            && !self.own_sent.contains(&m.timestamp)
             && self
                 .accept(m)
                 .is_some_and(|p| !p.trim().is_empty() && commands::split(&p).is_none())
     }
 
     fn same_burst(&self, a: &Incoming, b: &Incoming) -> bool {
+        self.same_branch(a, b) && (0..=4000).contains(&b.timestamp.saturating_sub(a.timestamp))
+    }
+
+    fn same_branch(&self, a: &Incoming, b: &Incoming) -> bool {
         a.thread == b.thread
             && a.sender == b.sender
             && a.parent == b.parent
             && a.expires == b.expires
             && a.mentions == b.mentions
-            && (0..=4000).contains(&b.timestamp.saturating_sub(a.timestamp))
+            && b.timestamp >= a.timestamp
             && self.burst_candidate(a)
             && self.burst_candidate(b)
+    }
+
+    fn flush_ready(&mut self, next: Option<&Incoming>) -> Result<(), String> {
+        self.expire()?;
+        let mut i = 0;
+        while i < self.drafts.len() {
+            let (room, bytes) = &self.drafts[i];
+            if self
+                .typing
+                .lock()
+                .expect("typing")
+                .blocked(room, Instant::now())
+            {
+                i += 1;
+                continue;
+            }
+            let draft: Draft = open(&self.volatile, "draft", bytes)?;
+            if let Some(m) = next {
+                if self.same_branch(&draft.target, m) {
+                    i += 1;
+                    continue;
+                }
+                if m.thread == *room
+                    && (m.delete.is_some()
+                        || self
+                            .accept(m)
+                            .and_then(|p| commands::split(&p))
+                            .is_some_and(|(cmd, _)| {
+                                matches!(cmd.as_str(), "reset" | "forget" | "shut" | "character")
+                            }))
+                {
+                    i += 1;
+                    continue;
+                }
+            }
+            self.drafts.remove(i);
+            self.deliver(draft)?;
+        }
+        Ok(())
     }
 
     fn handle_batch(&mut self, batch: Vec<Incoming>) -> Result<(), String> {
@@ -420,6 +557,7 @@ impl<'a> Bot<'a> {
                 s.delete(&m.thread, &m.sender, ts)?;
             }
             self.graphs.remove(&m.thread);
+            self.drafts.retain(|(room, _)| room != &m.thread);
             self.history.remove(&m.thread);
             self.recent.remove(&m.thread);
             if let (Some(corpus), Thread::Group(group)) = (&self.corpus, &m.thread)
@@ -460,18 +598,21 @@ impl<'a> Bot<'a> {
         if inc.expires.is_some_and(|end| end <= clock::now_ms()) {
             return None;
         }
+        if inc.from_own_device && self.own_sent.contains(&inc.timestamp) {
+            return None;
+        }
         if !self.excluded(inc)
+            && inc.expires.is_none()
             && let Some(name) = inc
                 .sender_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
         {
-            self.seen_names.insert(inc.sender.clone(), name.to_string());
-        }
-        let own = self.own_sent.contains(&inc.timestamp);
-        if own {
-            return None;
+            self.seen_names
+                .entry(inc.thread.clone())
+                .or_default()
+                .insert(inc.sender.clone(), name.to_string());
         }
         let accepted = self.accept(inc);
         let command = commands::split(accepted.as_deref().unwrap_or(&inc.text));
@@ -491,18 +632,8 @@ impl<'a> Bot<'a> {
         if ordinary && !self.excluded(inc) {
             self.prepare_graph(&inc.thread);
             if let Some(g) = self.graphs.get_mut(&inc.thread) {
-                g.add(
-                    inc.timestamp,
-                    &inc.sender,
-                    inc.parent,
-                    inc.mentions.clone(),
-                    &format!(
-                        "{}: {}",
-                        inc.sender_name.as_deref().unwrap_or("Participant"),
-                        inc.text
-                    ),
-                    false,
-                );
+                g.load(json!({"ts":inc.timestamp,"sender":inc.sender,"parent":inc.parent,
+                    "mentions":inc.mentions,"name":inc.sender_name,"text":inc.text,"expires":inc.expires}));
             }
             // A long-lived style profile cannot outlive a disappearing source.
             if inc.expires.is_none() {
@@ -546,11 +677,16 @@ impl<'a> Bot<'a> {
             && let Ok(mut graph) = Graph::new(day)
         {
             if store
-                .recall(thread, |row| {
+                .recall(thread, |mut row| {
                     if row["own"] != true
                         && row["text"].as_str().is_some_and(|s| self.is_command(s))
                     {
                         return;
+                    }
+                    if row["own"] == true
+                        && row["voice"].as_u64() != Some(persona_card::fnv(&self.cfg.llm.system))
+                    {
+                        row["previous_voice"] = json!(true);
                     }
                     graph.load(row)
                 })
@@ -648,6 +784,8 @@ impl<'a> Bot<'a> {
                     .retain(|t, _| !invalid.contains(&crate::store::key(t)));
                 self.history
                     .retain(|t, _| !invalid.contains(&crate::store::key(t)));
+                self.drafts
+                    .retain(|(t, _)| !invalid.contains(&crate::store::key(t)));
             }
         }
         Ok(())
@@ -790,10 +928,13 @@ impl<'a> Bot<'a> {
 
     /// What to call somebody: the config first, then whatever Signal has called
     /// them in this room, then the tail of their id.
-    fn name_of(&self, id: &str) -> String {
+    fn name_of(&self, thread: &Thread, id: &str) -> String {
         commands::display_name(
             id,
-            self.seen_names.get(id).map(String::as_str),
+            self.seen_names
+                .get(thread)
+                .and_then(|names| names.get(id))
+                .map(String::as_str),
             &self.cfg.names,
         )
     }
@@ -806,13 +947,13 @@ impl<'a> Bot<'a> {
         (left > 0).then_some(left)
     }
 
-    /// None means stay quiet. Some(text) is the prompt with the trigger stripped.
     fn is_command(&self, text: &str) -> bool {
         let text = text.trim_start_matches(['\u{fffc}', ' ']);
         let stripped = strip_trigger(text, &self.cfg.signal.trigger);
         commands::split(stripped.as_deref().unwrap_or(text)).is_some()
     }
 
+    /// None means stay quiet. Some(text) is the prompt with the trigger stripped.
     fn accept(&self, inc: &Incoming) -> Option<String> {
         let s = &self.cfg.signal;
         // While staying, this thread needs no name and no trigger word. The
@@ -901,7 +1042,7 @@ impl<'a> Bot<'a> {
                 if self.mentions_one(m) {
                     None
                 } else {
-                    Some(self.name_of(m))
+                    Some(self.name_of(&inc.thread, m))
                 }
             })
             .collect();
@@ -1136,8 +1277,26 @@ impl<'a> Bot<'a> {
         // made this obvious had it answering as whoever the previous message
         // addressed. One label fixes it, and it costs nothing in cache terms
         // because it is the last turn either way.
+        let mut prompt = prompt.to_owned();
+        let mut prior = None;
+        if self.burst_candidate(inc) {
+            for (i, (room, bytes)) in self.drafts.iter().enumerate() {
+                if room != &inc.thread {
+                    continue;
+                }
+                let draft: Draft = open(&self.volatile, "draft", bytes)?;
+                if self.same_branch(&draft.target, inc) {
+                    self.drafts.remove(i);
+                    prompt = format!("{}\n{prompt}", draft.prompt);
+                    ids.splice(0..0, draft.ids);
+                    prior = Some(draft.reply);
+                    break;
+                }
+            }
+        }
+        let prompt = prompt.as_str();
         let said = match &inc.thread {
-            Thread::Group(_) => format!("{}: {}", self.name_of(&inc.sender), prompt),
+            Thread::Group(_) => format!("{}: {}", self.name_of(&inc.thread, &inc.sender), prompt),
             _ => prompt.to_string(),
         };
         let turns: Vec<Turn> = self
@@ -1149,11 +1308,11 @@ impl<'a> Bot<'a> {
         let metrics = Arc::clone(&self.metrics);
         let block = self.persona_block(inc);
         // Match lore against the actual quoted branch, not unrelated neighbours.
-        let lore_query = self
+        let parent = self
             .graphs
             .get(&inc.thread)
-            .and_then(|g| g.parent_text(inc))
-            .map(|parent| format!("{parent}\n{prompt}"));
+            .and_then(|g| g.parent_text(inc));
+        let lore_query = parent.as_ref().map(|parent| format!("{parent}\n{prompt}"));
         let mut tail = self.character_tail(lore_query.as_deref().unwrap_or(prompt), &inc.thread);
         if let Some(graph) = self.graphs.get(&inc.thread) {
             let recent = self
@@ -1175,9 +1334,16 @@ impl<'a> Bot<'a> {
                 tail.push_str(&focus);
             }
         }
-        let result = Llm::new(&self.cfg.llm)
-            .with_metrics(&metrics)
-            .chat_with(&block, &tail, &turns, &said);
+        if let Some(previous) = prior {
+            tail.push_str(&format!("\nPrivate unsent draft (nobody saw it): {}\nRevise for the latest message. Return only the final answer. Never quote the draft label.",json!(previous)));
+        }
+        let result = Llm::new(&self.cfg.llm).with_metrics(&metrics).chat_branch(
+            &block,
+            &tail,
+            &turns,
+            &said,
+            parent.as_deref(),
+        );
 
         if self.cfg.signal.typing_indicator {
             Api {
@@ -1197,39 +1363,18 @@ impl<'a> Bot<'a> {
                 if indexed && !self.graphs.contains_key(&inc.thread) {
                     return Ok(());
                 }
-                println!("[chai] reply ({:.1}s)", started.elapsed().as_secs_f32());
-                self.say_to(inc, &reply)?;
-                if self.excluded(inc) || (inc.expires.is_some() && !indexed) {
-                    return Ok(());
-                }
-                if let Some(&ts) = self.own_sent.back().filter(|&&ts| ts > 0) {
-                    ids.push(ts);
-                    let event = json!({"own":true,"sender":inc.sender,"parent":inc.timestamp,"text":reply,"expires":inc.expires});
-                    if let Some(store) = &self.store
-                        && store.memory_event(&inc.thread, ts, event.clone()).is_err()
-                    {
-                        eprintln!("[chai] could not save delivered reply");
-                    }
-                    if let Some(g) = self.graphs.get_mut(&inc.thread) {
-                        let mut row = event;
-                        row["ts"] = json!(ts);
-                        g.load(row);
-                    }
-                }
-                // The label goes into history too, or the thread loses track of
-                // who said what two turns later.
-                self.remember(&inc.thread, &said, &reply);
-                let recent = self.recent.entry(inc.thread.clone()).or_default();
-                recent.push_back((inc.sender.clone(), ids));
-                while recent.len() > self.history[&inc.thread].len() / 2 {
-                    if let Some((_, evicted)) = recent.pop_front()
-                        && let Some(graph) = self.graphs.get_mut(&inc.thread)
-                    {
-                        graph.evicted(evicted);
-                    }
-                }
-                self.heard_reply(&inc.thread, &reply);
-                self.metrics.incr("chai_replies_total", &[("path", "chat")]);
+                println!(
+                    "[chai] prepared reply ({:.1}s)",
+                    started.elapsed().as_secs_f32()
+                );
+                let draft = Draft {
+                    target: inc.clone(),
+                    ids,
+                    prompt: prompt.to_owned(),
+                    reply,
+                };
+                self.drafts
+                    .push_back((inc.thread.clone(), seal(&self.volatile, "draft", &draft)?));
                 Ok(())
             }
             Err(e) => {
@@ -1237,6 +1382,58 @@ impl<'a> Bot<'a> {
                 self.say_to(inc, &backend_excuse(&e))
             }
         }
+    }
+
+    fn deliver(&mut self, draft: Draft) -> Result<(), String> {
+        let Draft {
+            target,
+            mut ids,
+            prompt,
+            reply,
+        } = draft;
+        let inc = &target;
+        if inc.expires.is_some_and(|end| end <= clock::now_ms()) {
+            return Ok(());
+        }
+        let indexed = self.graphs.contains_key(&inc.thread);
+        let said = match &inc.thread {
+            Thread::Group(_) => format!("{}: {}", self.name_of(&inc.thread, &inc.sender), prompt),
+            _ => prompt,
+        };
+        self.say_to(inc, &reply)?;
+        if self.excluded(inc) || (inc.expires.is_some() && !indexed) {
+            return Ok(());
+        }
+        if let Some(&ts) = self.own_sent.back().filter(|&&ts| ts > 0) {
+            ids.push(ts);
+            let event = json!({"own":true,"sender":inc.sender,"parent":inc.timestamp,"text":reply,"expires":inc.expires,
+                "voice":persona_card::fnv(&self.cfg.llm.system),"sources":&ids[..ids.len()-1]});
+            if let Some(store) = &self.store
+                && store.memory_event(&inc.thread, ts, event.clone()).is_err()
+            {
+                eprintln!("[chai] could not save delivered reply");
+            }
+            if let Some(g) = self.graphs.get_mut(&inc.thread) {
+                let mut row = event;
+                row["ts"] = json!(ts);
+                g.load(row);
+            }
+        }
+        // The label goes into history too, or the thread loses track of
+        // who said what two turns later.
+        self.remember(&inc.thread, &said, &reply);
+        let recent = self.recent.entry(inc.thread.clone()).or_default();
+        recent.push_back((inc.sender.clone(), ids));
+        while recent.len() > self.history[&inc.thread].len() / 2 {
+            if let Some((_, evicted)) = recent.pop_front()
+                && let Some(graph) = self.graphs.get_mut(&inc.thread)
+            {
+                graph.evicted(evicted);
+            }
+        }
+        self.heard_reply(&inc.thread, &reply);
+        self.metrics.incr("chai_replies_total", &[("path", "chat")]);
+        Ok(())
     }
 
     /// Every command answers with text, including its own failures: a reply
@@ -1344,6 +1541,7 @@ impl<'a> Bot<'a> {
             }
 
             "shut" => {
+                self.drafts.retain(|(room, _)| room != &inc.thread);
                 // Prune expired entries while we are here.
                 let now = clock::now_ms();
                 self.staying.retain(|_, until| *until > now);
@@ -1355,6 +1553,7 @@ impl<'a> Bot<'a> {
             }
 
             "reset" => {
+                self.drafts.retain(|(room, _)| room != &inc.thread);
                 let n = self.history.remove(&inc.thread).map_or(0, |h| h.len());
                 self.recent.remove(&inc.thread);
                 self.rhythm.remove(&inc.thread);
@@ -1711,7 +1910,7 @@ impl<'a> Bot<'a> {
         };
         let started = std::time::Instant::now();
         println!("[chai] building a persona from {} lines", lines.len());
-        let p = persona::build(
+        let p = persona::rebuild(
             &llm,
             &llm,
             &persona::Subject {
@@ -1721,6 +1920,7 @@ impl<'a> Bot<'a> {
             &room,
             &lines,
             &budget,
+            stored.as_ref(),
         )
         .map_err(|e| backend_excuse(&e))?;
         vault
@@ -1770,7 +1970,17 @@ impl<'a> Bot<'a> {
                     messages from my log, and stop collecting. /forget undo starts it again."
                 .to_string();
         }
-        self.seen_names.remove(&who);
+        for names in self.seen_names.values_mut() {
+            names.remove(&who);
+        }
+        self.drafts.retain(|(room, bytes)| {
+            !self
+                .graphs
+                .get(room)
+                .is_some_and(|g| g.contains_sender(&who))
+                && open::<Draft>(&self.volatile, "draft", bytes)
+                    .is_ok_and(|d| d.target.sender != who)
+        });
         self.graphs.retain(|_, g| !g.contains_sender(&who));
         self.recent.retain(|thread, turns| {
             let keep = !turns.iter().any(|(author, _)| author == &who);
@@ -2216,6 +2426,10 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String>
 /// The one envelope shape worth answering, out of a daemon notification.
 /// Manual receive-mode wraps it a level deeper than on-start does.
 fn incoming_from(msg: &Value, account: &str) -> Option<Incoming> {
+    parse_envelope(envelope(msg)?, account)
+}
+
+fn envelope(msg: &Value) -> Option<&Value> {
     if msg.get("method").and_then(Value::as_str) != Some("receive") {
         return None;
     }
@@ -2225,7 +2439,7 @@ fn incoming_from(msg: &Value, account: &str) -> Option<Incoming> {
     } else {
         &params["result"]["envelope"]
     };
-    parse_envelope(env, account)
+    Some(env)
 }
 
 fn hostname() -> String {
@@ -2261,6 +2475,23 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{backend_excuse, strip_trigger};
+
+    #[test]
+    fn typing_waits_for_everyone_in_one_room_then_ten_seconds() {
+        use super::{Duration, Instant, Thread, Typing, json};
+        let mut typing = Typing::default();
+        let now = Instant::now();
+        let room = Thread::Group("g".into());
+        let event = |sender: &str, action: &str| json!({"sourceUuid":sender,"typingMessage":{"groupId":"g","action":action}});
+        typing.observe(&event("a", "STARTED"), "me", "bot", now);
+        typing.observe(&event("b", "STARTED"), "me", "bot", now);
+        typing.observe(&event("a", "STOPPED"), "me", "bot", now);
+        assert!(!typing.blocked(&Thread::Group("other".into()), now));
+        assert!(typing.blocked(&room, now + Duration::from_secs(11)));
+        typing.observe(&json!({"sourceUuid":"b","dataMessage":{"groupInfo":{"groupId":"g"},"message":"update"}}),"me","bot",now+Duration::from_secs(12));
+        assert!(typing.blocked(&room, now + Duration::from_secs(21)));
+        assert!(!typing.blocked(&room, now + Duration::from_secs(22)));
+    }
 
     /// The bot answers in rooms with other people in them, so a backend fault
     /// has to read as a sentence. The journal keeps the original.

@@ -259,6 +259,12 @@ impl Store {
                 };
                 if row["thread"] == want
                     && !expired(&row)
+                    && !row["authors"].as_array().is_some_and(|authors| {
+                        authors
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|a| self.forgotten(a))
+                    })
                     && !self.forgotten(row["sender"].as_str().unwrap_or(""))
                 {
                     visit(row);
@@ -398,7 +404,7 @@ impl Store {
     /// make precisely.
     pub fn forget(&mut self, sender: &str) -> Result<(bool, usize), String> {
         let newly = self.excluded.add(sender)?;
-        let lines = self.scrub(|v| v["sender"] == sender)?;
+        let lines = self.scrub(|v| v["sender"] == sender || includes_author(v, sender))?;
         Ok((newly, lines))
     }
 
@@ -411,9 +417,19 @@ impl Store {
     pub fn delete(&self, thread: &Thread, author: &str, ts: i64) -> Result<usize, String> {
         let room = key(thread);
         self.scrub(|v| {
-            v["thread"] == room
-                && v["sender"] == author
-                && (v["ts"] == ts || (v["own"] == true && v["parent"] == ts))
+            if v["thread"] != room {
+                return false;
+            }
+            if includes_author(v, author) {
+                return true;
+            }
+            v["sender"] == author
+                && (v["ts"] == ts
+                    || (v["own"] == true
+                        && (v["parent"] == ts
+                            || v["sources"]
+                                .as_array()
+                                .is_some_and(|ids| ids.iter().any(|id| *id == ts)))))
         })
     }
 
@@ -550,7 +566,12 @@ impl Store {
     }
 }
 
-/// Whether a logged line was written by this sender.
+fn includes_author(row: &Value, sender: &str) -> bool {
+    row["authors"]
+        .as_array()
+        .is_some_and(|authors| authors.iter().any(|a| a == sender))
+}
+
 fn expired(row: &Value) -> bool {
     row["expires"]
         .as_i64()
@@ -646,11 +667,17 @@ mod tests {
         s.memory_event(
             &t,
             now + 3,
-            json!({"sender":"alice","own":true,"parent":now+2,"text":"answer"}),
+            json!({"sender":"alice","own":true,"parent":now+1,"sources":[now+2,now+1],"text":"answer"}),
+        )
+        .unwrap();
+        s.memory_event(
+            &t,
+            now + 2,
+            json!({"authors":["alice"],"working_notes":"derived"}),
         )
         .unwrap();
         assert_eq!(s.delete(&t, "bob", now + 2).unwrap(), 0);
-        assert_eq!(s.delete(&t, "alice", now + 2).unwrap(), 2);
+        assert_eq!(s.delete(&t, "alice", now + 2).unwrap(), 3);
         assert!(s.expire(now + 60_001).unwrap().contains(&key(&t)));
         let mut rows = vec![];
         s.recall(&t, |row| rows.push(row)).unwrap();
@@ -678,11 +705,17 @@ mod tests {
         .unwrap();
         s.memory_event(&thread, now + 2, json!({"reset":true}))
             .unwrap();
+        s.memory_event(
+            &thread,
+            now,
+            json!({"authors":["alice","bob"],"working_notes":"derived"}),
+        )
+        .unwrap();
         drop(s);
         let mut s = Store::open(&cfg(&dir), 0, Some(key)).unwrap();
         let mut rows = vec![];
         s.recall(&thread, |v| rows.push(v)).unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[1]["parent"], now);
         s.forget("alice").unwrap();
         rows.clear();

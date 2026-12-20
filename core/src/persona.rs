@@ -175,6 +175,24 @@ pub fn build(
     lines: &[String],
     budget: &Budget,
 ) -> Result<Persona, String> {
+    rebuild(backend, counter, subject, group, lines, budget, None)
+}
+
+/// Refresh from the corpus, preserving the subject's own corrections without
+/// importing the old model's interpretation of them into the new evidence.
+pub fn rebuild(
+    backend: &dyn Backend,
+    counter: &dyn Counter,
+    subject: &Subject<'_>,
+    group: &str,
+    lines: &[String],
+    budget: &Budget,
+    previous: Option<&Persona>,
+) -> Result<Persona, String> {
+    if previous.is_some_and(|p| p.subject != subject.id || p.group != group) {
+        return Err("profile scope mismatch".into());
+    }
+    let corrections = previous.map(|p| p.corrections.clone()).unwrap_or_default();
     if lines.is_empty() {
         return Err("no messages from them in that window".into());
     }
@@ -199,8 +217,14 @@ pub fn build(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let (large, medium, small, tokens) =
-        shrink(backend, counter, subject.display, &joined, &[], budget)?;
+    let (large, medium, small, tokens) = shrink(
+        backend,
+        counter,
+        subject.display,
+        &joined,
+        &corrections,
+        budget,
+    )?;
     let now = crate::clock::now_ms();
     Ok(Persona {
         subject: subject.id.to_string(),
@@ -212,8 +236,8 @@ pub fn build(
         messages: lines.len(),
         built_ms: now,
         updated_ms: now,
-        revisions: 0,
-        corrections: Vec::new(),
+        revisions: previous.map_or(0, |p| p.revisions.saturating_add(1)),
+        corrections,
         tokens,
     })
 }
@@ -915,6 +939,41 @@ mod tests {
         drop(asked);
         assert_eq!(p.corrections, ["I am not being sarcastic"]);
         assert_eq!(p.revisions, 1);
+        let subject = Subject {
+            id: &p.subject,
+            display: &p.display,
+        };
+        let refreshed = rebuild(
+            &b,
+            &Words,
+            &subject,
+            &p.group,
+            &lines(1),
+            &budget(),
+            Some(&p),
+        )
+        .unwrap();
+        assert_eq!(refreshed.corrections, p.corrections);
+        assert!(
+            b.asked
+                .borrow()
+                .iter()
+                .rev()
+                .take(3)
+                .all(|prompt| prompt.contains("I am not being sarcastic"))
+        );
+        assert!(
+            rebuild(
+                &b,
+                &Words,
+                &subject,
+                "another group",
+                &lines(1),
+                &budget(),
+                Some(&p)
+            )
+            .is_err()
+        );
         assert!(p.updated_ms >= previous.updated_ms);
         // identity and room are carried over, never re-derived
         assert_eq!((p.subject, p.group), (previous.subject, previous.group));

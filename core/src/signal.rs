@@ -1,7 +1,7 @@
 use crate::rpc::Rpc;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Thread {
     SelfNote,
     Dm(String),
@@ -9,7 +9,7 @@ pub enum Thread {
 }
 
 /// A file signal-cli has already written to its attachments directory.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
     /// signal-cli's id, which is also the file name on disk.
     pub id: String,
@@ -24,7 +24,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Incoming {
     pub thread: Thread,
     /// Signal's explicit parent only. Never copy a quoted body into another record.

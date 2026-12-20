@@ -256,7 +256,9 @@ only the short in-memory conversation is available.
 Signal reply paths take priority. Shared words and word pairs, their rarity,
 authors and mentions provide weaker links; nearby messages are not assumed to
 be replies. At idle, evicted exchanges can be consolidated into working notes,
-topic aliases and inferred relationships. These derived hints are transient.
+topic aliases and inferred relationships. Working notes are sealed with their
+oldest source day and invalidated on deletion or forgetting. Notes derived from
+disappearing messages, aliases and inferred links stay in memory only.
 Card lore can match the current message and its direct parent. Profile builds
 use the subject's own corpus, with relationship labels rather than other
 people's quoted text. `persona.in_replies` still controls use of profile notes.
@@ -806,8 +808,11 @@ Signal does not report local-only deletions on another device.
   within four seconds can share an answer. Commands, media and Note-to-Self
   remain separate. Exactly one model call runs at a time, which is deliberate rather than a
   limitation, since the chat and vision backends share four cores and would halve
-  each other. Past eight waiting messages the rest are dropped with a log line,
-  because a pile of stale questions answered ten minutes late is worse than none.
+  each other. The in-memory queue is sealed with a process-only key. A pending
+  chat answer waits while anyone in its thread is typing and for ten seconds
+  afterwards. A same-speaker follow-up on the same branch can revise that
+  private draft; only the delivered reply enters history. Other threads can
+  proceed during the wait. Pending messages and drafts do not survive restart.
 - Typing indicators expire after about 15 seconds, so a slow answer shows as idle
   before it lands. Fixing it properly needs a re-ping thread.
 - Reactions and voice notes are ignored, and non-image attachments are seen but

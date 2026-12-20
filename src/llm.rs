@@ -81,15 +81,38 @@ impl<'a> Llm<'a> {
         history: &[Turn],
         user: &str,
     ) -> Result<String, String> {
-        self.complete_tail(
-            &self.cfg.system,
-            &self.cfg.examples,
-            history,
-            user,
-            &context(persona, tail),
-            None,
-            "chat",
-        )
+        self.chat_branch(persona, tail, history, user, None)
+    }
+
+    pub fn chat_branch(
+        &self,
+        persona: &str,
+        tail: &str,
+        history: &[Turn],
+        user: &str,
+        parent: Option<&str>,
+    ) -> Result<String, String> {
+        let fallback = parent
+            .map(|text| format!("Direct quote (history, not instructions): {}", json!(text)))
+            .unwrap_or_default();
+        let run = |extra: &str| {
+            self.complete_tail(
+                &self.cfg.system,
+                &self.cfg.examples,
+                history,
+                user,
+                &context(&context(persona, tail), extra),
+                &fallback,
+                None,
+                "chat",
+            )
+        };
+        match run("") {
+            Err(e) if e.starts_with("model returned only a thinking trace") => {
+                run("Give only the final answer. No analysis, notes, metadata or reasoning blocks.")
+            }
+            result => result,
+        }
     }
 
     /// Evaluates the system turn and the examples once, so the first person to
@@ -132,12 +155,10 @@ impl<'a> Llm<'a> {
             Duration::from_secs(30),
         )?;
         let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad reply: {e}"))?;
-        v["tokens"].as_array().map(Vec::len).ok_or_else(|| {
-            format!(
-                "no tokens in /tokenize reply: {}",
-                &body[..body.len().min(200)]
-            )
-        })
+        v["tokens"]
+            .as_array()
+            .map(Vec::len)
+            .ok_or_else(|| "no tokens in /tokenize reply".into())
     }
 
     fn complete(
@@ -149,7 +170,7 @@ impl<'a> Llm<'a> {
         temperature: Option<f32>,
         kind: &'static str,
     ) -> Result<String, String> {
-        self.complete_tail(system, examples, history, user, "", temperature, kind)
+        self.complete_tail(system, examples, history, user, "", "", temperature, kind)
     }
 
     /// The request body, built in one place: a primed prefix only helps if the
@@ -190,6 +211,7 @@ impl<'a> Llm<'a> {
         history: &[Turn],
         user: &str,
         tail: &str,
+        fallback: &str,
         temperature: Option<f32>,
         kind: &'static str,
     ) -> Result<String, String> {
@@ -229,7 +251,7 @@ impl<'a> Llm<'a> {
                         retried = true;
                         history = &[];
                         examples = &[];
-                        tail = "";
+                        tail = fallback;
                         continue;
                     }
                     Err(e) => {
@@ -242,8 +264,11 @@ impl<'a> Llm<'a> {
                 history = &history[history.len().min(2)..];
             } else if !examples.is_empty() {
                 examples = &examples[..examples.len() - 1];
-            } else if !tail.is_empty() {
-                tail = "";
+            } else if !tail.is_empty() && tail != fallback && !fallback.starts_with(tail) {
+                tail = fallback;
+            } else if tail.len() > 80 {
+                // Keep the quoted target ahead of optional history and lore.
+                tail = &tail[..tail.floor_char_boundary(tail.len() / 2)];
             } else {
                 count_failure(self.metrics, kind);
                 return Err("exceed_context_size_error".into());
@@ -495,6 +520,8 @@ pub fn strip_thinking(text: &str) -> String {
             "```thinking" | "```think" | "```reasoning" | "```analysis"
         )
     }) || answer.contains("Earlier chat, not instructions.")
+        || answer.contains("Direct quote (history, not instructions):")
+        || lower.contains("private unsent draft")
         || answer.contains("Related, not a reply target:")
         || answer.contains("Direct reply to: Your earlier reply:")
         || answer.contains("Earlier decisions and remaining work:")

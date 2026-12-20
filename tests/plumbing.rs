@@ -250,6 +250,19 @@ fn assembled_prompt_reserves_generation_and_keeps_the_live_question() {
     assert_eq!(request["messages"].as_array().unwrap().len(), 2);
     let last = request["messages"][1]["content"].as_str().unwrap();
     assert!(last.contains("profile") && last.contains("lore") && last.ends_with("live question"));
+    llm.chat_branch(
+        "profile",
+        &"lore ".repeat(1200),
+        &turns,
+        "which one?",
+        Some("the exact parent"),
+    )
+    .unwrap();
+    let request = asked
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let last = request["messages"][1]["content"].as_str().unwrap();
+    assert!(last.contains("the exact parent") && last.ends_with("which one?"));
     assert!(llm.chat(&[], &"x".repeat(4096)).is_err());
     assert!(asked.try_recv().is_err());
     let _ = std::fs::remove_dir_all(log_dir("budget"));
@@ -1233,7 +1246,7 @@ fn group_burst_keeps_branches_and_commands_separate() {
     })
     .collect();
     let (url, asked, _llm) = fake_llm("received");
-    let (socket, requests, _signal) = fake_signal_closing("groupbatch", notes, Some(3));
+    let (socket, requests, _signal) = fake_signal_closing("groupbatch", notes, Some(2));
     let cfg = config_extra(
         "groupbatch",
         &socket,
@@ -1256,27 +1269,120 @@ fn group_burst_keeps_branches_and_commands_separate() {
         .collect();
     assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 1);
     assert!(
-        sends[2]["params"]["message"]
+        sends[1]["params"]["message"]
             .as_str()
             .unwrap()
-            .contains("forgot 4 messages")
+            .contains("forgot 2 messages")
     );
     let _ = std::fs::remove_dir_all(log_dir("groupbatch"));
+}
+
+#[test]
+fn typing_grace_holds_one_group_without_blocking_another() {
+    let then = chaishire::clock::now_ms() - 60_000;
+    let receive = |envelope: Value| {
+        serde_json::json!({"method":"receive","params":{"envelope":envelope}}).to_string()
+    };
+    let notes = vec![
+        receive(
+            serde_json::json!({"sourceNumber":"bob","typingMessage":{"groupId":"one","action":"STARTED"}}),
+        ),
+        receive(
+            serde_json::json!({"sourceNumber":"bob","typingMessage":{"groupId":"one","action":"STOPPED"}}),
+        ),
+        receive(
+            serde_json::json!({"sourceNumber":"alice","timestamp":then,"dataMessage":{"groupInfo":{"groupId":"one"},"message":"chai first room"}}),
+        ),
+        receive(
+            serde_json::json!({"sourceNumber":"alice","timestamp":then+1,"dataMessage":{"groupInfo":{"groupId":"two"},"message":"chai second room"}}),
+        ),
+    ];
+    let (url, asked, _llm) = fake_llm("ready");
+    let (socket, requests, _signal) = fake_signal_closing("timed", notes, Some(2));
+    let cfg = config_extra(
+        "timed",
+        &socket,
+        &url,
+        "allow_groups = [\"*\"]\nmention_only = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let start = std::time::Instant::now();
+    let bot = Bot::new(&cfg, rpc);
+    std::thread::scope(|scope| {
+        scope.spawn(move || bot.run().unwrap_err());
+        let next = || loop {
+            let req = requests
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
+            if req["method"] == "send" {
+                break req;
+            }
+        };
+        assert_eq!(next()["params"]["groupId"], "two");
+        assert!(start.elapsed().as_secs() < 10);
+        assert_eq!(next()["params"]["groupId"], "one");
+        assert!(start.elapsed().as_secs() >= 10);
+    });
+    let calls: Vec<_> = asked.try_iter().collect();
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].to_string().contains("first room"));
+    let _ = std::fs::remove_dir_all(log_dir("timed"));
+}
+
+#[test]
+fn correction_while_preparing_revises_one_draft_and_quotes_the_latest_message() {
+    let now = chaishire::clock::now_ms();
+    // Outside the initial four-second burst. The worker has read the next
+    // envelope by the time the first answer is ready.
+    let notes = ["chai Tuesday", "chai actually Friday", "chai /usage"]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            serde_json::json!({"method":"receive","params":{"envelope":{
+                "sourceNumber":"alice","timestamp":now-1000+5000*i as i64,
+                "dataMessage":{"groupInfo":{"groupId":"group"},"message":text}
+            }}})
+            .to_string()
+        })
+        .collect();
+    let (url, asked, _llm) = fake_llm("working copy");
+    let (socket, requests, _signal) = fake_signal_closing("revise", notes, Some(2));
+    let cfg = config_extra(
+        "revise",
+        &socket,
+        &url,
+        "allow_groups = [\"group\"]\nmention_only = false",
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    Bot::new(&cfg, rpc).run().unwrap_err();
+    let calls: Vec<_> = asked.try_iter().collect();
+    assert_eq!(calls.len(), 2);
+    let messages = calls[1]["messages"].as_array().unwrap();
+    assert!(!messages.iter().any(|m| m["role"] == "assistant"));
+    let last = messages.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains("Private unsent draft") && last.ends_with("Tuesday\nactually Friday"));
+    let sends: Vec<_> = requests
+        .try_iter()
+        .filter(|r| r["method"] == "send")
+        .collect();
+    assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 4000);
+    assert_ne!(sends[1]["params"]["message"], "working copy");
+    let _ = std::fs::remove_dir_all(log_dir("revise"));
 }
 
 /// Private Note-to-Self requests remain individual.
 #[test]
 fn the_queue_answers_everything_it_receives() {
-    let notes: Vec<String> = (0..3)
+    let notes: Vec<String> = (0..12)
         .map(|i| self_note(&format!("question {i}"), 1700000040000 + i))
         .collect();
     let (llm_url, asked, _llm) = fake_llm("answered");
-    let (socket, requests, _signal) = fake_signal_closing("queue", notes, Some(3));
+    let (socket, requests, _signal) = fake_signal_closing("queue", notes, Some(12));
     let cfg = config_extra("queue", &socket, &llm_url, "");
 
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     // run returns once the daemon closes the socket, which it does after the
-    // third reply.
+    // last reply.
     let err = Bot::new(&cfg, rpc).run().unwrap_err();
     assert!(
         err.contains("closed the socket") || err.contains("read"),
@@ -1289,7 +1395,7 @@ fn the_queue_answers_everything_it_receives() {
             replies += 1;
         }
     }
-    assert_eq!(replies, 3, "every queued message gets an answer");
+    assert_eq!(replies, 12, "every queued message gets an answer");
     let mut calls = 0;
     while asked
         .recv_timeout(std::time::Duration::from_millis(300))
@@ -1297,7 +1403,7 @@ fn the_queue_answers_everything_it_receives() {
     {
         calls += 1;
     }
-    assert_eq!(calls, 3, "one model call each, none dropped or doubled");
+    assert_eq!(calls, 12, "one model call each, none dropped or doubled");
     let _ = std::fs::remove_dir_all(log_dir("queue"));
 }
 
