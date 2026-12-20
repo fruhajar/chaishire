@@ -543,32 +543,14 @@ impl Store {
         let mut removed = 0;
         for day in self.days()? {
             if let Some(key) = &self.key {
+                // Records this key cannot open (an older key's, after a
+                // rotation) are carried through untouched rather than either
+                // destroyed by the rewrite or allowed to stop it: refusing the
+                // whole day once made one old file stop every reply.
                 let path = self.sealed_path(&day);
-                let aad = Self::aad(&day);
-                let opened = crypt::read_records(key, &path, &aad)?;
-                let before = opened.records.len();
-                let kept: Vec<Vec<u8>> = opened
-                    .records
-                    .into_iter()
-                    .filter(|r| !serde_json::from_slice::<Value>(r).is_ok_and(|row| remove(&row)))
-                    .collect();
-                if before > kept.len() {
-                    if opened.unreadable > 0 {
-                        return Err("cannot safely rewrite unreadable day".into());
-                    }
-                    let tmp = self.dir.join(format!("{day}.chai.new"));
-                    let _ = fs::remove_file(&tmp);
-                    for rec in &kept {
-                        crypt::append_record(key, &tmp, &aad, rec)?;
-                    }
-                    if kept.is_empty() {
-                        // An empty sealed file is a file with a header and no
-                        // records, which reads back as a quiet day.
-                        crypt::write_header(&tmp)?;
-                    }
-                    fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    removed += before - kept.len();
-                }
+                removed += crypt::filter_records(key, &path, &Self::aad(&day), |r| {
+                    !serde_json::from_slice::<Value>(r).is_ok_and(|row| remove(&row))
+                })?;
             }
             let path = self.plain_path(&day);
             let Ok(raw) = fs::read_to_string(&path) else {
@@ -867,6 +849,36 @@ mod tests {
         s.recall(&t, |row| rows.push(row)).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["text"], "kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_key_record_never_stops_expiry_and_survives_it() {
+        let dir = tmpdir("oldkey");
+        let k = Arc::new(Key::random().unwrap());
+        let mut s = Store::open(&cfg(&dir), 0, Some(k.clone())).unwrap();
+        let t = Thread::Group("room".into());
+        let now = crate::clock::now_ms();
+        let mut timed = inc(t.clone(), now, "alice", "temporary");
+        timed.expires = Some(now + 60_000);
+        s.append(&timed).unwrap();
+        s.append(&inc(t.clone(), now + 1, "bob", "kept")).unwrap();
+        // A record from before a key rotation, in the same day file. This used
+        // to make expiry fail for the whole store, and every reply with it.
+        let day = local_date(now, 0);
+        let old = Key::random().unwrap();
+        crypt::append_record(&old, &s.sealed_path(&day), &Store::aad(&day), b"{}").unwrap();
+
+        assert!(s.expire(now + 60_001).unwrap().contains(&key(&t)));
+        let mut rows = vec![];
+        s.recall(&t, |row| rows.push(row)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "kept");
+        let opened = crypt::read_records(&k, &s.sealed_path(&day), &Store::aad(&day)).unwrap();
+        assert_eq!(
+            opened.unreadable, 1,
+            "the old record is carried through, not destroyed"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

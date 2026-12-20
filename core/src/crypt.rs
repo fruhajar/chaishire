@@ -215,6 +215,62 @@ pub fn append_record(key: &Key, path: &Path, aad: &str, plain: &[u8]) -> Result<
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Rewrites a sealed file without the records `keep` rejects, and returns how
+/// many went. A record this key cannot open is copied through byte for byte:
+/// it may be under an older key, and a filter that cannot read it has no
+/// business deciding it is gone. Frames are copied rather than re-sealed, since
+/// their nonce and AAD stay valid in the same file. A torn tail is dropped, as
+/// reading does. Nothing is written when nothing is removed.
+pub fn filter_records(
+    key: &Key,
+    path: &Path,
+    aad: &str,
+    mut keep: impl FnMut(&[u8]) -> bool,
+) -> Result<usize, String> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !raw.starts_with(MAGIC) {
+        return Err(format!(
+            "{} is not a sealed file: it predates encryption, so it needs migrating",
+            path.display()
+        ));
+    }
+    let mut out = MAGIC.to_vec();
+    let mut removed = 0;
+    let mut at = MAGIC.len();
+    while at + 4 <= raw.len() {
+        let len = u32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]) as usize;
+        if len == 0 || at + 4 + len > raw.len() {
+            break; // torn tail
+        }
+        let frame = &raw[at..at + 4 + len];
+        match key.open(aad, &frame[4..]) {
+            Ok(plain) if !keep(&plain) => removed += 1,
+            _ => out.extend_from_slice(frame),
+        }
+        at += 4 + len;
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    let tmp = path.with_extension("filter");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(&out)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(removed)
+}
+
 /// Reads every record. A torn tail, which is what a kill during a write leaves,
 /// ends the read quietly; a record that fails to open is counted and skipped.
 pub fn read_records(key: &Key, path: &Path, aad: &str) -> Result<Opened, String> {
@@ -325,6 +381,35 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn filtering_keeps_what_it_cannot_read() {
+        let dir = tmpdir("filter");
+        let path = dir.join("2026-01-01.chai");
+        let (now, old) = (Key::random().unwrap(), Key::random().unwrap());
+        append_record(&now, &path, "day", b"keep me").unwrap();
+        append_record(&now, &path, "day", b"forget me").unwrap();
+        // A record sealed under an older key, which this key cannot open.
+        append_record(&old, &path, "day", b"from before the rotation").unwrap();
+
+        let gone = filter_records(&now, &path, "day", |r| r != b"forget me").unwrap();
+        assert_eq!(gone, 1);
+        let seen = read_records(&now, &path, "day").unwrap();
+        assert_eq!(seen.records, vec![b"keep me".to_vec()]);
+        assert_eq!(seen.unreadable, 1, "the old record is still there");
+        // and still opens under the key it was sealed with
+        let back = read_records(&old, &path, "day").unwrap();
+        assert_eq!(back.records, vec![b"from before the rotation".to_vec()]);
+
+        let before = fs::read(&path).unwrap();
+        assert_eq!(filter_records(&now, &path, "day", |_| true).unwrap(), 0);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "nothing removed, nothing written"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
