@@ -21,6 +21,7 @@ pub mod crypt;
 pub mod history;
 pub mod http;
 pub mod metrics;
+pub mod novelty;
 pub mod persona;
 pub mod rpc;
 pub mod search;

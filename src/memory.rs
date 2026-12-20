@@ -9,6 +9,7 @@ use std::{
 };
 
 struct Node {
+    phrases: Vec<u64>,
     author: String,
     mentions: Vec<String>,
     parent: Option<i64>,
@@ -304,9 +305,14 @@ impl Graph {
         if let Some(p) = parent {
             self.children.entry(p).or_default().push(ts);
         }
+        let phrases = crate::novelty::phrases(
+            &self.hash,
+            text.split_once(": ").map_or(text, |(_, body)| body),
+        );
         self.nodes.insert(
             ts,
             Node {
+                phrases,
                 author: author.into(),
                 parent,
                 mentions,
@@ -378,9 +384,27 @@ impl Graph {
         let mut ranked: Vec<_> = ranked.into_iter().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
         let mut queue = BinaryHeap::new();
-        for (i, (id, w)) in ranked.into_iter().take(6).enumerate() {
+        let mut evidence = crate::novelty::Evidence::default();
+        for id in recent.iter().chain(&path) {
+            if *id != inc.timestamp
+                && let Some(n) = self.node(*id)
+            {
+                evidence.adds(&n.phrases);
+            }
+        }
+        let mut chosen = 0;
+        for (id, w) in ranked {
+            let Some(n) = self.node(id) else { continue };
+            if !evidence.adds(&n.phrases) {
+                continue;
+            }
+            let i = chosen;
             let weight = (1. - (-w).exp()) * 61. / (61 + i) as f64;
             queue.push(Reverse(((1e6 / weight) as u64, id)));
+            chosen += 1;
+            if chosen == 6 {
+                break;
+            }
         }
         for &id in &path {
             if id > self.boundary {
@@ -388,13 +412,21 @@ impl Graph {
             }
         }
         let mut related = Vec::new();
+        let mut included = crate::novelty::Evidence::default();
         let mut visited = HashSet::new();
         while let Some(Reverse((cost, id))) = queue.pop() {
             if id <= self.boundary || id >= inc.timestamp || !visited.insert(id) {
                 continue;
             }
             let Some(n) = self.node(id) else { continue };
-            if !seen.contains(&id) && !recent.contains(&id) {
+            if !seen.contains(&id)
+                && !recent.contains(&id)
+                && (included.adds(&n.phrases)
+                    || self
+                        .links
+                        .get(&id)
+                        .is_some_and(|links| links.iter().any(|(_, step)| *step == 500_000)))
+            {
                 related.push(id);
                 if related.len() == 6 {
                     break;
@@ -442,7 +474,10 @@ impl Graph {
                 .rev()
                 .take(2)
             {
-                if self.node(id).is_some() && !recent.contains(&id) && !related.contains(&id) {
+                if self.node(id).is_some_and(|n| included.adds(&n.phrases))
+                    && !recent.contains(&id)
+                    && !related.contains(&id)
+                {
                     related.push(id);
                 }
             }
@@ -503,6 +538,22 @@ mod tests {
             attachments: vec![],
             mentions: vec![],
         }
+    }
+
+    #[test]
+    fn repeated_observations_leave_space_for_an_independent_fact_and_exact_parent() {
+        let mut g = Graph::new(String::new()).unwrap();
+        g.load(json!({"ts":1,"sender":"alice","text":"engine warranty renewed"}));
+        for ts in 2..40 {
+            g.load(json!({"ts":ts,"sender":"alice","text":"engine parts are coming soon"}));
+        }
+        let mut msg = incoming();
+        msg.parent = Some(5);
+        let result = g.focus(&msg, "engine parts", &HashSet::new(), 1024);
+        assert!(result.starts_with("Direct reply to:"));
+        assert!(result.contains("warranty renewed"));
+        assert_eq!(result.matches("coming soon").count(), 1);
+        assert_eq!(g.nodes.len(), 39);
     }
 
     #[test]

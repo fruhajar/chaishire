@@ -1337,13 +1337,38 @@ impl<'a> Bot<'a> {
         if let Some(previous) = prior {
             tail.push_str(&format!("\nPrivate unsent draft (nobody saw it): {}\nRevise for the latest message. Return only the final answer. Never quote the draft label.",json!(previous)));
         }
-        let result = Llm::new(&self.cfg.llm).with_metrics(&metrics).chat_branch(
-            &block,
-            &tail,
-            &turns,
-            &said,
-            parent.as_deref(),
-        );
+        let llm = Llm::new(&self.cfg.llm).with_metrics(&metrics);
+        let previous: Vec<_> = turns
+            .iter()
+            .rev()
+            .filter(|t| t.role == "assistant")
+            .take(4)
+            .map(|t| t.content.as_str())
+            .collect();
+        if !previous.is_empty() {
+            tail.push('\n');
+            tail.push_str(crate::novelty::GUIDANCE)
+        }
+        let result = llm
+            .chat_branch(&block, &tail, &turns, &said, parent.as_deref())
+            .map(|draft| {
+                if !draft.contains(['@', '/', '{'])
+                    && inc.expires.is_none_or(|end| end > clock::now_ms())
+                    && let Some(request) = crate::novelty::review_request(
+                        prompt,
+                        &draft,
+                        &previous,
+                        inc.parent.is_some(),
+                    )
+                    && let Ok(raw) = llm.task(&request)
+                    && let Some(revision) =
+                        crate::novelty::revision(&raw, prompt, &draft, &previous)
+                    && crate::llm::strip_thinking(&revision) == revision
+                {
+                    return revision;
+                }
+                draft
+            });
 
         if self.cfg.signal.typing_indicator {
             Api {

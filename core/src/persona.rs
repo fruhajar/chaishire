@@ -196,7 +196,7 @@ pub fn rebuild(
     if lines.is_empty() {
         return Err("no messages from them in that window".into());
     }
-    let chunks = chunk_lines(lines, budget.chunk_chars.max(500));
+    let chunks = style_chunks(lines, budget);
     let total = chunks.len();
     let skip = total.saturating_sub(budget.max_chunks.max(1));
     let kept: Vec<&String> = chunks.iter().skip(skip).collect();
@@ -270,7 +270,7 @@ pub fn update(
 
     let mut newer = String::new();
     if !new_lines.is_empty() {
-        let chunks = chunk_lines(new_lines, budget.chunk_chars.max(500));
+        let chunks = style_chunks(new_lines, budget);
         let skip = chunks.len().saturating_sub(budget.max_chunks.max(1));
         let kept: Vec<&String> = chunks.iter().skip(skip).collect();
         for (i, chunk) in kept.iter().enumerate() {
@@ -521,13 +521,42 @@ fn sentences(text: &str) -> Vec<String> {
     out
 }
 
+fn style_chunks(lines: &[String], budget: &Budget) -> Vec<String> {
+    let hash = std::collections::hash_map::RandomState::new();
+    let mut seen = crate::novelty::Evidence::default();
+    let mut samples = Vec::new();
+    for line in lines.iter().rev() {
+        // A clock or relationship label does not make the words new.
+        let body = line
+            .split_once(' ')
+            .filter(|(clock, _)| clock.len() == 5 && clock.as_bytes()[2] == b':')
+            .map_or(line.as_str(), |(_, text)| text);
+        let body = [
+            " [reply to the bot]",
+            " [follow-up to self]",
+            " [reply to another participant]",
+            " [addressed a participant]",
+        ]
+        .into_iter()
+        .find_map(|s| body.strip_suffix(s))
+        .unwrap_or(body);
+        if seen.adds(&crate::novelty::phrases(&hash, body)) {
+            samples.push(line.clone())
+        }
+    }
+    samples.reverse();
+    chunk_lines(&samples, budget.chunk_chars.max(500))
+}
+
 fn notes_prompt(display: &str, index: usize, total: usize, chunk: &str) -> String {
     format!(
         "Below is part {index} of {total} of the messages {display} wrote in a Signal group, \
          between --- markers. In at most four short sentences of plain text, say how this \
          person writes and what they return to: their register, how long their messages run, \
          the subjects they raise, what they ask other people for. Describe the person, not \
-         the conversation. Do not quote them and do not guess at anything the messages do not \
+         the conversation. Distinguish habits across independent situations from one exchange. \
+         Ignore temporary roleplay, mutual imitation, repeated closings and circular dialogue. \
+         Do not quote them and do not guess at anything the messages do not \
          show.\n---\n{chunk}\n---"
     )
 }
@@ -824,8 +853,27 @@ mod tests {
 
     fn lines(n: usize) -> Vec<String> {
         (0..n)
-            .map(|i| format!("12:0{} {}", i % 10, "something said ".repeat(20)))
+            .map(|i| {
+                format!(
+                    "12:0{} {}",
+                    i % 10,
+                    format!("topic{i} mentioned ").repeat(20)
+                )
+            })
             .collect()
+    }
+
+    #[test]
+    fn one_exchange_does_not_overwrite_independent_style_evidence() {
+        let mut samples = vec!["11:59 anyone bringing cards tonight?".to_string()];
+        for i in 0..50 {
+            samples.push(format!(
+                "12:{i:02} waiting here until the bus arrives [reply to the bot]"
+            ));
+        }
+        let excerpt = style_chunks(&samples, &budget()).join("\n");
+        assert_eq!(excerpt.matches("waiting here").count(), 1);
+        assert!(excerpt.contains("bringing cards"));
     }
 
     #[test]

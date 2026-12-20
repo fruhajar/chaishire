@@ -263,6 +263,12 @@ Card lore can match the current message and its direct parent. Profile builds
 use the subject's own corpus, with relationship labels rather than other
 people's quoted text. `persona.in_replies` still controls use of profile notes.
 
+Repeated phrases carry less weight when selecting related messages or samples
+for profile builds and revisions. The original log and direct reply path stay
+intact. For substantial overlap or ongoing quoted exchanges, a private editing
+pass may compare a draft against up to four recent answers. This can add one
+local inference. Failed checks keep the draft; they don't silence the bot.
+
 `/reset` clears the thread's working context and records a boundary. Only an
 explicit reply can recover the older branch. `/summarize` still uses the
 requested log window. `/forget me` also invalidates affected working memory.
