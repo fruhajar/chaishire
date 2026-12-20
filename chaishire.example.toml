@@ -292,6 +292,10 @@ model = ""
 prompt = """Describe visible details and legible text concisely. Mark uncertainty. \
 The caption can indicate which details matter."""
 max_bytes = 4194304           # per photo or clip; clips also need ffmpeg and are capped at 20 MiB
+# Also describe pictures posted in a group nobody asked about, so a later
+# question can refer back to them. Off: each one is a vision call on the same
+# cores, and a description of someone's photo is a record they did not ask for.
+describe_unasked = false
 timeout_secs = 600            # a photo on four cores is slow
 attachments_dir = "$HOME/.local/share/signal-cli/attachments"
 # Delete downloaded attachments after handling, including unreadable ones.

@@ -189,11 +189,16 @@ than a voice imitated.
 ### Pictures and videos
 
 Set `[vision] url` and run the second backend to enable vision. The vision
-model privately describes each picture. The chat character responds to the
-picture and caption in its own voice. The same sealed message stores the
-sender, original caption and separate fallible observations. This works even
-with stay off for allowed, logged groups. The observations are searchable and
-expire with the source. They are never used as the sender's style samples,
+model privately describes each picture the bot is shown. The chat character
+responds to the picture and caption in its own voice. The same sealed message
+stores the sender, original caption and separate fallible observations, which
+are searchable and expire with the source.
+
+Pictures posted in an allowed, logged group that nobody showed the bot keep
+their type ("Sent an image.") but are only described with
+`describe_unasked = true`. Off is the default: every photo in a busy group is a
+vision call on the same cores as chat, and a description of somebody's picture
+is a record they did not ask for. On, a later question can refer back to one. They are never used as the sender's style samples,
 interaction preferences, bridge evidence or Signal quote text.
 
 The same applies to videos, including captionless clips and mixed albums.

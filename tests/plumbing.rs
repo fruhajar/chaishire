@@ -1264,7 +1264,7 @@ fn pictures_survive_restart_as_private_evidence_and_only_captions_go_into_quotes
     let (chat, asked, _m) = fake_llm("[reply PickRef1] I would take that one out at dawn!");
     let (socket, requests, _s) = fake_signal(name, message(then, "by the lake", true));
     let extra = format!(
-        "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\nattachments_dir = \"{}\"",
+        "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\ndescribe_unasked = true\nattachments_dir = \"{}\"",
         log_dir(name).display()
     );
     let mut cfg = config_extra(name, &socket, &chat, &extra);
@@ -1342,7 +1342,7 @@ fn captionless_video_in_a_passive_album_reopens_after_restart_as_a_video() {
         &socket,
         &chat,
         &format!(
-            "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\nattachments_dir = \"{}\"",
+            "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\ndescribe_unasked = true\nattachments_dir = \"{}\"",
             log_dir(name).display()
         ),
     );
@@ -2240,5 +2240,39 @@ fn a_refused_historical_quote_still_delivers_the_answer() {
     let plain = sends.last().unwrap();
     assert!(plain["params"]["quoteTimestamp"].is_null(), "{plain}");
     assert_eq!(plain["params"]["message"], "It is turquoise.");
+    std::fs::remove_dir_all(log_dir(name)).unwrap();
+}
+
+/// A photo nobody showed the bot keeps its type in the log but is not sent to
+/// the vision server unless describe_unasked says so.
+#[test]
+fn an_unasked_group_photo_is_not_described_by_default() {
+    let name = "unasked-photo";
+    let now = chaishire::clock::now_ms();
+    let (vision, viewed, _v) = fake_llm("A red kite.");
+    let (chat, asked, _m) = fake_llm("answered");
+    let post = serde_json::json!({"method":"receive","params":{"envelope":{
+        "sourceUuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","sourceName":"Sam","timestamp":now,
+        "dataMessage":{"message":"","groupInfo":{"groupId":"room"},
+            "attachments":[{"id":"photo","contentType":"image/jpeg"}]}
+    }}})
+    .to_string();
+    let (socket, requests, _s) = fake_signal(name, post);
+    let extra = format!(
+        "allow_groups = [\"room\"]\nmention_only = false\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\nattachments_dir = \"{}\"",
+        log_dir(name).display()
+    );
+    let cfg = config_extra(name, &socket, &chat, &extra);
+    let path = log_dir(name).join("photo");
+    std::fs::write(&path, [0xff, 0xd8, 0xff, 0xe0]).unwrap();
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    Bot::new(&cfg, rpc).run_once().unwrap();
+    assert!(
+        viewed.try_recv().is_err(),
+        "the vision server was not asked"
+    );
+    assert!(asked.try_recv().is_err(), "nor was the chat model");
+    assert!(!requests.try_iter().any(|r| r["method"] == "send"));
+    assert!(!path.exists(), "the attachment is still swept");
     std::fs::remove_dir_all(log_dir(name)).unwrap();
 }

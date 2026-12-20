@@ -65,6 +65,13 @@ pub struct Vision {
     /// has a separate hard ceiling of 20 MiB.
     #[serde(default = "default_vision_max_bytes")]
     pub max_bytes: u64,
+    /// Describe pictures and clips posted in an allowed, logged group even
+    /// when nobody showed them to the bot, so a later question can refer back.
+    /// Off by default: every photo in a busy group becomes a vision call on the
+    /// same four cores, and a description of somebody's picture is a record
+    /// they did not ask for. Off, such a post still keeps its type.
+    #[serde(default)]
+    pub describe_unasked: bool,
     #[serde(default = "default_vision_timeout")]
     pub timeout_secs: u64,
     /// Where signal-cli has already written the file.
@@ -84,6 +91,7 @@ impl Default for Vision {
             model: String::new(),
             prompt: default_vision_prompt(),
             max_bytes: default_vision_max_bytes(),
+            describe_unasked: false,
             timeout_secs: default_vision_timeout(),
             attachments_dir: default_attachments_dir(),
             delete_after: true,

@@ -870,9 +870,14 @@ impl<'a> Bot<'a> {
                 .store
                 .as_ref()
                 .is_some_and(|s| s.encrypted() && s.logs(&inc.thread));
+        // A post nobody showed the bot keeps its type ("Sent an image.") but is
+        // only described with describe_unasked: each one is a vision call on
+        // the same cores, and a description of somebody's picture is a record
+        // they did not ask for.
+        let describe = accepted.is_some() || self.cfg.vision.describe_unasked;
         let images =
             if command.is_none() && (accepted.is_some() || (passive && !inc.from_own_device)) {
-                self.observe_media(inc)
+                self.observe_media(inc, describe)
             } else {
                 Vec::new()
             };
@@ -1337,12 +1342,16 @@ impl<'a> Bot<'a> {
     }
 
     /// Keep a typed event even when vision, decoding or download fails.
-    fn observe_media(&mut self, inc: &Incoming) -> Vec<Visual> {
+    fn observe_media(&mut self, inc: &Incoming, describe: bool) -> Vec<Visual> {
         inc.attachments
             .iter()
             .filter(|a| a.is_visual())
             .map(|file| {
-                let note = self.observe_file(inc, file);
+                let note = if describe {
+                    self.observe_file(inc, file)
+                } else {
+                    None
+                };
                 if file.is_video() {
                     Visual::Clip { video: note }
                 } else {
