@@ -32,36 +32,69 @@ struct Withdrawals {
     forget: usize,
 }
 
-fn withdrawal(inc: &Incoming, trigger: &str) -> Option<bool> {
+/// What the reader needs to tell a command to the bot from text that only looks
+/// like one: a copy of the trigger and the allow-lists `accept` checks.
+struct Addressing {
+    trigger: String,
+    allow_groups: Vec<String>,
+    allow_dm: Vec<String>,
+}
+
+impl Addressing {
+    fn of(s: &crate::config::Signal) -> Self {
+        Self {
+            trigger: s.trigger.clone(),
+            allow_groups: s.allow_groups.clone(),
+            allow_dm: s.allow_dm.clone(),
+        }
+    }
+
+    /// Commands are only ever run where `accept` lets a message through, so a
+    /// command anywhere else is just text.
+    fn acts_in(&self, inc: &Incoming) -> bool {
+        match &inc.thread {
+            Thread::SelfNote => true,
+            Thread::Dm(who) => self.allow_dm.iter().any(|a| a == who || a == &inc.sender),
+            Thread::Group(id) => self.allow_groups.iter().any(|g| g == "*" || g == id),
+        }
+    }
+}
+
+/// Some(true) for a withdrawal that reaches every room, Some(false) for one
+/// scoped to its own, None for anything else.
+fn withdrawal(inc: &Incoming, a: &Addressing) -> Option<bool> {
     if inc.delete.is_some() {
         return Some(false);
     }
     let raw = inc.text.trim_start_matches(['\u{fffc}', ' ']);
-    let stripped = strip_trigger(raw, trigger);
-    match commands::split(stripped.as_deref().unwrap_or(raw))?
-        .0
-        .as_str()
-    {
+    let stripped = strip_trigger(raw, &a.trigger);
+    let (cmd, args) = commands::split(stripped.as_deref().unwrap_or(raw))?;
+    match cmd.as_str() {
         "reset" | "character" => Some(false),
-        "forget" => Some(true),
+        // Only "me" withdraws anything: "undo" starts collection again and a
+        // bare /forget is the help text. And only where the bot would act on
+        // it, or anyone could hold up every room's replies by typing it in a
+        // group the bot ignores.
+        "forget" if args.trim().eq_ignore_ascii_case("me") && a.acts_in(inc) => Some(true),
         _ => None,
     }
 }
 
 impl Withdrawals {
     fn blocks(&self, room: &Thread, rpc: &Rpc, cfg: &crate::config::Signal) -> bool {
+        let addressing = Addressing::of(cfg);
         self.forget > 0
             || self.rooms.contains_key(room)
             || rpc.pending_any(|m| {
                 incoming_from(m, &cfg.account).is_some_and(|inc| {
-                    withdrawal(&inc, &cfg.trigger)
+                    withdrawal(&inc, &addressing)
                         .is_some_and(|global| global || inc.thread == *room)
                 })
             })
     }
 
-    fn update(&mut self, inc: &Incoming, trigger: &str, add: bool) {
-        let Some(global) = withdrawal(inc, trigger) else {
+    fn update(&mut self, inc: &Incoming, addressing: &Addressing, add: bool) {
+        let Some(global) = withdrawal(inc, addressing) else {
             return;
         };
         let count = if global {
@@ -427,7 +460,7 @@ impl<'a> Bot<'a> {
         let key = Arc::clone(&self.volatile);
         let typing = Arc::clone(&self.typing);
         let withdrawals = Arc::clone(&self.withdrawals);
-        let trigger = self.cfg.signal.trigger.clone();
+        let addressing = Addressing::of(&self.cfg.signal);
         let uuid = self.uuid.clone();
         let waiting = Arc::new(AtomicUsize::new(0));
         let worker_waiting = Arc::clone(&waiting);
@@ -503,7 +536,7 @@ impl<'a> Bot<'a> {
                             for inc in &batch {
                                 self.withdrawals.lock().expect("withdrawals").update(
                                     inc,
-                                    &self.cfg.signal.trigger,
+                                    &Addressing::of(&self.cfg.signal),
                                     false,
                                 );
                             }
@@ -587,7 +620,7 @@ impl<'a> Bot<'a> {
                     withdrawals
                         .lock()
                         .expect("withdrawals")
-                        .update(inc, &trigger, true);
+                        .update(inc, &addressing, true);
                 }
                 drop(connection);
                 // A Mutex is not fair: releasing and immediately re-locking
@@ -2856,6 +2889,56 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{backend_excuse, strip_trigger};
+
+    #[test]
+    fn only_a_forget_me_the_bot_would_act_on_withdraws_everywhere() {
+        use super::{Addressing, Incoming, Thread, withdrawal};
+        let a = Addressing {
+            trigger: "chai".into(),
+            allow_groups: vec!["room".into()],
+            allow_dm: vec![],
+        };
+        let msg = |thread: Thread, text: &str| Incoming {
+            thread,
+            parent: None,
+            parent_aci: None,
+            expires: None,
+            delete: None,
+            sender: "UUID-SOMEONE-HERE".into(),
+            sender_aci: None,
+            text: text.into(),
+            timestamp: 1,
+            sender_name: None,
+            from_own_device: false,
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+        };
+        let room = Thread::Group("room".into());
+        assert_eq!(
+            withdrawal(&msg(room.clone(), "chai /forget me"), &a),
+            Some(true)
+        );
+        assert_eq!(
+            withdrawal(&msg(Thread::SelfNote, "/forget me"), &a),
+            Some(true)
+        );
+        assert_eq!(
+            withdrawal(&msg(room.clone(), "chai /forget undo"), &a),
+            None
+        );
+        assert_eq!(
+            withdrawal(&msg(room.clone(), "chai /forget"), &a),
+            None,
+            "help text"
+        );
+        let ignored = Thread::Group("elsewhere".into());
+        assert_eq!(
+            withdrawal(&msg(ignored, "/forget me"), &a),
+            None,
+            "not a room it acts in"
+        );
+        assert_eq!(withdrawal(&msg(room, "chai /reset"), &a), Some(false));
+    }
 
     #[test]
     fn a_delete_that_matches_nothing_changes_nothing() {
