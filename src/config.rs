@@ -320,8 +320,15 @@ fn default_attachments_dir() -> String {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The message names the problem ("unknown field `promt_cache`, expected
+        // one of ...") without quoting the line, which could hold the account
+        // number; the line number comes from the span.
         let mut cfg: Config = toml::from_str(&raw).map_err(|e: toml::de::Error| {
-            format!("{}: invalid TOML at {:?}", path.display(), e.span())
+            let line = e
+                .span()
+                .map(|s| format!(" (line {})", raw[..s.start].matches('\n').count() + 1))
+                .unwrap_or_default();
+            format!("{}{line}: {}", path.display(), e.message())
         })?;
         if cfg.persona.across_groups {
             return Err(
