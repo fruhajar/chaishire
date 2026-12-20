@@ -330,11 +330,6 @@ impl Config {
                 .unwrap_or_default();
             format!("{}{line}: {}", path.display(), e.message())
         })?;
-        if cfg.persona.across_groups {
-            return Err(
-                "persona.across_groups must be false: profiles are scoped to one group".into(),
-            );
-        }
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
         cfg.persona.dir = expand(&cfg.persona.dir);

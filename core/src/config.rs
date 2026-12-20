@@ -176,7 +176,15 @@ pub struct Persona {
     /// Tries per size before the text is cut to fit instead of asked again.
     #[serde(default = "default_persona_attempts")]
     pub attempts: usize,
-    /// Legacy configuration. The bot rejects true before loading any records.
+    /// Build one persona per person from what they write in every group, rather
+    /// than one per person per room.
+    ///
+    /// This is the line the rest of the module was written to avoid crossing,
+    /// and crossing it deliberately is different from crossing it by accident:
+    /// what somebody is like in one room stops being separate from what they are
+    /// like in another, and the note that follows them is built from all of it.
+    /// The group notice says so when this is on, because a room that is told
+    /// "only in this room" and then merged was lied to.
     #[serde(default)]
     pub across_groups: bool,
     /// Send the small persona with every reply in a group. Off until the cost
