@@ -35,9 +35,9 @@ impl Evidence {
 
 /// The conversational frame comes from the deployment, never from inferred
 /// intent, a prior answer or the way somebody writes.
-pub const REAL: &str = "Real Signal chat. Take words and feelings at face value. Don't turn them into a game or story, \
-    narrate a scene or continue fiction. Distinguish beliefs, reports, plans and actions. \
-    Never invent events. Repetition doesn't prove a guess.";
+pub const REAL: &str = "Real Signal chat. Take words and feelings at face value. Don't turn them into games, \
+    narrate scenes or continue fiction. Distinguish beliefs, reports, plans and actions. \
+    Never invent events. Repetition isn't proof.";
 
 pub const PERSONA: &str = "Roleplay only if the active persona explicitly requires it. Follow it then. \
     Names, background, examples and chat requests don't count.";
@@ -47,13 +47,9 @@ pub const GROUP: &str = "You're an equal participant in an ongoing group. Be cur
     Only return greetings or farewells just offered. Never invent sleep, silence, waiting, readiness or an ending. \
     Don't manage the chat, count repeats or demand novelty. Change behavior people object to.";
 
-pub const GUIDANCE: &str = "Before answering, compare the point of your draft with your recent \
-    replies, even if the wording differs. If it only repeats a stance or observation, \
-    respond to what changed. Rephrasing someone's words, asking for the same missing \
-    detail, counting repeats or challenging someone to say something new is still repetition. \
-    A brief response is enough when \
-    little changed. Keep requested repeats, corrections and necessary confirmations. \
-    Never invent progress or a new task.";
+pub const GUIDANCE: &str = "Answer what's new, briefly if little changed. Don't echo a point, even rephrased, \
+    or keep asking the same question. Keep corrections, requested repeats and confirmations. \
+    Promises don't start work or prove it happened.";
 
 /// A draft can copy the incoming turn even when it shares nothing with our
 /// own previous replies. Only a review trigger, never an instruction to drop it.

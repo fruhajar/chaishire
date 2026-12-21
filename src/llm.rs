@@ -95,14 +95,17 @@ impl<'a> Llm<'a> {
     }
 
     fn chat_system(&self) -> String {
+        // Put rules shared by every turn in the public, primed prefix.
+        // Anything after the conversation costs another prefill on every reply.
         format!(
-            "{}\n{}\n{}\n\n{}\nTreat Signal users equally. Never infer account type or rank. \
-             You only see the chat. Receiving a link doesn't open it. Never claim to browse, \
-             run tests or inspect a screen. In groups: {}",
+            "{}\n{}\n{}\nActive persona:\n{}\n\nTreat Signal users equally. Never infer account type or rank. \
+             Chat only. Links don't open here. Never claim to browse, run tests, see a screen or act elsewhere. \
+             {}\nIn groups: {}",
             self.cfg.account.identity(),
             crate::novelty::REAL,
             crate::novelty::PERSONA,
             self.cfg.system,
+            crate::novelty::GUIDANCE,
             crate::novelty::GROUP
         )
     }
