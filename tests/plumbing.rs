@@ -22,11 +22,11 @@ fn fake_llm_opts(
     reply: &'static str,
     see_primes: bool,
 ) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
-    fake_backend(reply, see_primes, false)
+    fake_backend(move |_| reply, see_primes, false)
 }
 
 fn fake_backend(
-    reply: &'static str,
+    answer: impl Fn(&Value) -> &'static str + Send + 'static,
     see_primes: bool,
     fail_warmup: bool,
 ) -> (String, mpsc::Receiver<Value>, thread::JoinHandle<()>) {
@@ -69,6 +69,7 @@ fn fake_backend(
             } else {
                 let req: Value = serde_json::from_slice(&body).unwrap();
                 let failed = fail_warmup && req["max_tokens"] == 1;
+                let reply = answer(&req);
                 if see_primes || req["max_tokens"] != 1 {
                     let _ = tx.send(req);
                 }
@@ -1774,7 +1775,7 @@ fn withdrawal_queued_during_rpc_blocks_quotes_plain_replies_and_summaries() {
 fn failed_cache_cleanup_requires_cold_prefill_and_disabled_cache_never_primes() {
     for disabled in [false, true] {
         let name = if disabled { "disabledslot" } else { "coldslot" };
-        let (url, asked, _m) = fake_backend("answer", true, true);
+        let (url, asked, _m) = fake_backend(|_| "answer", true, true);
         let now = chaishire::clock::now_ms();
         // Establish a real private prefix first. A reset already pending
         // before generation must now prevent even the first model call.
@@ -2425,6 +2426,64 @@ fn every_metric_in_the_source_is_described() {
         "only {seen} metric call sites found; the scan is broken"
     );
     assert!(missing.is_empty(), "undescribed metrics: {missing:?}");
+}
+
+#[test]
+fn a_historical_swipe_keeps_its_target_when_a_copied_passage_is_revised() {
+    let name = "review-quote";
+    let now = chaishire::clock::now_ms();
+    let note = |ts: i64, text: &str| {
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceUuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","sourceName":"Sam","timestamp":ts,
+            "dataMessage":{"message":text,"groupInfo":{"groupId":"room"}}
+        }}})
+        .to_string()
+    };
+    let (url, asked, _m) = fake_backend(
+        |req| {
+            let last = req["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            if last.starts_with("Edit a draft reply") {
+                r#"{"repeat_of":1,"revision":"Do weekends include Friday evening?"}"#
+            } else if last.contains("weekends") {
+                "[reply PickRef1] @Sam, Yes. I would take the early boat to avoid the evening rush."
+            } else {
+                "I would take the early boat to avoid the evening rush."
+            }
+        },
+        false,
+        false,
+    );
+    let (socket, requests, _s) = fake_signal_seq(
+        name,
+        vec![
+            note(now - 60_000, "chai which boat?"),
+            note(now, "chai fares are lower on weekends"),
+        ],
+    );
+    let cfg = config_extra(name, &socket, &url, "allow_groups = [\"room\"]");
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    bot.run_once().unwrap();
+    let prompts: Vec<_> = asked.try_iter().collect();
+    assert_eq!(prompts.len(), 3);
+    let review = prompts[2]["messages"].to_string();
+    assert!(review.contains("passage of your reply 1") && review.contains("which boat?"));
+    assert!(!review.contains("PickRef") && !review.contains("@Sam"));
+    let last = requests
+        .try_iter()
+        .filter(|r| r["method"] == "send")
+        .last()
+        .unwrap();
+    assert_eq!(
+        last["params"]["message"],
+        "@Sam, Do weekends include Friday evening?"
+    );
+    assert_eq!(last["params"]["quoteTimestamp"], now - 60_000);
+    assert_eq!(last["params"]["quoteMessage"], "chai which boat?");
+    let _ = std::fs::remove_dir_all(log_dir(name));
 }
 
 /// The model may answer by quoting an earlier message. If the daemon will not
