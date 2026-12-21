@@ -116,7 +116,18 @@ pub fn prose(text: &str) -> Option<(&str, &str)> {
 
 /// An inline address can still be part of a complete answer followed by an
 /// unrelated sign-off. Only a verbatim prefix can survive that kind of edit.
-pub fn review_span(text: &str) -> Option<(&str, &str)> {
+pub fn review_span<'a>(text: &'a str, previous: &[&str]) -> Option<(&'a str, &'a str)> {
+    // Some models put their last answer in brackets before answering
+    // someone else. Only open that bracket to review when it contains a
+    // verbatim delivery and both parts are ordinary, unaddressed prose.
+    if let Some((copied, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']'))
+        && !rest.trim().is_empty()
+        && previous.iter().any(|old| old.trim() == copied.trim())
+        && matches!(prose(copied.trim()), Some(("", _)))
+        && matches!(prose(rest.trim()), Some(("", _)))
+    {
+        return Some(("", text));
+    }
     prose(text).or_else(|| {
         let (_, tail) = text.rsplit_once('@')?;
         (!text.contains(['/', '!', '[', '{', '`', '\n'])
@@ -433,7 +444,7 @@ mod tests {
     #[test]
     fn a_review_can_trim_pressure_after_a_tag_without_ever_readdressing_it() {
         let draft = "Yes, @Rin, I saw the ferry. Now say something new.";
-        let (prefix, body) = review_span(draft).unwrap();
+        let (prefix, body) = review_span(draft, &[]).unwrap();
         assert_eq!(prefix, "");
         assert!(review_request("Was that you?", body, &["Hello."], true, true).is_some());
         let trim = |s: &str| {
@@ -451,7 +462,19 @@ mod tests {
         );
         assert!(trim("Yes, @Sam, I saw the ferry.").is_none());
         assert!(trim("Yes, I saw the ferry.").is_none());
-        assert!(review_span("@Rin /stay 30").is_none());
+        assert!(review_span("@Rin /stay 30", &[]).is_none());
+    }
+
+    #[test]
+    fn a_bracketed_copy_is_reviewed_only_against_an_actual_delivery() {
+        let line = "I hope the ferry is safe. Have you tried calling her?";
+        let draft = format!("[{line}] Which crossing do you mean?");
+        let (_, body) = review_span(&draft, &[line]).unwrap();
+        assert!(review_request("What's the forecast?", body, &[line], false, true).is_some());
+        assert!(review_span(&draft, &[]).is_none());
+        for rest in ["@Mira, try this.", "/status", "[reply PickRef2] hey"] {
+            assert!(review_span(&format!("[{line}] {rest}"), &[line]).is_none());
+        }
     }
 
     #[test]

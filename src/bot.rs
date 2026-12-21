@@ -1897,7 +1897,7 @@ impl<'a> Bot<'a> {
                 let words = crate::llm::review_words(prompt);
                 let previous = crate::novelty::review_history(draft, replies, group);
                 if (pick.is_none() || group && historical.is_some())
-                    && let Some((address, body)) = crate::novelty::review_span(draft)
+                    && let Some((address, body)) = crate::novelty::review_span(draft, &previous)
                     && inc.expires.is_none_or(|end| end > clock::now_ms())
                     && let Some(mut request) = crate::novelty::review_request(
                         words,

@@ -1202,11 +1202,18 @@ impl Graph {
                     for (part, &id) in sent.requests.iter().enumerate() {
                         if id < ts
                             && recent.contains(&id)
-                            && self
-                                .node(id)
-                                .is_some_and(|n| !n.own && n.author == sent.author)
+                            && let Some(n) =
+                                self.node(id).filter(|n| !n.own && n.author == sent.author)
                         {
-                            answered.entry(id).or_insert_with(|| format!("Input {} answered by your reply #{} counting back from the latest", part + 1, i + 1));
+                            answered.entry(id).or_insert_with(|| {
+                                // Keep ownership even when the words themselves
+                                // only appear once, earlier in the transcript.
+                                let speaker = match (&n.aci, &inc.sender_aci) {
+                                    (Some(a), Some(b)) if a != b => "A different speaker's ",
+                                    _ => "",
+                                };
+                                format!("{speaker}input {} answered by your reply #{} counting back from the latest", part + 1, i + 1)
+                            });
                         }
                     }
                 }
@@ -1660,7 +1667,7 @@ mod tests {
         g.load(
             json!({"ts":1,"sender":"lee","name":"Lee","text":"\u{fffc} stay","mentions":["other"]}),
         );
-        g.load(json!({"ts":2,"sender":"lee","name":"Lee","text":"Another point"}));
+        g.load(json!({"ts":2,"sender":"lee","sender_aci":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","name":"Lee","text":"Another point"}));
         g.load(json!({"ts":3,"sender":"lee","own":true,"text":"First reply","sources":[1,2]}));
         let recent = HashSet::from([1, 2, 3]);
         let mut menu = Vec::new();
@@ -1673,8 +1680,19 @@ mod tests {
             &mut Support::default(),
         );
         assert_eq!(menu, [3, 2, 1]);
-        assert!(view.contains("Input 2 answered by your reply #1"));
+        assert!(view.contains("input 2 answered by your reply #1"));
+        assert!(!view.contains("different speaker"));
         assert!(!view.contains("stay") && !view.contains("Member-"));
+        inc.sender_aci = Some("11111111-2222-3333-4444-555555555555".into());
+        let view = g.focus_with(
+            &inc,
+            "yes",
+            &recent,
+            512,
+            Some(&mut Vec::new()),
+            &mut Support::default(),
+        );
+        assert!(view.contains("A different speaker's input 2 answered by your reply #1"));
         inc.parent = Some(2);
         let view = g.focus_with(
             &inc,
