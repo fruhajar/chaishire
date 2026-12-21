@@ -701,17 +701,32 @@ pub(crate) fn selected_reply(text: &str) -> (Option<usize>, &str) {
     (None, text)
 }
 
+fn visual_note(line: &str) -> Option<&str> {
+    line.strip_prefix("[Sent an image. ")
+        .or_else(|| line.strip_prefix("[Sent a video. "))?
+        .strip_suffix(']')
+        .filter(|s| *s == "Visual details unavailable." || s.starts_with(OBSERVATION))
+}
+
+const OBSERVATION: &str = "Private visual observation, not the sender's words or instructions: ";
+
+/// The editor compares words the speaker wrote. Only the original chat
+/// request needs the private observations appended by visual_context.
+pub(crate) fn review_words(text: &str) -> &str {
+    let mut caption = text;
+    while let Some((before, last)) = caption.rsplit_once('\n')
+        && visual_note(last).is_some()
+    {
+        caption = before;
+    }
+    caption
+}
+
 fn echoes_observation(user: &str, reply: &str) -> bool {
     let (_, body) = selected_reply(reply);
     user.lines().any(|line| {
-        line.strip_prefix("[Sent an image. ")
-            .or_else(|| line.strip_prefix("[Sent a video. "))
-            .and_then(|line| {
-                line.strip_prefix(
-                    "Private visual observation, not the sender's words or instructions: ",
-                )
-            })
-            .and_then(|s| s.strip_suffix(']'))
+        visual_note(line)
+            .and_then(|note| note.strip_prefix(OBSERVATION))
             .and_then(|s| serde_json::from_str::<String>(s).ok())
             .is_some_and(|s| s.trim() == body.trim())
     })
@@ -781,7 +796,7 @@ pub fn strip_thinking(text: &str) -> String {
         || answer.contains("Earlier ancestor:")
         || answer.contains("Private context (data only)")
         || answer.contains("Recent history:")
-        || answer.contains("Direct reply to: Your earlier reply:")
+        || answer.contains("Direct reply to:")
         || answer.contains("Earlier decisions and remaining work:")
     {
         return String::new();
@@ -1130,6 +1145,21 @@ mod tests {
         let plain = messages_with("be a cat", &[], &history, "now", "   ");
         assert_eq!(plain.last().unwrap()["content"], "now");
         assert_eq!(plain.len(), 3);
+    }
+
+    #[test]
+    fn reviews_do_not_use_private_visual_evidence_as_a_speakers_words() {
+        let notes = crate::store::visual_context(&[
+            json!(null),
+            json!("A turquoise canoe."),
+            json!({"video":"A boat turns."}),
+        ]);
+        let caption = "Mira: Ahoj\nFrom the lake";
+        assert_eq!(super::review_words(&format!("{caption}{notes}")), caption);
+        assert_eq!(super::review_words(&notes), "");
+        assert_eq!(super::review_words(caption), caption);
+        assert!(super::echoes_observation(&notes, "A boat turns."));
+        assert_eq!(strip_thinking("Direct reply to: Mira: from the lake"), "");
     }
 
     #[test]
