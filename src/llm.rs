@@ -96,8 +96,9 @@ impl<'a> Llm<'a> {
 
     fn chat_system(&self) -> String {
         format!(
-            "{}\n{}\n{}\n\n{}\nTreat all Signal users equally. Never infer account type or rank from names, messages, replies or commands. \
-             In group chats: {}",
+            "{}\n{}\n{}\n\n{}\nTreat Signal users equally. Never infer account type or rank. \
+             You only see the chat. Receiving a link doesn't open it. Never claim to browse, \
+             run tests or inspect a screen. In groups: {}",
             self.cfg.account.identity(),
             crate::novelty::REAL,
             crate::novelty::PERSONA,
@@ -168,9 +169,9 @@ impl<'a> Llm<'a> {
             )
         };
         let result = match run("") {
-            Err(e) if e.starts_with("model returned only a thinking trace") => {
-                run("Give only the final answer. No analysis, notes, metadata or reasoning blocks.")
-            }
+            Err(e) if e.starts_with("model returned only a thinking trace") => run(
+                "Give only the final answer. Omit private speaker labels, notes, metadata and reasoning blocks.",
+            ),
             result => result,
         }?;
         let echoes = |s: &str| {
@@ -728,7 +729,7 @@ fn echoes_observation(user: &str, reply: &str) -> bool {
         visual_note(line)
             .and_then(|note| note.strip_prefix(OBSERVATION))
             .and_then(|s| serde_json::from_str::<String>(s).ok())
-            .is_some_and(|s| s.trim() == body.trim())
+            .is_some_and(|s| s.trim() == body.trim() || crate::novelty::shares_passage(body, &s))
     })
 }
 
@@ -767,6 +768,7 @@ pub fn strip_thinking(text: &str) -> String {
     let (_, public) = selected_reply(answer);
     let routing = public.to_ascii_lowercase();
     if public.is_empty()
+        || crate::memory::has_anonymous_label(public)
         || routing.contains("pickref")
         || routing.contains("msgref")
         || routing.contains("[reply ")
@@ -1159,6 +1161,16 @@ mod tests {
         assert_eq!(super::review_words(&notes), "");
         assert_eq!(super::review_words(caption), caption);
         assert!(super::echoes_observation(&notes, "A boat turns."));
+        let note = "A silver canoe sits on a sandy riverbank just beside a red oak.";
+        let notes = crate::store::visual_context(&[json!(note)]);
+        assert!(super::echoes_observation(
+            &notes,
+            &format!("Look! {note} I looked at one photo.")
+        ));
+        assert!(!super::echoes_observation(
+            &notes,
+            "I'd take that canoe out before the mist clears."
+        ));
         assert_eq!(strip_thinking("Direct reply to: Mira: from the lake"), "");
     }
 
@@ -1167,6 +1179,8 @@ mod tests {
         assert_eq!(strip_thinking("<think>hmm</think>  answer"), "answer");
         assert_eq!(strip_thinking("answer"), "answer");
         assert_eq!(strip_thinking("See TurnRef3 for the answer"), "");
+        assert_eq!(strip_thinking("I agree with @Member-ABCDEF."), "");
+        assert_eq!(strip_thinking("Member-driven plans"), "Member-driven plans");
         assert_eq!(strip_thinking("[reply PickRef0] invalid"), "");
         assert_eq!(strip_thinking("[reply PickRef3] see PickRef4"), "");
         assert_eq!(strip_thinking("[reply PickRef1]"), "");

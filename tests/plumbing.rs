@@ -926,14 +926,13 @@ fn star_allows_any_group_it_is_added_to() {
     let req = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("a mention in any group should reach the model with allow_groups = [*]");
-    // The speaker is named even when Signal sent no profile name, which falls
-    // back to the tail of the id: ugly, and still better than a room full of
-    // unattributed voices.
+    // Missing profile names use room-local labels, never a phone suffix.
     let said = req["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(said.ends_with(": ping"), "{said}");
+    assert!(said.contains("Member-") && !said.contains("8777"));
     let mut sent = None;
     while let Ok(r) = requests.recv_timeout(std::time::Duration::from_secs(5)) {
         if r["method"] == "send" {
@@ -1133,6 +1132,8 @@ fn stay_preserves_an_inline_self_reference_and_someone_elses_command() {
                 vec![other, me],
             ),
             event(now - 1000, "\u{fffc} stay", vec![other]),
+            event(now - 800, "\u{fffc} persona 0", vec![other]),
+            event(now - 500, "\u{fffc} Persona off? Why?", vec![other]),
             event(now, "Sunday works.", vec![]),
         ],
     );
@@ -1145,7 +1146,7 @@ fn stay_preserves_an_inline_self_reference_and_someone_elses_command() {
     cfg.names.insert(other.into(), "Alex".into());
     let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
     let mut bot = Bot::new(&cfg, rpc);
-    for _ in 0..4 {
+    for _ in 0..6 {
         bot.run_once().unwrap();
     }
     let prompts: Vec<_> = asked
@@ -1160,15 +1161,17 @@ fn stay_preserves_an_inline_self_reference_and_someone_elses_command() {
     let (edits, prompts): (Vec<_>, Vec<_>) = prompts
         .into_iter()
         .partition(|s| s.starts_with("Edit a draft reply"));
-    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts.len(), 5);
     assert!(edits.iter().any(|e| e.contains("command for them")));
     assert!(prompts[0].ends_with("Mira: @Alex I heard @Jerry booked the ferry."));
     assert!(prompts[0].contains("@Jerry means YOU") && prompts[0].contains("addresses @Alex"));
     assert!(
         prompts[1].contains("command for them")
-            && prompts[1].ends_with("Mira sent a command to @Alex: \"@Alex stay\"")
+            && prompts[1].ends_with("Mira sent a command to @Alex: \"stay\"")
     );
-    assert!(prompts[2].ends_with("Mira: Sunday works."));
+    assert!(prompts[2].ends_with("Mira sent a command to @Alex: \"persona 0\""));
+    assert!(prompts[3].ends_with("Mira: @Alex Persona off? Why?"));
+    assert!(prompts[4].ends_with("Mira: Sunday works."));
     assert!(
         prompts
             .iter()
@@ -1179,7 +1182,7 @@ fn stay_preserves_an_inline_self_reference_and_someone_elses_command() {
             .try_iter()
             .filter(|r| r["method"] == "send")
             .count(),
-        4
+        6
     );
     std::fs::remove_dir_all(log_dir(name)).unwrap();
 }
@@ -1387,6 +1390,86 @@ fn a_caption_less_voice_note_is_declined_not_sent() {
         "an empty prompt must never reach the model"
     );
     let _ = std::fs::remove_dir_all(log_dir("voice"));
+}
+
+#[test]
+fn bare_tag_swipe_uses_only_available_photo_evidence() {
+    let me = "11111111-2222-3333-4444-555555555555";
+    let sender = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let now = chaishire::clock::now_ms();
+    for (name, describe, retained) in [
+        ("bare-photo", true, true),
+        ("bare-unseen", false, true),
+        ("bare-missing", false, false),
+    ] {
+        let event = |ts, mut data: Value| {
+            data["groupInfo"] = serde_json::json!({"groupId":"room"});
+            serde_json::json!({"method":"receive","params":{"envelope":{
+                "sourceUuid":sender,"sourceName":"Mira","timestamp":ts,"dataMessage":data
+            }}})
+            .to_string()
+        };
+        let mut events = Vec::new();
+        if retained {
+            events.push(event(
+                now - 1,
+                serde_json::json!({"attachments":[
+                    {"id":"photo","contentType":"image/jpeg","size":4}
+                ]}),
+            ));
+        }
+        events.push(event(
+            now,
+            serde_json::json!({
+                "message":"\u{fffc}","mentions":[{"uuid":me,"start":0,"length":1}],
+                "quote":{"id":now-1,"authorUuid":sender,"text":"stale embedded description"}
+            }),
+        ));
+        let (vision, viewed, _v) = fake_llm("A turquoise canoe beside the reeds.");
+        let response = if describe {
+            "I'd paddle out there."
+        } else {
+            "Can you resend it?"
+        };
+        let (chat, asked, _m) = fake_llm(response);
+        let (socket, requests, _s) = fake_signal_seq(name, events);
+        let cfg = config_extra(
+            name,
+            &socket,
+            &chat,
+            &format!(
+                "allow_groups = [\"room\"]\nmention_only = true\n[vision]\nurl = \"{vision}\"\nmodel = \"fixture\"\ndescribe_unasked = {describe}\nattachments_dir = \"{}\"",
+                log_dir(name).display()
+            ),
+        );
+        let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+        let mut bot = Bot::new(&cfg, rpc);
+        if retained {
+            std::fs::write(log_dir(name).join("photo"), [0xff, 0xd8, 0xff, 0xe0]).unwrap();
+            bot.run_once().unwrap();
+            assert!(asked.try_recv().is_err());
+        }
+        bot.run_once().unwrap();
+        let prompt = asked.try_recv().unwrap()["messages"].to_string();
+        assert!(
+            prompt.contains("Mira:") && prompt.contains("quoted their own earlier post"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("stale embedded description"));
+        assert_eq!(prompt.contains("Direct reply to: Mira:"), retained);
+        assert_eq!(
+            prompt.contains("Visual details unavailable"),
+            retained && !describe
+        );
+        assert_eq!(prompt.contains("quoted original is unavailable"), !retained);
+        assert_eq!(prompt.contains("turquoise canoe"), describe);
+        assert_eq!(viewed.try_iter().count(), usize::from(describe));
+        let sent = requests.try_iter().find(|r| r["method"] == "send").unwrap();
+        assert_eq!(sent["params"]["message"], response);
+        assert_eq!(sent["params"]["quoteTimestamp"], now);
+        assert!(!sent.to_string().contains("turquoise canoe"));
+        std::fs::remove_dir_all(log_dir(name)).unwrap();
+    }
 }
 
 #[test]

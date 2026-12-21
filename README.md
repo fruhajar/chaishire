@@ -93,9 +93,9 @@ than generated, because asking a 0.8B what it is produced a confident claim that
 Google built it. `/news` prints titles and links without passing them through the
 model, because a model this small asked to digest news invents sources. And
 `/fact-check` must answer `SUPPORTED`, `CONTRADICTED` or `UNCLEAR` as its first
-word: a leading token is far harder for a small model to hedge than a sentence
-is, and it says plainly enough that the answer came from search results rather
-than from the model's own knowledge.
+word. If the model gives no usable verdict, the command reports `UNCLEAR`
+and says why. `/check` is a chat alias for `/fact-check`; `--check` on the
+command line validates the configuration.
 
 ### Staying
 
@@ -130,8 +130,8 @@ number. A card can also be sent **over Signal**: attach it to a
 `/character` message from Note to Self, or from an id in `character.owners`,
 never from a group. The reply says what it will cost by `/tokenize` before the
 restart that puts it on. The card's description, personality and scenario become
-the system prompt, its `<START>` blocks become the demonstration turns, and its
-name is what `/introduce` says.
+the system prompt and its `<START>` blocks become the demonstration turns.
+`/introduce` uses the Signal account name; `/character` shows the card.
 
 **One personality for the whole run.** There is no switching and no per-chat
 choice, which is the point: the system turn is assembled once at startup and
@@ -497,15 +497,10 @@ first person, because Signal sends a mention as a placeholder character plus a
 list of ids, and deleting the placeholder left a message that addressed nobody in
 a room where several people were talking in character.
 
-Names come from Signal's own profile name, remembered per sender as messages
-arrive, with `[names]` overriding and the tail of the identifier as the last
-resort. The label is the last turn in the prompt, so it costs nothing in cached
-prefix.
-
-Transcripts are rendered with names, not identifiers: `[names]` in the config
-wins, then whatever display name Signal attached to the sender, then the last
-four characters of the identifier. That order matters because with phone number
-privacy the identifier is a bare UUID.
+`[names]` overrides Signal's supplied display names. An unnamed participant
+gets a temporary label scoped to this room, never digits from their number or
+UUID. Summaries number unnamed speakers within the transcript. The live speaker
+goes last in the prompt, after the cached prefix.
 
 ### Search
 

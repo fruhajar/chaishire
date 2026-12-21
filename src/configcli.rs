@@ -283,6 +283,25 @@ reply = \"mrrp\"
     }
 
     #[test]
+    fn misplaced_examples_are_rejected_even_at_the_top_level() {
+        let path = scratch("examples");
+        let valid = fs::read_to_string(&path).unwrap();
+        for invalid in [
+            format!("examples = []\n{valid}"),
+            valid.replacen("[signal]", "[signal]\nexamples = []", 1),
+            valid.replacen("[[llm.examples]]", "[[llm.examples]]\nmax_tokens = 20", 1),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(
+                crate::config::Config::load(&path)
+                    .unwrap_err()
+                    .contains("unknown field")
+            );
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_change_the_bot_would_refuse_is_never_written() {
         let path = scratch("refuse");
         let before = fs::read_to_string(&path).unwrap();

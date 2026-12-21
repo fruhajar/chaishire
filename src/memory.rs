@@ -45,6 +45,32 @@ impl Support {
 
 type Scores = BTreeMap<i64, f64>;
 
+const MEMBER_PREFIX: &str = "Member-";
+const MEMBER_LETTERS: usize = 6;
+
+/// Display-only, process-local and different in each group. Never a lookup
+/// key: quotes, permissions and erasure always use the authenticated IDs.
+pub(crate) fn anonymous(room: &crate::signal::Thread, id: &str) -> String {
+    static SALT: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    let mut value = SALT.hash_one((room, id));
+    let mut label = String::from(MEMBER_PREFIX);
+    for _ in 0..MEMBER_LETTERS {
+        label.push((b'A' + (value % 26) as u8) as char);
+        value /= 26;
+    }
+    label
+}
+
+/// A private speaker reference is not a public name or a valid Signal tag.
+pub(crate) fn has_anonymous_label(text: &str) -> bool {
+    text.match_indices(MEMBER_PREFIX).any(|(i, prefix)| {
+        let rest = &text[i + prefix.len()..];
+        rest.get(..MEMBER_LETTERS)
+            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_uppercase()))
+            && !rest[MEMBER_LETTERS..].starts_with(char::is_alphanumeric)
+    })
+}
+
 fn ordered(scores: Scores) -> Vec<i64> {
     let mut items: Vec<_> = scores.into_iter().collect();
     items.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
@@ -204,13 +230,32 @@ impl Graph {
 
     /// Only the focus window can import a third-party label: it tracks
     /// that source for erasure. Quotes and compacted records stay independent.
-    fn rendered(&self, id: i64, node: &Node, mut support: Option<&mut Support>) -> Option<String> {
+    fn rendered(&self, id: i64, node: &Node, support: Option<&mut Support>) -> Option<String> {
+        self.render_line(id, node, support).map(|(line, _)| line)
+    }
+
+    fn render_line(
+        &self,
+        id: i64,
+        node: &Node,
+        mut support: Option<&mut Support>,
+    ) -> Option<(String, usize)> {
         let bytes = self.key.open(&id.to_string(), &node.body).ok()?;
-        let line = String::from_utf8(bytes).ok()?;
-        if node.mentions.is_empty() {
-            return Some(line);
+        let mut line = String::from_utf8(bytes).ok()?;
+        let mut start = node.text_start;
+        if !node.own
+            && let Some(room) = &self.scope
+            && line.starts_with("Participant: ")
+            && node.text_start == "Participant: ".len()
+        {
+            let label = anonymous(room, node.aci.as_ref().unwrap_or(&node.author));
+            start = label.len() + 2;
+            line.replace_range(.."Participant".len(), &label);
         }
-        let (label, text) = line.split_at_checked(node.text_start)?;
+        if node.mentions.is_empty() {
+            return Some((line, start));
+        }
+        let (label, text) = line.split_at_checked(start)?;
         let (original, observation) = text.split_at_checked(node.caption.unwrap_or(text.len()))?;
         let names = node
             .mentions
@@ -224,13 +269,17 @@ impl Graph {
                     support
                         .as_deref_mut()
                         .and_then(|s| self.name_at(tag, id, s))
+                        .or_else(|| self.scope.as_ref().map(|room| anonymous(room, tag)))
                         .unwrap_or_else(|| "another member".to_string())
                 })
             })
             .collect::<Vec<_>>();
-        Some(format!(
-            "{label}{}{observation}",
-            crate::signal::render_mentions(original, &names)
+        Some((
+            format!(
+                "{label}{}{observation}",
+                crate::signal::render_mentions(original, &names)
+            ),
+            start,
         ))
     }
 
@@ -517,7 +566,10 @@ impl Graph {
         } else if own {
             "Your earlier reply"
         } else {
-            row["name"].as_str().unwrap_or("Participant")
+            row["name"]
+                .as_str()
+                .and_then(commands::profile_label)
+                .unwrap_or("Participant")
         };
         let images = row["images"].as_array().filter(|v| !v.is_empty());
         let observed = images.map(|v| format!("{text}{}", crate::store::visual_context(v)));
@@ -666,8 +718,7 @@ impl Graph {
         {
             return None;
         }
-        let line = self.rendered(id, node, None)?;
-        Some((line, node.text_start))
+        self.render_line(id, node, None)
     }
 
     pub fn deadline(&self) -> i64 {
@@ -1088,6 +1139,25 @@ impl Graph {
             }
         }
         let mut out = String::new();
+        // Only authored wording on the authenticated reply path can
+        // indicate an echo. Never compare the templated visual notes.
+        let echo = if !path.is_empty() && matches!(inc.thread, crate::signal::Thread::Group(_)) {
+            let words = crate::novelty::phrases(&self.hash, &inc.text);
+            path.iter().rev().copied().find(|id| {
+                let n = &self.nodes[id];
+                if n.caption.is_some() {
+                    return false;
+                }
+                let common = n
+                    .phrases
+                    .iter()
+                    .filter(|w| words.binary_search(w).is_ok())
+                    .count();
+                common >= 2 || common > 0 && common * 3 >= words.len() * 2
+            })
+        } else {
+            None
+        };
         let notes = self.notes();
         let reserve = if notes.is_empty() || path.iter().any(|id| *id <= self.boundary) {
             0
@@ -1095,7 +1165,7 @@ impl Graph {
             (notes.len() + 48).min(budget / 3)
         };
         let mut cached = Vec::new();
-        let mut own_recent = Vec::new();
+        let mut answered = HashMap::new();
         self.support(recent.iter().copied(), support);
         if picks.is_some() {
             cached.extend(recent.iter().copied().filter(|&id| {
@@ -1106,15 +1176,40 @@ impl Graph {
                     && !related.contains(&id)
             }));
             cached.sort_unstable_by_key(|&id| Reverse(id));
-            // These deliveries already appear in the warm transcript. A
-            // second copy right before the speaker encourages verbatim
-            // repetition. Keep them selectable by recency, counting even
-            // exact parents, which always get their full text above.
+            // These exchanges already appear in the warm transcript. A
+            // second copy right before the speaker encourages answering
+            // a settled question again. Keep each original selectable.
             if matches!(inc.thread, crate::signal::Thread::Group(_)) {
-                own_recent.extend(recent.iter().copied().filter(|&id| {
-                    id > self.boundary && id < inc.timestamp && self.node(id).is_some_and(|n| n.own)
-                }));
+                let mut own_recent: Vec<_> = recent
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        id > self.boundary
+                            && id < inc.timestamp
+                            && self.node(id).is_some_and(|n| n.own)
+                    })
+                    .collect();
                 own_recent.sort_unstable_by_key(|&id| Reverse(id));
+                for (i, ts) in own_recent.into_iter().enumerate() {
+                    let sent = &self.nodes[&ts];
+                    answered.insert(
+                        ts,
+                        format!("Your reply #{} counting back from the latest", i + 1),
+                    );
+                    // Use actual request IDs, never adjacency. Re-rendering an
+                    // old tag without the live profile can give the same person
+                    // two different labels right next to each other.
+                    for (part, &id) in sent.requests.iter().enumerate() {
+                        if id < ts
+                            && recent.contains(&id)
+                            && self
+                                .node(id)
+                                .is_some_and(|n| !n.own && n.author == sent.author)
+                        {
+                            answered.entry(id).or_insert_with(|| format!("Input {} answered by your reply #{} counting back from the latest", part + 1, i + 1));
+                        }
+                    }
+                }
             }
         }
         // The last few turns of a reciprocal exchange can exhaust the whole
@@ -1139,10 +1234,9 @@ impl Graph {
         for (i, id) in order.chain(&related).chain(&cached).enumerate() {
             let n = &self.nodes[id];
             let body = if i >= path.len() + related.len()
-                && n.own
-                && let Some(back) = own_recent.iter().position(|t| t == id)
+                && let Some(label) = answered.remove(id)
             {
-                format!("Your reply #{} counting back from the latest", back + 1)
+                label
             } else if let Some(text) = self.rendered(*id, n, Some(support)) {
                 text
             } else {
@@ -1196,6 +1290,17 @@ impl Graph {
             out.push_str(
                 &note[..note.floor_char_boundary(budget.saturating_sub(out.len()).min(note.len()))],
             );
+        }
+        if let Some(id) = echo {
+            let cue = if self.nodes[&id].own {
+                "\nSome words appeared in your earlier reply. Check for disagreement. An echo doesn't confirm your speculation."
+            } else {
+                "\nSome wording recurs on this branch. Answer the point without keeping score, setting conditions or trying to end the exchange."
+            };
+            if out.len() + cue.len() <= budget {
+                self.support([id], support);
+                out.push_str(cue);
+            }
         }
         out
     }
@@ -1545,6 +1650,59 @@ mod tests {
         let (quoted, start) = g.parent_line(&inc).unwrap();
         assert_eq!(&quoted[start..], "quoted reply");
         assert!(quoted.starts_with("Your earlier reply:"));
+    }
+
+    #[test]
+    fn answered_inputs_are_selectable_without_reasking_them_or_relabelling_their_tags() {
+        let mut g = Graph::new(String::new()).unwrap();
+        let mut inc = incoming();
+        g.bind_scope(&inc);
+        g.load(
+            json!({"ts":1,"sender":"lee","name":"Lee","text":"\u{fffc} stay","mentions":["other"]}),
+        );
+        g.load(json!({"ts":2,"sender":"lee","name":"Lee","text":"Another point"}));
+        g.load(json!({"ts":3,"sender":"lee","own":true,"text":"First reply","sources":[1,2]}));
+        let recent = HashSet::from([1, 2, 3]);
+        let mut menu = Vec::new();
+        let view = g.focus_with(
+            &inc,
+            "yes",
+            &recent,
+            512,
+            Some(&mut menu),
+            &mut Support::default(),
+        );
+        assert_eq!(menu, [3, 2, 1]);
+        assert!(view.contains("Input 2 answered by your reply #1"));
+        assert!(!view.contains("stay") && !view.contains("Member-"));
+        inc.parent = Some(2);
+        let view = g.focus_with(
+            &inc,
+            "yes",
+            &recent,
+            512,
+            Some(&mut Vec::new()),
+            &mut Support::default(),
+        );
+        assert!(view.starts_with("PickRef1 Direct reply to: Lee: Another point"));
+    }
+
+    #[test]
+    fn echoed_speculation_needs_a_matching_quoted_source() {
+        let mut graph = Graph::new(String::new()).unwrap();
+        let me = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        graph.set_account("+1234", me);
+        graph.load(
+            json!({"ts":2, "sender":"lee", "own":true, "text":"I think the boat left early."}),
+        );
+        let mut inc = incoming();
+        inc.text = "You think the boat left early? Why?".into();
+        inc.parent = Some(2);
+        inc.parent_aci = Some(me.into());
+        let view = |i: &Incoming| graph.focus(i, &i.text, &HashSet::new(), 1024);
+        assert!(view(&inc).contains("doesn't confirm your speculation"));
+        inc.parent_aci = Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into());
+        assert!(!view(&inc).contains("doesn't confirm your speculation"));
     }
 
     #[test]
