@@ -26,10 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The room a persona is filed under when identities are tracked across rooms.
-/// A real Signal group id is base64 and is never this, and `allow_groups` already
-/// uses the same character for "any group", so it reads the same way in both
-/// places.
+/// Legacy shared-profile key. Only deletion reaches these records.
 pub const EVERY_ROOM: &str = "*";
 
 /// Token budgets, largest first. The small one is the only one that is ever sent
@@ -189,7 +186,8 @@ pub fn rebuild(
     budget: &Budget,
     previous: Option<&Persona>,
 ) -> Result<Persona, String> {
-    if previous.is_some_and(|p| p.subject != subject.id || p.group != group) {
+    if group == EVERY_ROOM || previous.is_some_and(|p| p.subject != subject.id || p.group != group)
+    {
         return Err("profile scope mismatch".into());
     }
     let corrections = previous.map(|p| p.corrections.clone()).unwrap_or_default();
@@ -257,6 +255,9 @@ pub fn update(
     correction: Option<&str>,
     budget: &Budget,
 ) -> Result<Persona, String> {
+    if previous.group == EVERY_ROOM {
+        return Err("profile scope mismatch".into());
+    }
     let mut corrections = previous.corrections.clone();
     if let Some(note) = correction.map(str::trim).filter(|n| !n.is_empty()) {
         corrections.retain(|c| c != note);
@@ -554,7 +555,7 @@ fn notes_prompt(display: &str, index: usize, total: usize, chunk: &str) -> Strin
          Signal participant writes and what they return to: their register, message length, \
          recurring subjects and requests. Treat all Signal participants equally. Never infer \
          account types or rank. Distinguish habits across independent situations from one exchange. \
-         Ignore temporary roleplay, mutual imitation, repeated closings and circular dialogue. \
+         Take their words at face value. Ignore mutual imitation, repeated closings and circular dialogue. \
          Do not quote them and do not guess at anything the messages do not \
          show.\n---\n{chunk}\n---"
     )
@@ -675,12 +676,18 @@ impl Vault {
     }
 
     pub fn load(&self, group: &str, subject: &str) -> Result<Option<Persona>, String> {
+        if group == EVERY_ROOM {
+            return Ok(None);
+        }
         self.read(&self.path(group, subject))
     }
 
     /// The card as it is stored, for an export that is a deliberate act rather
     /// than a file lying around in the clear.
     pub fn card_json(&self, group: &str, subject: &str) -> Result<Option<Value>, String> {
+        if group == EVERY_ROOM {
+            return Ok(None);
+        }
         let (gd, sd) = (digest(group), digest(subject));
         let path = self.card_path(group, subject);
         let Some(raw) = crypt::read_sealed(&self.key, &path, &Self::aad("card", &gd, &sd))? else {
@@ -691,9 +698,7 @@ impl Vault {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Everything about one person, in every group. Keyed by what is inside the
-    /// files rather than by the digest, so one call answers /forget me however
-    /// many rooms they share with the bot.
+    /// Delete one profile and its derived card.
     pub fn invalidate(&self, group: &str, subject: &str) -> Result<(), String> {
         for path in [self.path(group, subject), self.card_path(group, subject)] {
             if let Err(e) = fs::remove_file(path)
@@ -705,6 +710,7 @@ impl Vault {
         Ok(())
     }
 
+    /// Erasure includes pre-upgrade shared profiles.
     pub fn forget(&self, subject: &str) -> Result<usize, String> {
         let mut gone = 0;
         for path in self.files()? {
@@ -726,12 +732,21 @@ impl Vault {
         Ok(gone)
     }
 
+    /// Exclude shared records by filename before opening their contents.
+    fn local_profiles(&self) -> Result<impl Iterator<Item = PathBuf>, String> {
+        let legacy = digest(EVERY_ROOM);
+        Ok(self
+            .files()?
+            .into_iter()
+            .filter(move |path| digests_of(path).is_some_and(|(group, _)| group != legacy)))
+    }
+
     /// The stalest persona past `max_age_ms`, for the idle pass to revise. One
     /// at a time on purpose: a revision is model calls, and the worker that runs
     /// them is the one that answers messages.
     pub fn due(&self, now_ms: i64, max_age_ms: i64) -> Result<Option<Persona>, String> {
         let mut oldest: Option<Persona> = None;
-        for path in self.files()? {
+        for path in self.local_profiles()? {
             let Some(p) = self.read(&path).ok().flatten() else {
                 continue;
             };
@@ -751,7 +766,7 @@ impl Vault {
     /// Every persona, for an export or a count that needs their contents.
     pub fn all(&self) -> Result<Vec<Persona>, String> {
         let mut out = Vec::new();
-        for path in self.files()? {
+        for path in self.local_profiles()? {
             if let Some(p) = self.read(&path)? {
                 out.push(p);
             }
@@ -760,7 +775,7 @@ impl Vault {
     }
 
     pub fn count(&self) -> usize {
-        self.files().map(|f| f.len()).unwrap_or(0)
+        self.local_profiles().map(Iterator::count).unwrap_or(0)
     }
 
     fn read(&self, path: &Path) -> Result<Option<Persona>, String> {
@@ -1246,8 +1261,15 @@ mod tests {
         v.save(&here).unwrap();
         assert!(v.due(now, 7 * 86_400_000).unwrap().is_none());
         let mut old = p.clone();
-        old.group = "GROUP-THREE".into();
         old.updated_ms = now - 30 * 86_400_000;
+        // A pre-upgrade shared profile must never enter an idle model request.
+        old.group = EVERY_ROOM.into();
+        v.save(&old).unwrap();
+        assert!(v.load(EVERY_ROOM, &old.subject).unwrap().is_none());
+        assert!(v.card_json(EVERY_ROOM, &old.subject).unwrap().is_none());
+        assert_eq!(v.all().unwrap().len(), 3);
+        assert!(v.due(now, 7 * 86_400_000).unwrap().is_none());
+        old.group = "GROUP-THREE".into();
         v.save(&old).unwrap();
         assert_eq!(
             v.due(now, 7 * 86_400_000).unwrap().map(|d| d.group),
@@ -1255,7 +1277,7 @@ mod tests {
         );
 
         // /forget me reaches every group, and nobody else's
-        assert_eq!(v.forget("UUID-ONE-HERE").unwrap(), 3);
+        assert_eq!(v.forget("UUID-ONE-HERE").unwrap(), 4);
         assert_eq!(v.count(), 1);
         assert!(v.load("GROUP-ONE", "UUID-ONE-HERE").unwrap().is_none());
         assert!(!card_file.exists(), "the card goes with the persona");

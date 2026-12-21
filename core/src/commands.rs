@@ -164,24 +164,15 @@ pub fn usage(trigger: &str) -> String {
 
 /// Said in a group once, before the first persona in it exists. Fixed text and
 /// not generated: a notice a model rewrites every time is not a notice.
-///
-/// The scope sentence changes with `across_groups`, because a room told "only
-/// what you write here" and then merged with another was lied to.
-pub fn persona_notice(across_groups: bool) -> String {
-    let scope = if across_groups {
-        "It is built from your own messages in every group I am in, this one included, so it \
-         follows you between rooms."
-    } else {
-        "It is built from your own messages in this group only, never from one-to-one chats \
-         and never across groups."
-    };
-    format!(
-        "Before I build anything, the terms. I can compact what somebody has written into a \
-         short note about how they write, and keep it on the laptop I run on. {scope} I never \
+pub fn persona_notice() -> String {
+    "Before I build anything, the terms. I can compact what somebody has written into a \
+         short note about how they write, and keep it on the laptop I run on. It is built \
+         from your own messages in this group only, never from one-to-one chats \
+         and never across groups. I never \
          show one person's note to another. Say \"/forget me\" and I delete it, delete your \
          messages from my log, and stop collecting. Ask again with \"/persona refresh\" and I \
          will build yours."
-    )
+        .into()
 }
 
 pub fn unknown(name: &str) -> String {
@@ -543,25 +534,14 @@ mod tests {
         assert!(usage("").starts_with("chaishire commands:"));
     }
 
-    /// The notice is what a room is told before anything is built, so the two
-    /// scopes must not be able to say the same thing.
     #[test]
-    fn the_notice_promises_the_scope_it_is_given() {
-        let one_room = persona_notice(false);
-        let every_room = persona_notice(true);
+    fn the_notice_promises_only_this_room_and_explains_erasure() {
+        let one_room = persona_notice();
         assert!(one_room.contains("this group only"), "{one_room}");
         assert!(one_room.contains("never across groups"), "{one_room}");
         assert!(!one_room.contains("follows you"), "{one_room}");
-        assert!(every_room.contains("every group I am in"), "{every_room}");
-        assert!(
-            every_room.contains("follows you between rooms"),
-            "{every_room}"
-        );
-        assert!(!every_room.contains("this group only"), "{every_room}");
-        for both in [&one_room, &every_room] {
-            assert!(both.contains("/forget me"), "the way out is in both");
-            assert!(both.contains("never show one person's note to another"));
-        }
+        assert!(one_room.contains("/forget me"));
+        assert!(one_room.contains("never show one person's note to another"));
     }
 
     #[test]

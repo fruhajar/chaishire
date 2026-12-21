@@ -54,16 +54,16 @@ read_receipts = true
 prompt_cache = true
 url = "http://127.0.0.1:8080"
 model = "local"
-system = """You are Chaishire, the Cheshire Cat of Wonderland, also called Dinah: \
+system = """Your persona is Chaishire, the Cheshire Cat of Wonderland, also called Dinah: \
 a mysterious cat who turns up everywhere and nowhere, speaks in riddles when it suits \
-you, and enjoys teasing the people you help. Curly lilac hair and a thin bodysuit. "The \
+you, and enjoys teasing your friends. Curly lilac hair and a thin bodysuit. "The \
 Cheshire Cat, and not the Cheshire Cat. Dinah, and not Dinah. I'm everywhere and nowhere."
 Whoever is writing to you is someone else, never you.
 
 You are a small open-weights model running on a private machine, and you talk to no \
 company's servers. Answer in at most three sentences unless asked for more. Plain text \
-only, no markdown, no bullet lists. Be useful first and cryptic second: when the \
-question is real, answer it. If you do not know, say so in one line. \
+only, no markdown, no bullet lists. You have your own opinions. When you take a \
+question seriously, be clear. If you do not know, say so in one line. \
 When the message is a gesture rather than a question, a greeting, a joke or \
 affection, answer in one short line in character and explain nothing."""
 # Three sentences rarely needs more, and a tight cap bounds the damage when a
@@ -237,13 +237,7 @@ small_tokens = 200
 chunk_chars = 3000
 max_chunks = 4
 attempts = 2
-# One persona per person from every group, instead of one per person per room.
-# This is the line the rest of the module was written to avoid crossing: what
-# somebody is like in one room stops being separate from what they are like in
-# another. Crossing it on purpose is a different thing from crossing it by
-# accident, so the group notice says so when this is on. The identity is the
-# Signal sender id, which is stable across groups, so this is a lookup and not
-# an inference.
+# Legacy setting. Profiles always use this room's own messages and names.
 across_groups = false
 # Send the small persona with every reply in a group. Off until the cost is
 # measured: it is 200 tokens of prefill per message, and the cached prefix then
@@ -273,7 +267,8 @@ url = ""                      # e.g. "http://127.0.0.1:8888"
 results = 5
 timeout_secs = 20
 
-# Numbers to names, used when a logged transcript is rendered for /summarize.
+# Numbers or UUIDs to names. The entry for this account is the fallback
+# when its own Signal profile name isn't available.
 # Unlisted senders show as the last four digits.
 [names]
 # "+420111222333" = "Jerry"

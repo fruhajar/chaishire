@@ -140,6 +140,7 @@ fn fake_signal_interleaved(
     // A daemon that will not take any quote, as signal-cli does for an author
     // it cannot resolve: named in the test, so no other caller changes.
     let refuse_quotes = name.contains("refuse-quote");
+    let profile = name == "card";
     let handle = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
@@ -160,6 +161,8 @@ fn fake_signal_interleaved(
             let result = if method == "listAccounts" {
                 r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
                     .to_string()
+            } else if method == "listContacts" && profile {
+                r#"[{"number":"+420111222333","uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","profile":{"givenName":"Other"}},{"uuid":"11111111-2222-3333-4444-555555555555","name":"Address book","profile":{"givenName":"Robin"}}]"#.to_string()
             } else if method == "getAvatar" {
                 // The PNG magic, base64, which is all the sniffing needs.
                 r#"{"data":"iVBORw0KGgo="}"#.to_string()
@@ -603,6 +606,7 @@ fn summarize_feeds_the_log_to_the_model() {
         system.contains("careful, literal"),
         "a summary must use the task prompt, not the persona: {system}"
     );
+    assert!(system.contains("You are \"Jerry\" on Signal."));
     assert_eq!(
         req["temperature"].as_f64().map(|t| (t * 100.0).round()),
         Some(20.0)
@@ -788,9 +792,14 @@ fn group_answers_only_when_mentioned() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("a mention of this account should reach the model");
     let msgs = req["messages"].as_array().unwrap();
+    let rules = msgs[0]["content"].as_str().unwrap();
+    assert!(rules.contains(chaishire::novelty::REAL));
+    assert!(rules.contains(chaishire::novelty::PERSONA));
+    let live = msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(!live.contains('\u{fffc}'));
     assert_eq!(
-        msgs.last().unwrap()["content"],
-        "Petra: do the trams run late?",
+        live.lines().last(),
+        Some("Petra: do the trams run late?"),
         "in a group the model has to know who is talking, and the placeholder \
          addressing the bot is not content"
     );
@@ -1093,6 +1102,144 @@ fn the_account_uuid_is_learned_from_the_daemon() {
     let _ = std::fs::remove_dir_all(log_dir("uuid"));
 }
 
+#[test]
+fn stay_preserves_an_inline_self_reference_and_someone_elses_command() {
+    let name = "group-perspective";
+    let now = chaishire::clock::now_ms();
+    let me = "11111111-2222-3333-4444-555555555555";
+    let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let event = |ts, text: &str, people: Vec<&str>| {
+        let mentions: Vec<_> = text
+            .encode_utf16()
+            .enumerate()
+            .filter(|(_, c)| *c == 0xfffc)
+            .zip(people)
+            .map(|((start, _), uuid)| serde_json::json!({"uuid":uuid,"length":1,"start":start}))
+            .collect();
+        serde_json::json!({"method":"receive","params":{"envelope":{
+            "sourceUuid":"bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee","sourceName":"Mira","timestamp":ts,
+            "dataMessage":{"groupInfo":{"groupId":"room"},"message":text,"mentions":mentions}
+        }}})
+        .to_string()
+    };
+    let (url, asked, _m) = fake_llm("Which ferry?");
+    let (socket, requests, _s) = fake_signal_seq(
+        name,
+        vec![
+            event(now - 3000, "\u{fffc} /stay 10", vec![me]),
+            event(
+                now - 2000,
+                "\u{fffc} I heard \u{fffc} booked the ferry.",
+                vec![other, me],
+            ),
+            event(now - 1000, "\u{fffc} stay", vec![other]),
+            event(now, "Sunday works.", vec![]),
+        ],
+    );
+    let mut cfg = config_extra(
+        name,
+        &socket,
+        &url,
+        "allow_groups = [\"room\"]\nmention_only = true",
+    );
+    cfg.names.insert(other.into(), "Alex".into());
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    for _ in 0..4 {
+        bot.run_once().unwrap();
+    }
+    let prompts: Vec<_> = asked
+        .try_iter()
+        .map(|req| {
+            req["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let (edits, prompts): (Vec<_>, Vec<_>) = prompts
+        .into_iter()
+        .partition(|s| s.starts_with("Edit a draft reply"));
+    assert_eq!(prompts.len(), 3);
+    assert!(edits.iter().any(|e| e.contains("command for them")));
+    assert!(prompts[0].ends_with("Mira: @Alex I heard @Jerry booked the ferry."));
+    assert!(prompts[0].contains("@Jerry means YOU") && prompts[0].contains("addresses @Alex"));
+    assert!(
+        prompts[1].contains("command for them")
+            && prompts[1].ends_with("Mira sent a command to @Alex: \"@Alex stay\"")
+    );
+    assert!(prompts[2].ends_with("Mira: Sunday works."));
+    assert!(
+        prompts
+            .iter()
+            .all(|p| !p.contains('\u{fffc}') && !p.contains(me))
+    );
+    assert_eq!(
+        requests
+            .try_iter()
+            .filter(|r| r["method"] == "send")
+            .count(),
+        4
+    );
+    std::fs::remove_dir_all(log_dir(name)).unwrap();
+}
+
+#[test]
+fn a_live_tag_carries_the_room_local_name_source_into_the_sealed_reply() {
+    let name = "tag-source";
+    let me = "11111111-2222-3333-4444-555555555555";
+    let tag = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let author = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+    // Earlier than the fake daemon's send timestamp. The name comes from
+    // a nonconversational row, not a quoted or recalled message.
+    let ts = 1700000000000i64;
+    let named = serde_json::json!({"method":"receive","params":{"envelope":{
+        "sourceUuid":tag,"sourceName":"Mira","timestamp":ts,
+        "dataMessage":{"groupInfo":{"groupId":"room"},"message":"/usage"}
+    }}});
+    let ask = serde_json::json!({"method":"receive","params":{"envelope":{
+        "sourceUuid":author,"sourceName":"Sam","timestamp":ts+100,
+        "dataMessage":{"groupInfo":{"groupId":"room"},"message":"\u{fffc} ask \u{fffc}",
+        "mentions":[{"uuid":me,"start":0,"length":1},{"uuid":tag,"start":6,"length":1}]}
+    }}});
+    let (url, asked, _m) = fake_llm("Which day?");
+    let (socket, _requests, _s) = fake_signal_seq(name, vec![named.to_string(), ask.to_string()]);
+    let mut cfg = config_extra(
+        name,
+        &socket,
+        &url,
+        "allow_groups = [\"room\"]\nmention_only = true",
+    );
+    cfg.store.retention_days = 0;
+    let rpc = Rpc::connect(std::path::Path::new(&socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    bot.run_once().unwrap();
+    assert!(
+        asked
+            .try_iter()
+            .any(|r| r["messages"].to_string().contains("ask @Mira"))
+    );
+    drop(bot);
+    let store = chaishire::store::Store::open(&cfg.store, 0, test_key(name)).unwrap();
+    let room = chaishire::signal::Thread::Group("room".into());
+    let delivered = || {
+        let mut count = 0;
+        store
+            .recall(&room, |row| {
+                if row["own"] == true {
+                    count += 1;
+                }
+            })
+            .unwrap();
+        count
+    };
+    assert_eq!(delivered(), 1);
+    store.delete(&room, tag, ts).unwrap();
+    assert_eq!(delivered(), 0);
+    std::fs::remove_dir_all(log_dir(name)).unwrap();
+}
+
 /// /stay makes a mention_only thread answer plain messages, /shut ends it.
 #[test]
 fn staying_answers_without_being_named() {
@@ -1168,7 +1315,7 @@ fn staying_answers_without_being_named() {
         replies[1].contains("I am here."),
         "a plain message must be answered: {replies:?}"
     );
-    assert!(replies[2].contains("summoned"), "{:?}", replies[2]);
+    assert_eq!(replies[2], "Stay mode off.");
     assert_eq!(
         replies.len(),
         3,
@@ -1944,7 +2091,7 @@ fn a_character_card_becomes_the_prompt() {
             "personality":"Terse.",
             "scenario":"{{user}} asks, {{char}} answers.",
             "system_prompt":"{{original}} Stay in character.",
-            "post_history_instructions":"Answer as Testcat.",
+            "post_history_instructions":"Roleplay only. Answer as Testcat.",
             "mes_example":"<START>\nYOU: knock knock\nTestcat: Who is not there.",
             "character_book":{"entries":[
                 {"keys":["tram"],"content":"The night tram is the 91.","insertion_order":100},
@@ -1970,6 +2117,8 @@ fn a_character_card_becomes_the_prompt() {
         .expect("the model was never asked");
     let msgs = req["messages"].as_array().unwrap();
     let system = msgs[0]["content"].as_str().unwrap();
+    assert!(system.contains("You are \"Robin\" on Signal."));
+    assert!(!system.contains("Jerry") && !system.contains("Address book"));
     assert!(system.contains("be brief Stay in character."), "{system}");
     assert!(system.contains("A test cat who is Testcat."), "{system}");
     assert!(system.contains("Testcat's personality: Terse."), "{system}");
@@ -2240,6 +2389,21 @@ fn a_refused_historical_quote_still_delivers_the_answer() {
     let plain = sends.last().unwrap();
     assert!(plain["params"]["quoteTimestamp"].is_null(), "{plain}");
     assert_eq!(plain["params"]["message"], "It is turquoise.");
+    drop(bot);
+    // The fake daemon uses a fixed send timestamp in 2023.
+    let mut store = cfg.store;
+    store.retention_days = 0;
+    let log = chaishire::store::Store::open(&store, 0, test_key(name)).unwrap();
+    let mut delivered = Vec::new();
+    log.recall(&chaishire::signal::Thread::Group("room".into()), |v| {
+        if v["own"] == true {
+            delivered.push(v);
+        }
+    })
+    .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0]["parent"].is_null());
+    assert_eq!(delivered[0]["sources"][0], now);
     std::fs::remove_dir_all(log_dir(name)).unwrap();
 }
 

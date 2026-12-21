@@ -469,8 +469,8 @@ rather than estimated from characters. After the first build a persona is revise
 rather than rebuilt, from itself plus whatever has been said since, while the
 worker has had nothing else to do for five minutes. `/persona correct <what is
 wrong>` puts the subject's own words on the record, and they are carried into
-every later revision and outrank anything inferred. Keep `across_groups = false`:
-the bot rejects merged profiles before opening any records. Without a database
+every later revision and outrank anything inferred. `across_groups` is retired:
+old configs still load, but merged profiles aren't used in chat. Without a database
 key, `crypt.required = false` allows running with persistent logging off.
 Cards use the SillyTavern V2
 shape, which is what crawly's `tavern.rs` reads, and
@@ -478,7 +478,19 @@ shape, which is what crawly's `tavern.rs` reads, and
 
 ### Who is talking
 
-In a group the model is told who wrote the message: every group turn reaches it
+At startup Chaishire uses the self-hoster's Signal profile name, matching
+the account's UUID. Set an entry for your own UUID or number in `[names]`
+as a fallback. Chat, summaries, private reviews and vision use one identity.
+Changing the model or character changes the voice of that same account.
+
+Group chat is real and ongoing. The character is a peer with its own interests
+and opinions and takes people at face value. Only explicit instructions in the
+configured persona can put it into roleplay.
+A gap, a completed task or a change to `/stay` is not a departure. The opening
+address is distinct from later mentions, including a mention of the character
+as the subject. Only successful Signal quotes count as reply parents.
+
+In a group the model is told who wrote the message. Ordinary turns reach it
 as `Name: text`, and other people's `@mentions` are rendered as `@Name` rather
 than deleted. Without that it answered **as** other people, fluently and in the
 first person, because Signal sends a mention as a placeholder character plus a

@@ -324,20 +324,7 @@ fn build_all_personas(path: &std::path::Path) -> Result<(), String> {
     let now = chaishire::clock::now_ms();
     let from = now - cfg.persona.window_days.max(1) * 86_400_000;
 
-    // One job per person per room, or one per person when identities are
-    // tracked across rooms. Without the dedup the same person would be built
-    // once for every room they talk in, from the same merged material.
-    let mut jobs: Vec<(String, String)> = Vec::new(); // (room key, subject)
-    for tag in corpus.tags(None)? {
-        let room = if cfg.persona.across_groups {
-            persona::EVERY_ROOM.to_string()
-        } else {
-            tag.group.clone()
-        };
-        if !jobs.iter().any(|(r, s)| *r == room && *s == tag.subject) {
-            jobs.push((room, tag.subject));
-        }
-    }
+    let jobs = corpus.tags(None)?;
     if jobs.is_empty() {
         println!("[chai] nothing collected yet, so there is nobody to compact");
         return Ok(());
@@ -346,44 +333,19 @@ fn build_all_personas(path: &std::path::Path) -> Result<(), String> {
 
     let mut built = 0;
     let mut revised = 0;
-    for (room, subject) in jobs {
+    for tag in jobs {
+        let room = &tag.group;
+        let subject = &tag.subject;
         let display = corpus
-            .tags_of(&subject)?
-            .iter()
-            .find_map(|t| corpus.display(t).ok().flatten())
-            .unwrap_or_else(|| subject.chars().take(8).collect());
-        let previous = vault.load(&room, &subject)?;
-
-        let lines = if cfg.persona.across_groups {
-            corpus.lines_for_subject(&subject, from, now, offset)?
-        } else {
-            corpus.lines(
-                &chaishire::corpus::Tag {
-                    group: room.clone(),
-                    subject: subject.clone(),
-                },
-                from,
-                now,
-                offset,
-            )?
-        };
+            .display(&tag)?
+            .unwrap_or_else(|| "Participant".to_owned());
+        let previous = vault.load(room, subject)?;
+        let lines = corpus.lines(&tag, from, now, offset)?;
 
         match previous {
             Some(previous) => {
                 let since = previous.updated_ms.max(previous.built_ms);
-                let newer: Vec<String> = if cfg.persona.across_groups {
-                    corpus.lines_for_subject(&subject, since, now, offset)?
-                } else {
-                    corpus.lines(
-                        &chaishire::corpus::Tag {
-                            group: room.clone(),
-                            subject: subject.clone(),
-                        },
-                        since,
-                        now,
-                        offset,
-                    )?
-                };
+                let newer = corpus.lines(&tag, since, now, offset)?;
                 if newer.is_empty() {
                     println!("  {display}: nothing new, left alone");
                     continue;
@@ -413,10 +375,10 @@ fn build_all_personas(path: &std::path::Path) -> Result<(), String> {
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
                 let subj = persona::Subject {
-                    id: &subject,
+                    id: subject,
                     display: &display,
                 };
-                match persona::build(&llm, &llm, &subj, &room, &lines, &budget) {
+                match persona::build(&llm, &llm, &subj, room, &lines, &budget) {
                     Ok(p) => {
                         vault.save(&p)?;
                         println!("{} tokens", p.tokens[2]);
@@ -460,22 +422,12 @@ fn list_personas(path: &std::path::Path) -> Result<(), String> {
     );
     for p in &all {
         // The room as a digest rather than its id: enough to tell two apart,
-        // and not an identifier to paste anywhere. A persona built across rooms
-        // is filed under one key and says how many it draws on instead.
-        if p.group == chaishire::persona::EVERY_ROOM {
-            let rooms = corpus
-                .as_ref()
-                .ok()
-                .and_then(|c| c.tags_of(&p.subject).ok())
-                .map_or_else(|| "?".to_string(), |t| t.len().to_string());
-            println!("\n{} across {rooms} room(s)", p.display);
-        } else {
-            println!(
-                "\n{} in room {}",
-                p.display,
-                &chaishire::crypt::digest(&p.group)[..8]
-            );
-        }
+        // and not an identifier to paste anywhere.
+        println!(
+            "\n{} in room {}",
+            p.display,
+            &chaishire::crypt::digest(&p.group)[..8]
+        );
         println!(
             "  {} messages, revision {}, {}/{}/{} tokens",
             p.messages, p.revisions, p.tokens[0], p.tokens[1], p.tokens[2]
@@ -493,16 +445,11 @@ fn list_personas(path: &std::path::Path) -> Result<(), String> {
     println!("\n{} persona(s) in {}", all.len(), cfg.persona.dir);
     match corpus {
         Ok(c) => println!(
-            "{} tag(s) collected in {} ({} day retention, {}); --export-cards writes the \
+            "{} tag(s) collected in {} ({} day retention, one per person per room); --export-cards writes the \
              cards out",
             c.tags(None).map(|t| t.len()).unwrap_or(0),
             cfg.persona.corpus_dir,
-            cfg.persona.corpus_retention_days,
-            if cfg.persona.across_groups {
-                "one identity across rooms"
-            } else {
-                "one per person per room"
-            }
+            cfg.persona.corpus_retention_days
         ),
         Err(e) => eprintln!("[chai] corpus: {e}"),
     }
@@ -532,7 +479,14 @@ fn export_cards(path: &std::path::Path, dir: &std::path::Path) -> Result<(), Str
             .chars()
             .map(|c| if c.is_alphanumeric() { c } else { '-' })
             .collect();
-        let out = dir.join(format!("{}-{}.json", name.trim_matches('-'), p.revisions));
+        // Same name and revision in two rooms must not overwrite a card.
+        let out = dir.join(format!(
+            "{}-{}-{}-{}.json",
+            name.trim_matches('-'),
+            &crypt::digest(&p.group)[..12],
+            &crypt::digest(&p.subject)[..12],
+            p.revisions
+        ));
         std::fs::write(&out, format!("{card:#}\n"))
             .map_err(|e| format!("{}: {e}", out.display()))?;
         println!("[chai] {}", out.display());
