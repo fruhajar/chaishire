@@ -164,24 +164,15 @@ pub fn usage(trigger: &str) -> String {
 
 /// Said in a group once, before the first persona in it exists. Fixed text and
 /// not generated: a notice a model rewrites every time is not a notice.
-///
-/// The scope sentence changes with `across_groups`, because a room told "only
-/// what you write here" and then merged with another was lied to.
-pub fn persona_notice(across_groups: bool) -> String {
-    let scope = if across_groups {
-        "It is built from your own messages in every group I am in, this one included, so it \
-         follows you between rooms."
-    } else {
-        "It is built from your own messages in this group only, never from one-to-one chats \
-         and never across groups."
-    };
-    format!(
-        "Before I build anything, the terms. I can compact what somebody has written into a \
-         short note about how they write, and keep it on the laptop I run on. {scope} I never \
+pub fn persona_notice() -> String {
+    "Before I build anything, the terms. I can compact what somebody has written into a \
+         short note about how they write, and keep it on the laptop I run on. It is built \
+         from your own messages in this group only, never from one-to-one chats \
+         and never across groups. I never \
          show one person's note to another. Say \"/forget me\" and I delete it, delete your \
          messages from my log, and stop collecting. Ask again with \"/persona refresh\" and I \
          will build yours."
-    )
+        .into()
 }
 
 pub fn unknown(name: &str) -> String {
@@ -198,37 +189,43 @@ pub fn introduce(
     host: &str,
     searching: bool,
 ) -> String {
-    let model = model.unwrap_or("a local model (backend not answering)");
+    // The OpenAI-compatible probe identifies a model, not the software,
+    // location or data handling policy behind that endpoint.
+    let model = model.unwrap_or("unknown (backend not answering)");
     format!(
-        "I am {name}, and I run {model} under llama.cpp on {host}, \
-         reached at {url}, so nothing you type here leaves the machine except {}. \
-         This is chaishire {version}. /usage lists what I can do.",
+        "I am {name}, running chaishire {version} on {host}. \
+         Model: {model}. Backend: {url}. {} /usage lists what I can do.",
         if searching {
-            "searches you ask for with /news or /fact-check"
+            "Search is on for /news and /fact-check."
         } else {
-            "nothing at all"
+            "Search is off."
         }
     )
 }
 
-/// Config wins, then whatever Signal called them, then the tail of the
-/// identifier: with phone number privacy that identifier is a uuid, so the name
-/// Signal sent is usually the only readable option.
+/// A suffix of a phone number or UUID is neither a name nor message content.
+pub fn profile_label(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty()
+        && !crate::signal::is_aci(name)
+        && !(name.chars().filter(char::is_ascii_digit).count() >= 6
+            && name
+                .chars()
+                .all(|c| c.is_ascii_digit() || "+ ()-".contains(c))))
+    .then_some(name)
+}
+
 pub fn display_name(
     id: &str,
     from_signal: Option<&str>,
     names: &HashMap<String, String>,
 ) -> String {
-    if let Some(n) = names.get(id) {
-        return n.clone();
-    }
-    if let Some(n) = from_signal.map(str::trim).filter(|n| !n.is_empty()) {
-        return n.to_string();
-    }
-    match id.char_indices().nth_back(3) {
-        Some((i, _)) => format!("…{}", &id[i..]),
-        None => id.to_string(),
-    }
+    names
+        .get(id)
+        .and_then(|n| profile_label(n))
+        .or_else(|| from_signal.and_then(profile_label))
+        .unwrap_or("Participant")
+        .to_owned()
 }
 
 /// Oldest messages are dropped first: a summary of the last part of a window is
@@ -262,12 +259,19 @@ pub fn transcript_lines(
     names: &HashMap<String, String>,
     offset_secs: i64,
 ) -> Vec<String> {
+    let mut unnamed = HashMap::new();
     msgs.iter()
         .map(|m| {
+            let mut name = display_name(&m.sender, m.name.as_deref(), names);
+            if name == "Participant" {
+                let next = unnamed.len() + 1;
+                let local = unnamed.entry(&m.sender).or_insert(next);
+                name = format!("Participant {local}");
+            }
             format!(
                 "{} {}: {}",
                 local_hhmm(m.ts, offset_secs),
-                display_name(&m.sender, m.name.as_deref(), names),
+                name,
                 m.text.replace('\n', " ")
             )
         })
@@ -450,6 +454,21 @@ pub fn fact_prompt(claim: &str, hits: &[Hit]) -> String {
     )
 }
 
+/// A malformed completion is not a verdict. Never infer one from a word
+/// buried in the explanation, or send an arbitrary preamble from a snippet.
+pub fn fact_answer(answer: &str) -> &str {
+    let answer = answer.trim();
+    for verdict in ["SUPPORTED", "CONTRADICTED", "UNCLEAR"] {
+        if let Some(rest) = answer.strip_prefix(verdict)
+            && rest.starts_with(|c: char| c.is_whitespace() || ":.,;–—-".contains(c))
+            && rest.chars().any(char::is_alphanumeric)
+        {
+            return answer;
+        }
+    }
+    "UNCLEAR: I couldn't get a usable verdict from the search results."
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,41 +562,36 @@ mod tests {
         assert!(usage("").starts_with("chaishire commands:"));
     }
 
-    /// The notice is what a room is told before anything is built, so the two
-    /// scopes must not be able to say the same thing.
     #[test]
-    fn the_notice_promises_the_scope_it_is_given() {
-        let one_room = persona_notice(false);
-        let every_room = persona_notice(true);
+    fn the_notice_promises_only_this_room_and_explains_erasure() {
+        let one_room = persona_notice();
         assert!(one_room.contains("this group only"), "{one_room}");
         assert!(one_room.contains("never across groups"), "{one_room}");
         assert!(!one_room.contains("follows you"), "{one_room}");
-        assert!(every_room.contains("every group I am in"), "{every_room}");
-        assert!(
-            every_room.contains("follows you between rooms"),
-            "{every_room}"
-        );
-        assert!(!every_room.contains("this group only"), "{every_room}");
-        for both in [&one_room, &every_room] {
-            assert!(both.contains("/forget me"), "the way out is in both");
-            assert!(both.contains("never show one person's note to another"));
-        }
+        assert!(one_room.contains("/forget me"));
+        assert!(one_room.contains("never show one person's note to another"));
     }
 
     #[test]
-    fn names_fall_back_to_last_four_digits() {
+    fn missing_names_do_not_become_fragments_of_phone_numbers_or_uuids() {
         let mut names = HashMap::new();
         names.insert("+420111222333".to_string(), "Jerry".to_string());
         assert_eq!(display_name("+420111222333", None, &names), "Jerry");
-        assert_eq!(display_name("+420999888777", None, &names), "…8777");
-        assert_eq!(display_name("abc", None, &names), "abc");
+        assert_eq!(display_name("+420999888777", None, &names), "Participant");
+        assert_eq!(
+            display_name("abc", Some("+420 999 888 777"), &names),
+            "Participant"
+        );
         // config beats what Signal sent, which beats the bare identifier
         assert_eq!(display_name("+420111222333", Some("J."), &names), "Jerry");
         assert_eq!(
             display_name("9f1c2d3e-4a5b", Some("Jerry"), &names),
             "Jerry"
         );
-        assert_eq!(display_name("9f1c2d3e-4a5b", Some("  "), &names), "…4a5b");
+        assert_eq!(
+            display_name("9f1c2d3e-4a5b", Some("  "), &names),
+            "Participant"
+        );
     }
 
     #[test]
@@ -592,6 +606,7 @@ mod tests {
             })
             .collect();
         let full = transcript(&msgs, &names, 0, 10_000);
+        assert!(full.contains("Participant 1") && !full.contains("2333"));
         assert!(full.contains("message number 0") && full.contains("message number 4"));
         assert!(!full.contains("omitted"));
 
@@ -690,6 +705,11 @@ mod tests {
         // sentence is, and UNCLEAR is deliberately the narrow option.
         for verdict in ["SUPPORTED", "CONTRADICTED", "UNCLEAR"] {
             assert!(p.contains(verdict), "{verdict} missing");
+            let valid = format!("{verdict}: See result 1.");
+            assert_eq!(fact_answer(&valid), valid);
+        }
+        for invalid in ["SUPPORTED", "SUPPORTEDLY true", "Say CONTRADICTED", ""] {
+            assert!(fact_answer(invalid).starts_with("UNCLEAR:"));
         }
         assert!(p.contains("genuinely do not touch"));
     }
@@ -705,7 +725,7 @@ mod tests {
             false,
         );
         assert!(s.contains("qwen3.5-0.8b") && s.contains("laptop"));
-        assert!(s.contains("nothing at all"));
+        assert!(s.contains("Search is off.") && !s.contains("leaves the machine"));
         assert!(
             s.contains("chaishire 0.0.0-test"),
             "the version is the ask: {s}"
@@ -714,7 +734,7 @@ mod tests {
             introduce("Chaishire", "1.2.3", None, "u", "h", true).contains("backend not answering")
         );
         assert!(introduce("Chaishire", "1.2.3", None, "u", "h", true).contains("/news"));
-        // the card's name, when there is one
+        // the Signal account name
         assert!(introduce("Dinah", "1.2.3", None, "u", "h", false).starts_with("I am Dinah,"));
     }
 }

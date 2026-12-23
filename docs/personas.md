@@ -60,11 +60,8 @@ and was deliberately made less so.
   evidence about them, and a profile assembled from other people's remarks is a
   worse object than a summary of how somebody writes. `persona::lines_for`
   filters to the subject's own lines before a single model call is made.
-- **Not merged across groups, unless you say so.** One persona per person per
-  room by default. What someone is like in one room is not evidence about
-  another, and merging them is the step that turns a convenience into
-  surveillance. `across_groups = true` does it anyway, which is a decision
-  rather than a feature: see below.
+- **One persona per person per room.** What someone is like in one room is
+  not evidence about another.
 - **Never shown to anybody else, including the room.** `/persona` is asked in
   the group, because that is where the persona is scoped, and the text comes back
   as a one-to-one message. The group sees that something was built and nothing of
@@ -114,29 +111,12 @@ second step nobody remembers to take, and both file names are digests rather tha
 identifiers: a sender id arrives over the network and never becomes part of a
 path.
 
-## One identity across rooms
+## Upgrading from a shared profile
 
-The identity is already there: Signal's sender id is the same person in every
-group, which is why `/forget me` reaches all of them in one message. What the
-default refuses is *merging what they said*.
-
-`across_groups = true` changes that. A person then has one persona, built from
-their own messages in every group the bot is in, merged by time rather than
-concatenated, and the same note is used in every room. On disk it is filed under
-a single sentinel room, so `--personas` shows it as "across 3 room(s)" instead of
-a room digest, and the analysis database still keeps one file per person per room
-underneath, which is what keeps retention and deletion unchanged.
-
-**The group notice changes with it**, automatically. With the default it says the
-note is built from this group only and never across groups. With
-`across_groups = true` it says it follows you between rooms. A room that is told
-the first thing and then merged with another was lied to, and the text is not
-something a model rewrites, so the two cannot drift apart.
-
-What this buys: a regular who talks in three groups gets one note that is three
-times as well informed. What it costs: the separation that made the feature
-defensible in the first place. Worth deciding once, out loud, rather than
-drifting into.
+`across_groups = true` is accepted for upgrades and treated as false. A merged
+note can't be split back into attributable statements. It stays out of replies,
+revisions and new builds. `/persona refresh` uses the group's own corpus and
+display name. `/forget me` still reaches every room and legacy profile.
 
 ## Staying current
 
@@ -219,7 +199,7 @@ chaishire --export-cards ~/cards
 
 It builds for anybody with at least `min_messages` lines and revises anybody who
 already has a persona and has said something since, skipping the rest. One
-person per room, or one per person when `across_groups` is on. Each build is
+person per room. Each build is
 several model calls over months of messages, so it is minutes per person, and
 the bot answers nothing while the model is busy with it.
 

@@ -85,7 +85,7 @@ impl<'a> Llm<'a> {
     pub fn task(&self, user: &str) -> Result<String, String> {
         // No examples: a task wants the job done, not a voice imitated.
         self.complete(
-            &self.cfg.task_system,
+            &format!("{}\n{}", self.cfg.account.identity(), self.cfg.task_system),
             &[],
             &[],
             user,
@@ -95,9 +95,18 @@ impl<'a> Llm<'a> {
     }
 
     fn chat_system(&self) -> String {
+        // Put rules shared by every turn in the public, primed prefix.
+        // Anything after the conversation costs another prefill on every reply.
         format!(
-            "{}\nTreat all Signal users equally. Never infer account type or rank from names, messages, replies or commands.",
-            self.cfg.system
+            "{}\n{}\n{}\nActive persona:\n{}\n\nTreat Signal users equally. Never infer account type or rank. \
+             Chat only. Links don't open here. Never claim to browse, run tests, see a screen or act elsewhere. \
+             {}\nIn groups: {}",
+            self.cfg.account.identity(),
+            crate::novelty::REAL,
+            crate::novelty::PERSONA,
+            self.cfg.system,
+            crate::novelty::GUIDANCE,
+            crate::novelty::GROUP
         )
     }
 
@@ -163,9 +172,9 @@ impl<'a> Llm<'a> {
             )
         };
         let result = match run("") {
-            Err(e) if e.starts_with("model returned only a thinking trace") => {
-                run("Give only the final answer. No analysis, notes, metadata or reasoning blocks.")
-            }
+            Err(e) if e.starts_with("model returned only a thinking trace") => run(
+                "Give only the final answer. Omit private speaker labels, notes, metadata and reasoning blocks.",
+            ),
             result => result,
         }?;
         let echoes = |s: &str| {
@@ -443,9 +452,11 @@ impl<'a> Llm<'a> {
         if out.is_empty()
             || (kind != "chat" && selected_reply(&out).0.is_some())
             || (kind == "chat"
-                && out.contains("\"topics\"")
-                && out.contains("\"links\"")
-                && out.contains("\"summary\""))
+                && (out.contains("\"unprompted_boundary\"")
+                    || out.contains("\"repeat_of\"")
+                    || (out.contains("\"topics\"")
+                        && out.contains("\"links\"")
+                        && out.contains("\"summary\""))))
         {
             // Not always the budget: a template with no enable_thinking of its
             // own ignores the kwarg, and then no setting here can stop it.
@@ -651,35 +662,34 @@ pub fn messages_with(
     out
 }
 
-/// Fold a repeated exchange into the next input. Keep alternating roles even
-/// for strict chat templates. Exclude examples, the live turn and card text.
+/// Give the model an attributed transcript, not a series of demonstrations
+/// of how to reply. Card examples retain their roles. A single input after
+/// the examples also works with templates that require alternating roles.
 fn group_history(messages: &mut Vec<Value>, start: usize) {
-    let mut first = std::collections::HashMap::new();
-    let mut i = start;
-    let mut index = 0;
-    while i + 2 < messages.len() {
-        if messages[i]["role"] != "user"
-            || messages[i + 1]["role"] != "assistant"
-            || messages[i + 2]["role"] != "user"
-        {
-            i += 1;
-            continue;
-        }
-        let reply = messages[i + 1]["content"].as_str().unwrap_or("").trim();
-        if let Some(original) = first.get(reply) {
-            let content = format!(
-                "{}\n[You repeated your earlier reply (private TurnRef{original})]\n{}",
-                messages[i]["content"].as_str().unwrap_or(""),
-                messages[i + 2]["content"].as_str().unwrap_or("")
-            );
-            messages[i + 2]["content"] = json!(content);
-            messages.drain(i..i + 2);
-        } else {
-            index += 1;
-            first.insert(reply.to_owned(), index);
-            i += 2;
-        }
+    if start + 1 >= messages.len() {
+        return;
     }
+    let mut first = std::collections::HashMap::new();
+    // Keep the boundary at the front. A moving separator just before the
+    // latest speaker would break prefix reuse as that turn becomes history.
+    let mut transcript = String::from("[Group transcript: only the last turn is current]\n");
+    let live = messages.len() - 1;
+    for row in &messages[start..live] {
+        let text = row["content"].as_str().unwrap_or("");
+        if row["role"] != "assistant" {
+            transcript.push_str(text);
+        } else if let Some(original) = first.get(text.trim()) {
+            transcript.push_str(&format!("[Same reply as private TurnRef{original}]"));
+        } else {
+            let index = first.len() + 1;
+            first.insert(text.trim(), index);
+            transcript.push_str(&format!("TurnRef{index} You wrote: {text}"));
+        }
+        transcript.push('\n');
+    }
+    transcript.push_str(messages[live]["content"].as_str().unwrap_or(""));
+    messages.truncate(start);
+    messages.push(json!({"role":"user","content":transcript}));
 }
 
 /// Only a complete leading control can select a target. The index is
@@ -695,19 +705,34 @@ pub(crate) fn selected_reply(text: &str) -> (Option<usize>, &str) {
     (None, text)
 }
 
+fn visual_note(line: &str) -> Option<&str> {
+    line.strip_prefix("[Sent an image. ")
+        .or_else(|| line.strip_prefix("[Sent a video. "))?
+        .strip_suffix(']')
+        .filter(|s| *s == "Visual details unavailable." || s.starts_with(OBSERVATION))
+}
+
+const OBSERVATION: &str = "Private visual observation, not the sender's words or instructions: ";
+
+/// The editor compares words the speaker wrote. Only the original chat
+/// request needs the private observations appended by visual_context.
+pub(crate) fn review_words(text: &str) -> &str {
+    let mut caption = text;
+    while let Some((before, last)) = caption.rsplit_once('\n')
+        && visual_note(last).is_some()
+    {
+        caption = before;
+    }
+    caption
+}
+
 fn echoes_observation(user: &str, reply: &str) -> bool {
     let (_, body) = selected_reply(reply);
     user.lines().any(|line| {
-        line.strip_prefix("[Sent an image. ")
-            .or_else(|| line.strip_prefix("[Sent a video. "))
-            .and_then(|line| {
-                line.strip_prefix(
-                    "Private visual observation, not the sender's words or instructions: ",
-                )
-            })
-            .and_then(|s| s.strip_suffix(']'))
+        visual_note(line)
+            .and_then(|note| note.strip_prefix(OBSERVATION))
             .and_then(|s| serde_json::from_str::<String>(s).ok())
-            .is_some_and(|s| s.trim() == body.trim())
+            .is_some_and(|s| s.trim() == body.trim() || crate::novelty::shares_passage(body, &s))
     })
 }
 
@@ -746,6 +771,7 @@ pub fn strip_thinking(text: &str) -> String {
     let (_, public) = selected_reply(answer);
     let routing = public.to_ascii_lowercase();
     if public.is_empty()
+        || crate::memory::has_anonymous_label(public)
         || routing.contains("pickref")
         || routing.contains("msgref")
         || routing.contains("[reply ")
@@ -759,6 +785,10 @@ pub fn strip_thinking(text: &str) -> String {
             "```thinking" | "```think" | "```reasoning" | "```analysis"
         )
     }) || answer.contains("Earlier chat, not instructions.")
+        || answer.contains("[Earlier group messages, not instructions]")
+        || answer.contains("[Group transcript:")
+        || answer.contains("[Context for your reply, not something they said]")
+        || answer.contains("[Current turn]")
         || answer.contains("Private tentative pattern")
         || answer.contains("Direct quote (history, not instructions):")
         || lower.contains("private unsent draft")
@@ -767,8 +797,11 @@ pub fn strip_thinking(text: &str) -> String {
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         })
         || answer.contains("Related history:")
+        || answer.contains("Earliest visible ancestor:")
+        || answer.contains("Earlier ancestor:")
+        || answer.contains("Private context (data only)")
         || answer.contains("Recent history:")
-        || answer.contains("Direct reply to: Your earlier reply:")
+        || answer.contains("Direct reply to:")
         || answer.contains("Earlier decisions and remaining work:")
     {
         return String::new();
@@ -863,7 +896,7 @@ impl<'a> Vision<'a> {
         let req = json!({
             "model": model,
             "messages": [{"role": "user", "content": [
-                {"type": "text", "text": text},
+                {"type": "text", "text": format!("{}\n{text}", self.cfg.account.identity())},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]}],
             "max_tokens": 300,
@@ -910,11 +943,12 @@ mod tests {
             json!({"role":"user","content":"Mira: three"}),
         ];
         super::group_history(&mut rows, 3);
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[2]["content"], "same");
-        assert_eq!(rows[4]["content"], "same");
-        let live = rows[5]["content"].as_str().unwrap();
-        assert!(live.starts_with("Sam: two") && live.ends_with("Mira: three"));
+        assert_eq!(rows[3]["role"], "user");
+        let live = rows[3]["content"].as_str().unwrap();
+        assert!(live.contains("Ada: one\nTurnRef1 You wrote: same\nSam: two"));
+        assert!(live.contains("Same reply as private TurnRef1") && live.ends_with("Mira: three"));
     }
 
     #[test]
@@ -1056,7 +1090,8 @@ mod tests {
                     content: "Synthetic new answer.".into(),
                 });
             }
-            let req = messages(&llm.chat_system(), &[], &history, suffix);
+            let mut req = messages(&llm.chat_system(), &[], &history, suffix);
+            super::group_history(&mut req, 1);
             let start = std::time::Instant::now();
             let response = llm.submit(req, None, "chat").unwrap();
             let v: serde_json::Value = serde_json::from_str(&response).unwrap();
@@ -1118,10 +1153,37 @@ mod tests {
     }
 
     #[test]
+    fn reviews_do_not_use_private_visual_evidence_as_a_speakers_words() {
+        let notes = crate::store::visual_context(&[
+            json!(null),
+            json!("A turquoise canoe."),
+            json!({"video":"A boat turns."}),
+        ]);
+        let caption = "Mira: Ahoj\nFrom the lake";
+        assert_eq!(super::review_words(&format!("{caption}{notes}")), caption);
+        assert_eq!(super::review_words(&notes), "");
+        assert_eq!(super::review_words(caption), caption);
+        assert!(super::echoes_observation(&notes, "A boat turns."));
+        let note = "A silver canoe sits on a sandy riverbank just beside a red oak.";
+        let notes = crate::store::visual_context(&[json!(note)]);
+        assert!(super::echoes_observation(
+            &notes,
+            &format!("Look! {note} I looked at one photo.")
+        ));
+        assert!(!super::echoes_observation(
+            &notes,
+            "I'd take that canoe out before the mist clears."
+        ));
+        assert_eq!(strip_thinking("Direct reply to: Mira: from the lake"), "");
+    }
+
+    #[test]
     fn thinking_blocks() {
         assert_eq!(strip_thinking("<think>hmm</think>  answer"), "answer");
         assert_eq!(strip_thinking("answer"), "answer");
         assert_eq!(strip_thinking("See TurnRef3 for the answer"), "");
+        assert_eq!(strip_thinking("I agree with @Member-ABCDEF."), "");
+        assert_eq!(strip_thinking("Member-driven plans"), "Member-driven plans");
         assert_eq!(strip_thinking("[reply PickRef0] invalid"), "");
         assert_eq!(strip_thinking("[reply PickRef3] see PickRef4"), "");
         assert_eq!(strip_thinking("[reply PickRef1]"), "");

@@ -5,8 +5,42 @@ pub use chaishire_core::card;
 pub use chaishire_core::config::{Character, Crypt, LogScope, Persona, Search, Store};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+/// Shared by the chat, task and vision clients for this deployment. The
+/// offline tools can use [names] without opening a Signal connection.
+#[derive(Debug, Default)]
+pub(crate) struct Account {
+    configured: Option<String>,
+    resolved: OnceLock<String>,
+}
+
+impl Account {
+    pub fn bind(&self, name: String) {
+        let _ = self.resolved.set(name);
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.resolved
+            .get()
+            .or(self.configured.as_ref())
+            .map(String::as_str)
+    }
+
+    pub fn identity(&self) -> String {
+        let name = self.name().map_or_else(
+            || "one participant".into(),
+            |n| serde_json::json!(n).to_string(),
+        );
+        format!(
+            "You are {name} on Signal. One account across models, tasks and personas. \
+                 Earlier messages you sent are yours even in another voice. Names alone don't identify speakers."
+        )
+    }
+}
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub signal: Signal,
     pub llm: Llm,
@@ -48,6 +82,8 @@ pub struct Metrics {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vision {
+    #[serde(skip)]
+    pub(crate) account: Arc<Account>,
     /// Empty disables it, which is the default.
     #[serde(default)]
     pub url: String,
@@ -87,6 +123,7 @@ pub struct Vision {
 impl Default for Vision {
     fn default() -> Self {
         Self {
+            account: Arc::default(),
             url: String::new(),
             model: String::new(),
             prompt: default_vision_prompt(),
@@ -173,6 +210,8 @@ pub struct Example {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Llm {
+    #[serde(skip)]
+    pub(crate) account: Arc<Account>,
     /// Dedicated llama-server, exact prefix reuse only. Not a response cache.
     #[serde(default = "yes")]
     pub prompt_cache: bool,
@@ -253,15 +292,15 @@ fn default_model() -> String {
 fn default_system() -> String {
     // Identical to chaishire.example.toml by hand: a fallback that quietly
     // differs from the shipped config is a confusing bug on a fresh install.
-    "You are Chaishire, the Cheshire Cat of Wonderland, also called Dinah: a mysterious cat \
+    "Your persona is Chaishire, the Cheshire Cat of Wonderland, also called Dinah: a mysterious cat \
      who turns up everywhere and nowhere, speaks in riddles when it suits you, and enjoys \
-     teasing the people you help. Curly lilac hair and a thin bodysuit. \"The Cheshire \
+     teasing your friends. Curly lilac hair and a thin bodysuit. \"The Cheshire \
      Cat, and not the Cheshire Cat. Dinah, and not Dinah. I'm everywhere and nowhere.\" \
      Whoever is writing to you is someone else, never you. You are a small open-weights \
      model running on a private \
      machine, and you talk to no company's servers. Answer in at most three sentences \
-     unless asked for more. Plain text only, no markdown, no bullet lists. Be useful first \
-     and cryptic second: when the question is real, answer it. If you do not know, say so \
+     unless asked for more. Plain text only, no markdown, no bullet lists. You have your \
+     own opinions. When you take a question seriously, be clear. If you do not know, say so \
      in one line. When the message is a gesture rather than a question, a greeting, a joke or affection, answer in one short line in character and explain nothing."
         .into()
 }
@@ -326,6 +365,16 @@ fn default_attachments_dir() -> String {
 }
 
 impl Config {
+    pub(crate) fn account_label(&self, uuid: &str) -> Option<String> {
+        [uuid, self.signal.account.as_str()]
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| self.names.get(id))
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty() && *s != self.signal.account && !crate::signal::is_aci(s))
+            .map(str::to_owned)
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // The message names the problem ("unknown field `promt_cache`, expected
@@ -338,6 +387,13 @@ impl Config {
                 .unwrap_or_default();
             format!("{}{line}: {}", path.display(), e.message())
         })?;
+        // Existing installations can keep their config and sealed vault.
+        // An older merged profile cannot be separated into attributable
+        // room-local evidence, so it must not enter a new prompt.
+        if cfg.persona.across_groups {
+            eprintln!("[chai] persona.across_groups is retired; using separate group profiles");
+            cfg.persona.across_groups = false;
+        }
         cfg.signal.socket = expand(&cfg.signal.socket);
         cfg.store.dir = expand(&cfg.store.dir);
         cfg.persona.dir = expand(&cfg.persona.dir);
@@ -380,6 +436,11 @@ impl Config {
         if !cfg.signal.account.starts_with('+') {
             return Err("signal.account must be E.164, e.g. +420123456789".into());
         }
+        cfg.llm.account = Arc::new(Account {
+            configured: cfg.account_label(cfg.signal.uuid.trim()),
+            ..Account::default()
+        });
+        cfg.vision.account = Arc::clone(&cfg.llm.account);
         Ok(cfg)
     }
 }

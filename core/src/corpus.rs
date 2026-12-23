@@ -132,43 +132,6 @@ impl Corpus {
         Ok(self.meta(&self.path(tag))?.map(|m| m.display))
     }
 
-    /// Every tag this person has, in any room. The identity is the sender id,
-    /// which Signal keeps stable across groups, so this is a lookup and not an
-    /// inference.
-    pub fn tags_of(&self, subject: &str) -> Result<Vec<Tag>, String> {
-        Ok(self
-            .tags(None)?
-            .into_iter()
-            .filter(|t| t.subject == subject)
-            .collect())
-    }
-
-    /// One person's messages from every room they share with the bot, oldest
-    /// first. Merged by time rather than concatenated: a persona built from all
-    /// of one room and then all of another reads like two people.
-    pub fn lines_for_subject(
-        &self,
-        subject: &str,
-        from_ms: i64,
-        to_ms: i64,
-        offset_secs: i64,
-    ) -> Result<Vec<String>, String> {
-        let mut all = Vec::new();
-        for tag in self.tags_of(subject)? {
-            all.extend(self.window(&tag, from_ms, to_ms)?);
-        }
-        all.sort_by_key(|r| r.ts);
-        Ok(all.iter().map(|r| render(r, offset_secs)).collect())
-    }
-
-    pub fn count_of(&self, subject: &str) -> Result<usize, String> {
-        let mut n = 0;
-        for tag in self.tags_of(subject)? {
-            n += self.count(&tag)?;
-        }
-        Ok(n)
-    }
-
     /// Every tag the corpus holds, or only one group's.
     pub fn tags(&self, group: Option<&str>) -> Result<Vec<Tag>, String> {
         let mut out = Vec::new();
@@ -448,7 +411,7 @@ mod tests {
                 "Someone",
                 &Reply {
                     ts: 1_700_000_000_000,
-                    text: "said something".into(),
+                    text: format!("said something in {}", t.group),
                 },
             )
             .unwrap();
@@ -458,14 +421,9 @@ mod tests {
         // the two rooms do not see each other
         assert_eq!(c.count(&here).unwrap(), 1);
 
-        // one identity, read across rooms, in time order
-        assert_eq!(c.tags_of("UUID-ONE-HERE").unwrap().len(), 2);
-        assert_eq!(c.count_of("UUID-ONE-HERE").unwrap(), 2);
-        assert_eq!(c.count_of("UUID-TWO-HERE").unwrap(), 1);
-        let merged = c
-            .lines_for_subject("UUID-ONE-HERE", 0, 1_900_000_000_000, 0)
-            .unwrap();
-        assert_eq!(merged.len(), 2, "both rooms, one list");
+        let lines = c.lines(&here, 0, 1_900_000_000_000, 0).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("GROUP-ONE") && !lines[0].contains("GROUP-TWO"));
 
         assert_eq!(c.forget("UUID-ONE-HERE").unwrap(), 2);
         assert_eq!(c.count(&here).unwrap(), 0);

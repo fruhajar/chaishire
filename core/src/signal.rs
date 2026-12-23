@@ -106,6 +106,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
         let sender = first_str(env, &["sourceNumber", "source", "sourceUuid"])?;
         let thread = match group_id(dm) {
             Some(id) => Thread::Group(id),
+            None if !dm["groupInfo"].is_null() => return None,
             None => Thread::Dm(sender.clone()),
         };
         return Some(Incoming {
@@ -145,6 +146,7 @@ pub fn parse_envelope(env: &Value, account: &str) -> Option<Incoming> {
     }
     let thread = match group_id(sent) {
         Some(id) => Thread::Group(id),
+        None if !sent["groupInfo"].is_null() => return None,
         None => {
             let dest = first_str(
                 sent,
@@ -274,7 +276,11 @@ fn message_and_mentions(msg: &Value) -> (String, Vec<String>) {
         let (Some(start), Some(len), Some(id)) = (
             offset("start"),
             offset("length"),
-            first_str(row, &["number", "uuid"]),
+            row["uuid"]
+                .as_str()
+                .filter(|id| is_aci(id))
+                .map(str::to_ascii_lowercase)
+                .or_else(|| first_str(row, &["number", "uuid"])),
         ) else {
             return plain();
         };
@@ -320,8 +326,7 @@ fn message_and_mentions(msg: &Value) -> (String, Vec<String>) {
 /// name. No offset arithmetic, which is just as well, because Signal's `start`
 /// is in UTF-16 units.
 ///
-/// `None` drops that placeholder, which is what the bot's own mention gets: it
-/// is the address rather than part of the message. Everybody else's has to stay,
+/// `None` drops a leading address for dispatch. Inline mentions have to stay,
 /// and deleting them was a real bug: "@Jerry, you came to confront me" reached
 /// the model as ", you came to confront me", which in a room where several
 /// people are talking reads as being addressed, and the model answered as
@@ -390,6 +395,7 @@ fn group_id(msg: &Value) -> Option<String> {
     msg.get("groupInfo")?
         .get("groupId")?
         .as_str()
+        .filter(|id| !id.is_empty() && *id != crate::persona::EVERY_ROOM)
         .map(str::to_string)
 }
 
@@ -643,6 +649,20 @@ mod tests {
             "@A and"
         );
         assert_eq!(render_mentions("no mentions here", &[]), "no mentions here");
+    }
+
+    #[test]
+    fn authenticated_tag_wins_over_a_stale_number_and_bad_groups_never_become_dms() {
+        let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mut env = json!({"sourceNumber":"+15551000001","timestamp":4,
+            "dataMessage":{"message":"\u{fffc} /reset","groupInfo":{"groupId":"room"},
+            "mentions":[{"number":ME,"uuid":other,"start":0,"length":1}]}
+        });
+        assert_eq!(parse_envelope(&env, ME).unwrap().mentions, [other]);
+        for id in ["*", ""] {
+            env["dataMessage"]["groupInfo"]["groupId"] = json!(id);
+            assert!(parse_envelope(&env, ME).is_none());
+        }
     }
 
     #[test]
