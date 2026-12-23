@@ -7,6 +7,26 @@ Still 0.x because the configuration and the on-disk formats are provisional:
 the sealed log, the analysis database and the persona vault have all changed
 shape inside the last month, and nobody should build on them yet.
 
+## [0.31.0] 2026-12-23
+
+### Changed
+
+- Group replies, prompts and profiles reworked by hajekad (PR #2): one Signal
+  identity for chat, tasks and vision, clearer separation of who is addressed,
+  quoted and speaking, and a review of likely repetitions.
+- A mention that carries both a number and a UUID is matched by the UUID (PR #2).
+- `persona.across_groups = true` loads as false. Personas built with it stay on
+  disk, unread, until `/forget me` (PR #2).
+- Unknown top-level config keys are refused (PR #2).
+
+### Fixed
+
+- A wrong `signal.uuid` made the bot ignore its own tags once the UUID decided,
+  and answer to whoever the UUID belonged to. signal-cli's own record now wins,
+  and a mismatch is reported at startup.
+- With `signal.uuid` empty, a single-account daemon could give the bot its phone
+  number identity (PNI) instead of its account UUID, which no mention matches.
+
 ## [0.30.0] 2026-12-20
 
 Conversation memory ported from signal-bot-crawly by hajekad (PR #1), with
@@ -68,4 +88,3 @@ optional Cargo feature is an open question.
   in the port, and tested as such.
 - The owner's own-device messages in a DM are not logged, and `/summarize` from
   that device is refused.
-- Live Signal and a deployed llama.cpp have not been tried with this version.
