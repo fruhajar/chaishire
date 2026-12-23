@@ -437,14 +437,25 @@ impl<'a> Bot<'a> {
         if let Some(v) = &bot.vault {
             bot.metrics.set("chai_personas", &[], v.count() as f64);
         }
-        if bot.uuid.is_empty() {
-            match bot.ask_own_uuid() {
-                Some(_) => println!("[chai] account uuid resolved"),
-                None => eprintln!(
-                    "[chai] could not learn this account's uuid; set signal.uuid or \
-                     mentions by uuid will not match"
-                ),
+        // signal-cli's own record wins over the config: a stale signal.uuid makes
+        // the bot ignore its own tags, or answer to somebody else's.
+        match bot.ask_own_uuid() {
+            Some(uuid) => {
+                if bot.uuid.is_empty() {
+                    println!("[chai] account uuid resolved");
+                } else if !bot.uuid.eq_ignore_ascii_case(&uuid) {
+                    eprintln!(
+                        "[chai] signal.uuid is not this account's; using the one signal-cli \
+                         has. Correct or clear signal.uuid"
+                    );
+                }
+                bot.uuid = uuid;
             }
+            None if bot.uuid.is_empty() => eprintln!(
+                "[chai] could not learn this account's uuid; set signal.uuid or \
+                 mentions by uuid will not match"
+            ),
+            None => eprintln!("[chai] could not check signal.uuid against signal-cli"),
         }
         if let Some(name) = bot.own_profile().or_else(|| cfg.account_label(&bot.uuid)) {
             cfg.llm.account.bind(name);
@@ -498,45 +509,40 @@ impl<'a> Bot<'a> {
     }
 
     /// signal-cli knows it, so asking beats a config knob that is wrong by
-    /// default. Not every daemon implements listAccounts (ours answers
-    /// "Method not implemented"), so getUserStatus on our own number is the
-    /// fallback. `uuid` on older daemons, `aci` on newer ones.
-    fn ask_own_uuid(&mut self) -> Option<String> {
-        let account = self.cfg.signal.account.clone();
-        let pick = |v: &Value, queried_number: bool| -> Option<String> {
-            let rows = v.as_array()?;
-            let mut matching = rows.iter().filter(|a| {
-                let n = a.get("number").and_then(Value::as_str);
-                n == Some(account.as_str()) || (queried_number && rows.len() == 1 && n.is_none())
-            });
+    /// default. A single-account daemon does not implement listAccounts, so the
+    /// fallback is its local contact record for our own number. Not
+    /// getUserStatus: that can report the phone number identity (PNI) as
+    /// `uuid`, and mentions carry the account identity (ACI).
+    fn ask_own_uuid(&self) -> Option<String> {
+        let account = self.cfg.signal.account.as_str();
+        let pick = |v: &Value| -> Option<String> {
+            let mut matching = v
+                .as_array()?
+                .iter()
+                .filter(|a| a["number"].as_str() == Some(account));
             let row = matching.next()?;
             if matching.next().is_some() {
                 return None;
             }
-            ["uuid", "aci", "uuidOrNumber"]
+            ["uuid", "aci"]
                 .iter()
-                .filter_map(|k| row.get(*k).and_then(Value::as_str))
+                .filter_map(|k| row[*k].as_str())
                 .find(|s| crate::signal::is_aci(s))
                 .map(str::to_ascii_lowercase)
         };
 
-        for (method, params) in [
+        [
             ("listAccounts", Value::Null),
-            ("getUserStatus", json!({"recipient": [account.clone()]})),
-        ] {
-            let call = self.rpc.lock().expect("rpc lock").call(method, params);
-            match call {
-                Ok(v) => {
-                    if let Some(uuid) = pick(&v, method == "getUserStatus") {
-                        self.uuid = uuid.clone();
-                        return Some(uuid);
-                    }
-                    eprintln!("[chai] {method} gave no uuid");
-                }
-                Err(_) => eprintln!("[chai] {method} failed"),
-            }
-        }
-        None
+            (
+                "listContacts",
+                json!({"recipient": [account], "allRecipients": true}),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(method, params)| {
+            let found = self.rpc.lock().expect("rpc lock").call(method, params);
+            found.ok().as_ref().and_then(pick)
+        })
     }
 
     /// One worker, so a chat reply and a picture never compute at the same

@@ -142,6 +142,8 @@ fn fake_signal_interleaved(
     // it cannot resolve: named in the test, so no other caller changes.
     let refuse_quotes = name.contains("refuse-quote");
     let profile = name == "card";
+    // A single-account daemon: no listAccounts, and getUserStatus gives the PNI.
+    let single = name == "stale-uuid";
     let handle = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
@@ -159,7 +161,13 @@ fn fake_signal_interleaved(
             let quoted = !req["params"]["quoteTimestamp"].is_null();
             tx.send(req).unwrap();
             // listAccounts is asked once at startup to learn the bot's own uuid
-            let result = if method == "listAccounts" {
+            let result = if single && method == "listContacts" {
+                r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
+                    .to_string()
+            } else if single && method == "getUserStatus" {
+                r#"[{"number":"+420111222333","uuid":"99999999-2222-3333-4444-555555555555"}]"#
+                    .to_string()
+            } else if method == "listAccounts" {
                 r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
                     .to_string()
             } else if method == "listContacts" && profile {
@@ -173,6 +181,10 @@ fn fake_signal_interleaved(
             let res = if refuse_quotes && method == "send" && quoted {
                 format!(
                     r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"no quote"}},"id":{id}}}"#
+                )
+            } else if single && method == "listAccounts" {
+                format!(
+                    r#"{{"jsonrpc":"2.0","error":{{"code":-32601,"message":"Method not implemented"}},"id":{id}}}"#
                 )
             } else {
                 format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#)
@@ -1100,6 +1112,67 @@ fn the_account_uuid_is_learned_from_the_daemon() {
     }
     assert!(methods.contains(&"listAccounts".to_string()), "{methods:?}");
     let _ = std::fs::remove_dir_all(log_dir("uuid"));
+}
+
+/// A signal.uuid that belongs to somebody else in the room: their tag is not
+/// ours, and our own tag, number and uuid both present, still is.
+#[test]
+fn a_stale_configured_uuid_loses_to_signal_clis_own_record() {
+    let group = "Z3JvdXA=";
+    let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let tagged = |ts: i64, text: &str, mention: Value| {
+        serde_json::json!({"jsonrpc":"2.0","method":"receive","params":{"envelope":{
+            "sourceNumber":"+420999888777","timestamp":ts,
+            "dataMessage":{"timestamp":ts,"message":format!("\u{FFFC} {text}"),
+                "groupInfo":{"groupId":group},"mentions":[mention]}
+        }}})
+        .to_string()
+    };
+    let (llm_url, asked, _llm) = fake_llm("pong");
+    let (socket, requests, _signal) = fake_signal_seq(
+        "stale-uuid",
+        vec![
+            tagged(
+                1700000011000,
+                "theirs",
+                serde_json::json!({"uuid":other,"start":0,"length":1}),
+            ),
+            tagged(
+                1700000012000,
+                "ours",
+                serde_json::json!({"number":"+420111222333",
+                    "uuid":"11111111-2222-3333-4444-555555555555","start":0,"length":1}),
+            ),
+        ],
+    );
+    let cfg = config_extra(
+        "stale-uuid",
+        &socket,
+        &llm_url,
+        &format!(
+            "allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false\nuuid = \"{other}\""
+        ),
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    assert!(asked.try_recv().is_err(), "somebody else's tag is not ours");
+    bot.run_once().unwrap();
+
+    let body = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("our own tag is answered");
+    let last = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(last.contains("ours"), "{last}");
+    let methods: Vec<_> = requests
+        .try_iter()
+        .map(|r| r["method"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        !methods.contains(&"getUserStatus".to_string()),
+        "{methods:?}"
+    );
+    let _ = std::fs::remove_dir_all(log_dir("stale-uuid"));
 }
 
 #[test]

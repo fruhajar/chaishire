@@ -165,8 +165,8 @@ pub struct Signal {
     /// to the bot, so set this false.
     #[serde(default = "yes")]
     pub trigger_in_dm: bool,
-    /// Own account UUID. Only needed to match @mentions that carry no number;
-    /// `signal-cli listAccounts` prints it.
+    /// Own account UUID, used only when signal-cli cannot supply it at startup.
+    /// Its own record wins over this.
     #[serde(default)]
     pub uuid: String,
     /// Answer in groups only when the account is @mentioned. The trigger word

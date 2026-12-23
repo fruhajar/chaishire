@@ -36,8 +36,8 @@ mention_only = false
 # disables the command.
 stay_minutes = 10
 stay_max_minutes = 30
-# Own account UUID, only needed when a client sends mentions without a number.
-# `signal-cli listAccounts` prints it. A mention that matches nothing is logged.
+# Own account UUID. Leave it empty: the bot asks signal-cli at startup, and that
+# answer wins over this. Only used if the lookup fails.
 uuid = ""
 
 # Answer in a group as a reply to the message that asked, so the question and
