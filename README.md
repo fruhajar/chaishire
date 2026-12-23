@@ -27,11 +27,12 @@ iteration 2 will try:
   its own number, or a                                   |    |   `--- SearXNG
   linked device on yours      HTTP /v1/chat/completions --'    |        (optional)
                                       |                        |
-                                llama-server          JSONL message log
+                                llama-server          sealed message log
                                                       (for /summarize)
 ```
 
-`chaishire` is about 2300 lines of Rust over `serde`, `serde_json` and `toml`. No
+`chaishire` is about 19,000 lines of Rust, tests included, and few direct
+dependencies: `serde`, TOML, the encryption and the optional sentence encoder. No
 async runtime, no HTTP crate, no TLS: every socket it opens is on loopback or a
 unix path, and the one that leaves the box is signal-cli's, which brings its own
 encryption.
@@ -45,7 +46,7 @@ encryption.
 - **Or riding on your own number**, as a linked device, where Note to Self
   becomes a private command channel and the trigger word `chai` gates everything
   else. Both modes are config, not code.
-- Eleven slash commands, from `/joke` to `/summarize`, listed below.
+- Twelve slash commands, from `/joke` to `/summarize`, listed below.
 - **Everything it writes down is encrypted at rest**, and it refuses to start
   without a key rather than log in the clear.
 - Logs what it sees so `/summarize` can look back further than the few turns it
@@ -451,8 +452,9 @@ worth reading before `persona.enabled = true`.
 What the code enforces, so that none of it rests on good intentions: group
 threads only, a person's own messages only, never merged across groups, never
 shown to anybody but the person themselves (the text comes back as a one-to-one
-message, and the room sees only that something was built), and the group is told
-once in the room before the first persona in it is built. `/forget me` deletes every persona
+message, and the room sees only that something was built). The bot does not
+announce the feature: `/persona terms` prints what is kept, and telling the room
+is the operator's job. `/forget me` deletes every persona
 of that sender in every group, removes their messages from the log day files, and
 adds them to an exclusion list the log writer consults on every append. The lines
 are gone, not flagged.
@@ -816,9 +818,10 @@ A mention is the address, so the trigger word stops working in those groups, and
 `@Chaishire /news prague trams` is how a command is sent. Mentions arrive as a
 separate array with a U+FFFC placeholder in the body, which the bot strips before
 the model sees it. Clients vary in whether they identify the mentioned account by
-number or by UUID. The bot asks the daemon for its own UUID at startup, so this
-usually needs nothing; `signal.uuid` overrides it if that lookup fails, and the
-startup line says which happened.
+number or by UUID, and the UUID decides when both are there. The bot asks the
+daemon for its own UUID at startup, so leave `signal.uuid` empty; it is used only
+if that lookup fails, and one that disagrees with signal-cli is reported and
+ignored.
 
 The other knob, for a bot whose number people DM directly, is
 `trigger_in_dm = false`. Prefer it over `trigger = ""`, which would also make the
@@ -1021,7 +1024,7 @@ re-downloading. `model-try.sh --add /path/to.gguf` load-tests one the same way.
 ## Tests
 
 ```sh
-cargo test --workspace      # 115 tests
+cargo test --workspace      # 225 tests, 5 of them opt-in
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
@@ -1063,9 +1066,8 @@ message until it was fixed), mentions inside quotes, the chunked HTTP decoder
 against multibyte boundaries and malformed framing, civil-date arithmetic and
 window parsing, log retention and file permissions, and every command's rendering.
 
-Verified against the real thing as of 2026-12-06: signal-cli delivery, a real
-model, real Signal messages in a group and a DM. What is still unverified is
-SearXNG, so `/news` and `/fact-check` have never run against a live instance.
+Deployed and used live as of 2026-12-23: signal-cli delivery, a real model, real
+Signal conversations, and the commands, search included.
 
 ## Where it goes next
 
