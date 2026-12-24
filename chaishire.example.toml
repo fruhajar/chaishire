@@ -11,7 +11,7 @@ socket = "$XDG_RUNTIME_DIR/signal-cli/socket"
 self_chat = true
 trigger_in_self = false
 
-# Everywhere else needs the trigger word first, and the thread must be listed.
+# Allowed groups accept a mention or the trigger unless mention_only is on.
 trigger = "chai"
 # false when the bot has its own number: every DM to it is already addressed to
 # it, so a trigger word only gets in the way. Leave true on a linked device,
@@ -79,8 +79,8 @@ task_temperature = 0.2
 max_tokens = 200
 # How much of a thread the model sees. Past either limit the history is cut back
 # to half at once, not by one turn per message: between cuts it only grows at the
-# end, so the server's cached copy of it stays valid and each reply pays for its
-# own new turn. The token limit is what catches a few long pasted messages.
+# end, keeping the prefix eligible for reuse. Check actual hits in the journal.
+# The token limit catches a few long pasted messages.
 history_turns = 8             # user+assistant pairs, at most
 history_tokens = 2400         # as the model counts them; 0 for no limit
 context_tokens = 8192         # llama-server context per slot, including generation
@@ -125,31 +125,24 @@ reply = "Go on. If it is a fact I will look it up. If it is gossip I will simply
 user = "do you know anything about that?"
 reply = "No. Only what is in my weights or in front of me."
 
-# Everything the bot sees is appended here, one JSONL file per local day, so
-# /summarize can look further back than the few turns kept in memory. This holds
-# other people's messages: the directory is 0700, the files 0600, and
-# retention_days is enforced on startup and whenever the day file rolls.
+# The encrypted log stores eligible messages in one .chai file per local day.
+# Directory mode 0700, files 0600. A message need not get a reply to be logged.
 [store]
 enabled = true
-# Which threads reach the disk. "groups" is the default: a group transcript is
-# already shared with everyone in that group, so logging it tells nobody
-# anything new, while a one-to-one message is shared with nobody and stays in
-# memory only. "all" includes DMs and Note to Self, "none" is the same as
-# enabled = false.
+# The default includes groups outside allow_groups. New members may be able
+# to summarize messages from before they joined. "all" adds Note to Self and
+# DMs with an account UUID. "none" excludes every thread.
 scope = "groups"
 dir = "$HOME/.local/state/chaishire/log"
 retention_days = 14
-# Chars of transcript handed to the model per /summarize, oldest dropped first.
+# Characters per summary chunk. max_chunks limits how many chunks are used.
 # Prefill is 50-150 tok/s here, so 4000 chars is 10-20s before the first word.
 summary_chars = 4000
 
 # The bot's own character, read from a Tavern character card (.card, .png with
 # the JSON in a text chunk, or .json). One personality for the whole run: there
-# is nothing to switch, which is what lets the system turn be assembled once at
-# startup and stay byte-identical for every message. On four cores that matters
-# more than it sounds: prefill is three to five times the cost of decode, so a
-# system prompt that moves is the most expensive thing a feature can do here.
-#
+# is no per-room switch. Changing the card takes effect on restart. A stable
+# system turn lets the server reuse a prefix when the model supports it.
 # The card's description, personality and scenario become the system prompt,
 # with [llm] system as the base that {{original}} stands for. Its mes_example
 # blocks replace [[llm.examples]]. Its character_book entries and its
@@ -193,11 +186,9 @@ user_label = "the person you are talking to"
 catchphrase_gap = 5
 catchphrase_chance = 0.35
 
-# Encryption at rest. Everything the bot writes down is sealed with this key:
-# the message log, the analysis database, every persona and every card. Without
-# a key it refuses to start rather than write anybody's messages in the clear,
-# which is what required = true means. `chaishire --keygen` writes one.
-#
+# The database key seals the log, corpus, profiles and generated persona cards.
+# With required = true a missing key prevents startup. With false and no key,
+# persistent logging and personas are off. `chaishire --keygen` writes a key.
 # The key is tried in three places, in this order: a systemd credential, which
 # systemd can seal to this machine's TPM; $CHAI_DB_KEY; then the key file. Only
 # the first is not handed over with the disk. See docs/encryption.md.
@@ -207,27 +198,19 @@ env = "CHAI_DB_KEY"
 credential = "chai-db-key"
 required = true
 
-# Personas compacted from the group logs, off by default. Turning this on is a
-# decision about the people in those groups and not a tuning knob: a persona is
-# a short profile of somebody, inferred from what they wrote without their
-# having asked for it, and it outlives the retention window the messages
-# themselves get. Read docs/personas.md before setting this true.
-#
-# What the code enforces, so it does not rest on good intentions: group threads
-# only, one person's own messages only, never merged across groups, never shown
-# to anyone but the person themselves, and the group is told once before the
-# first persona in it is built. /forget me deletes the persona, removes that
-# sender's messages from the log and stops collecting.
+# Profiles are built from each sender's own group messages in the separate
+# analysis corpus. Collection starts without a notice, even in logged groups
+# outside allow_groups. Tell people before enabling it. /persona terms explains
+# the scope and /forget me opts out. See docs/personas.md for retention.
 [persona]
 enabled = false
 dir = "$HOME/.local/state/chaishire/personas"
-# How far back a build reads. store.retention_days is the real bound: nothing
-# older than that is on disk to read.
+# A manual refresh rebuilds from this window in the corpus, not the log.
 window_days = 30
 # Below this a persona is a guess about a person from a handful of lines.
 min_messages = 20
-# The three sizes, in tokens counted by llama.cpp's /tokenize rather than
-# estimated from characters. Each is compacted from the one above it.
+# Target tokens per size. The builder uses /tokenize if available, otherwise
+# a character estimate. Each size is compacted from the one above it.
 large_tokens = 2000
 medium_tokens = 1000
 small_tokens = 200
@@ -239,15 +222,9 @@ max_chunks = 4
 attempts = 2
 # Legacy setting. Profiles always use this room's own messages and names.
 across_groups = false
-# Send the small persona with every reply in a group. Off until the cost is
-# measured: it is 200 tokens of prefill per message, and the cached prefix then
-# belongs to one speaker rather than to the thread.
+# Include the speaker's small profile in the live group turn, not the prefix.
 in_replies = false
-# The analysis database: each person's own replies filed under their tag, sealed
-# with the key above. It is separate from the log because it is the one store
-# that deliberately keeps longer than store.retention_days, and this number is
-# the real answer to "how long does the bot remember you". Enforced on startup
-# and once a day after that.
+# Source retention is independent of the log. Built profiles can outlive both.
 corpus_dir = "$HOME/.local/state/chaishire/corpus"
 corpus_retention_days = 180
 # A persona older than this is revised, not rebuilt: from itself plus whatever

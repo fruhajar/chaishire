@@ -1,11 +1,15 @@
 # Encryption at rest
 
-Everything the bot writes down is sealed: the message log, the analysis
-database, every persona and every card. One key, one primitive, and no file in
-the state directory that holds message text in the clear.
+The message log, analysis corpus, persona vault and generated persona cards
+are sealed with the database key. By default `crypt.required = true` refuses
+startup without a key. With `required = false` and no key, persistent logging
+and personas are off. There is no plaintext logging mode in the running bot.
 
-This is not optional by default. `crypt.required = true` ships that way, and
-without a key the bot refuses to start instead of logging in the clear.
+This does not encrypt the operating system, configuration, installed character
+card, Signal downloads, journal or cards deliberately exported in the clear.
+Some video previews briefly require a 0600 temporary copy of the input.
+The queue and unsent drafts use a separate process-only key and do not survive
+a restart.
 
 ## Threat model
 
@@ -95,9 +99,8 @@ the open failing. A tampering oracle is avoided by giving every failure the same
 message: wrong key, wrong place and edited bytes are indistinguishable to a
 caller.
 
-File names are FNV digests of the group and sender ids. That is not a secret and
-is not meant to be one: it keeps text that arrived over the network out of path
-names. The contents are what keep the name private.
+Day files use dates. Corpus and profile file names use digests of group and
+sender IDs to keep arbitrary input out of paths. These names are not secrets.
 
 Records that will not open are counted and reported rather than silently
 skipped, because silently skipping is how an edited file looks clean. A torn tail,
