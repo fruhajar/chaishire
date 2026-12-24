@@ -89,6 +89,8 @@ pub struct Graph {
     account: [String; 2],
     hash: RandomState,
     nodes: BTreeMap<i64, Node>,
+    // Unambiguous nodes and their term lengths after the reset boundary.
+    corpus: (usize, usize),
     /// Only references to the sealed messages that supplied profile names.
     named: HashMap<u64, BTreeSet<i64>>,
     words: HashMap<u64, Vec<i64>>,
@@ -118,6 +120,7 @@ impl Graph {
             hash: RandomState::new(),
             day,
             nodes: BTreeMap::new(),
+            corpus: (0, 0),
             named: HashMap::new(),
             words: HashMap::new(),
             children: HashMap::new(),
@@ -161,12 +164,13 @@ impl Graph {
         self.boundary = self.boundary.max(ts);
         self.semantic = Default::default();
         self.bridges = Default::default();
-        for &id in self
-            .nodes
-            .keys()
-            .filter(|&&id| id > self.boundary && !self.ambiguous.contains(&id))
-        {
-            self.semantic.enqueue(id);
+        self.corpus = (0, 0);
+        for (&id, node) in &self.nodes {
+            if id > self.boundary && !self.ambiguous.contains(&id) {
+                self.corpus.0 += 1;
+                self.corpus.1 += node.terms.len().max(1);
+                self.semantic.enqueue(id);
+            }
         }
         self.pending.clear();
         self.offset = 0;
@@ -622,7 +626,10 @@ impl Graph {
                     raw.get(old.text_start..) == Some(text.as_bytes()) && old.caption == caption
                 })
             {
-                self.ambiguous.insert(ts);
+                if self.ambiguous.insert(ts) && ts > self.boundary {
+                    self.corpus.0 -= 1;
+                    self.corpus.1 -= old.terms.len().max(1);
+                }
                 self.semantic.remove(ts);
                 self.rebuild_bridges(crate::semantic::Method::Validated);
             }
@@ -654,8 +661,12 @@ impl Graph {
                 .or_default()
                 .insert(ts);
         }
-        if ts > self.boundary && !text.trim().is_empty() {
-            self.semantic.enqueue(ts);
+        if ts > self.boundary {
+            self.corpus.0 += 1;
+            self.corpus.1 += terms.len().max(1);
+            if !text.trim().is_empty() {
+                self.semantic.enqueue(ts);
+            }
         }
         self.nodes.insert(
             ts,
@@ -860,24 +871,31 @@ impl Graph {
         near
     }
 
+    // Normally only the live message needs subtracting. A replay must not
+    // let newer messages affect even the weights of older search results.
+    fn corpus_before(&self, ts: i64) -> (usize, usize) {
+        let (mut count, mut length) = self.corpus;
+        for (&id, node) in self.nodes.range(ts..) {
+            if id > self.boundary && !self.ambiguous.contains(&id) {
+                count -= 1;
+                length -= node.terms.len().max(1);
+            }
+        }
+        (count, length)
+    }
+
     fn rank(&self, inc: &Incoming, query: &str, recent: &HashSet<i64>, path: &[i64]) -> Vec<i64> {
         if inc.timestamp <= self.boundary || self.until <= crate::clock::now_ms() {
             return Vec::new();
         }
         let visible = |id| id > self.boundary && id < inc.timestamp && self.node(id).is_some();
         let eligible = |id| visible(id) && !recent.contains(&id);
-        let mut corpus = 0.;
-        let mut length = 0.;
-        for (&id, node) in self.nodes.range(self.boundary + 1..inc.timestamp) {
-            if !self.ambiguous.contains(&id) {
-                corpus += 1.;
-                length += node.terms.len().max(1) as f64;
-            }
-        }
-        if corpus == 0. {
+        let (count, length) = self.corpus_before(inc.timestamp);
+        if count == 0 {
             return vec![];
         }
-        let average = length / corpus;
+        let corpus = count as f64;
+        let average = length as f64 / corpus;
         let words: BTreeSet<_> = self.words_in(query).collect();
         let terms = self.terms(query);
         let mut literal = Scores::new();
@@ -1335,6 +1353,22 @@ mod tests {
             attachments: vec![],
             mentions: vec![],
         }
+    }
+
+    #[test]
+    fn ranking_totals_exclude_future_reset_and_ambiguous_rows() {
+        let mut g = Graph::new("today".into()).unwrap();
+        for ts in [3, 1, 2, 2] {
+            g.load(json!({"ts":ts,"sender":"alice","text":"red bus"}));
+        }
+        assert_eq!(g.corpus_before(3), (2, 6));
+        g.reset(1);
+        assert_eq!(g.corpus_before(3), (1, 3));
+        for ts in [1, 2, 2] {
+            g.load(json!({"ts":ts,"sender":"bob","text":"blue"}));
+        }
+        assert_eq!(g.corpus_before(3), (0, 0));
+        assert_eq!(g.corpus_before(4), (1, 3));
     }
 
     fn bridge_fixture(rows: &[(&str, usize)]) -> Graph {

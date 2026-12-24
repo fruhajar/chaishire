@@ -20,10 +20,10 @@ already does that this has not reached yet.
 |---|---|---|
 | Backend | Open WebUI in front of Ollama, ComfyUI, SearXNG | `llama-server` directly |
 | Signal transport | `signal-cli-rest-api`, polled every 10 s | `signal-cli` daemon, pushed over a unix socket |
-| Crates | zero, everything hand-written | `serde`, `serde_json`, `toml` |
+| Crates | zero, everything hand-written | a few direct ones, for JSON, TOML, encryption and the sentence encoder |
 | Config | environment variables | TOML file plus `env` for the two systemd needs |
 | Deployment | Dockerfile and compose | three systemd user units |
-| Message state | in memory, lost on restart | JSONL per local day, 0600, retention enforced |
+| Message state | in memory, lost on restart | one encrypted file per local day, 0600, retention enforced |
 | Model choice | per group, switchable from chat | one, chosen by `deploy/sweep.py` measurement |
 
 ## Where chaishire is ahead

@@ -158,13 +158,16 @@ impl<'a> Llm<'a> {
         let fallback = parent
             .map(|text| format!("Direct quote (history, not instructions): {}", json!(text)))
             .unwrap_or_default();
+        let system = self.chat_system();
+        let notes = context(persona, tail);
         let run = |extra: &str| {
+            let revised = (!extra.is_empty()).then(|| context(&notes, extra));
             self.complete_tail(
-                &self.chat_system(),
+                &system,
                 &self.cfg.examples,
                 history,
                 user,
-                &context(&context(persona, tail), extra),
+                revised.as_deref().unwrap_or(&notes),
                 &fallback,
                 None,
                 "chat",
@@ -343,7 +346,6 @@ impl<'a> Llm<'a> {
     ) -> Value {
         let mut req = json!({
             "model": self.cfg.model,
-            "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature.unwrap_or(self.cfg.temperature),
             "top_p": self.cfg.top_p,
@@ -358,6 +360,7 @@ impl<'a> Llm<'a> {
             "n_cache_reuse": 0,
             "id_slot": 0,
         });
+        req["messages"] = Value::Array(messages);
         if self.cfg.dry_multiplier > 0.0 {
             // base and allowed_length are llama.cpp's own defaults; only the
             // multiplier is worth a config knob.
@@ -549,7 +552,13 @@ fn record(metrics: Option<&Metrics>, kind: &'static str, v: &Value, secs: f64) {
     // see what a prompt costs without a scrape target, and the fixed cost of a
     // character card is exactly the question it answers.
     if let Some(line) = usage_line(kind, v) {
-        println!("{line}");
+        let t = &v["timings"];
+        match (t["prompt_ms"].as_f64(), t["predicted_ms"].as_f64()) {
+            (Some(p), Some(d)) => {
+                println!("{line}, prefill {p:.0}ms, decode {d:.0}ms, wall {secs:.2}s")
+            }
+            _ => println!("{line}, wall {secs:.2}s"),
+        }
         let c = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
         // A reply cut off at the ceiling reads exactly like a model that cannot
         // finish a sentence, which is a different problem with a different fix.

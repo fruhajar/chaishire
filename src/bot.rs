@@ -164,7 +164,7 @@ impl Typing {
                 |g| Thread::Group(g.into()),
             );
         let key = (thread, who.into());
-        let grace = now + Duration::from_secs(10);
+        let grace = now + Duration::from_secs(1);
         self.0.retain(|_, until| *until > now);
         match typing["action"].as_str() {
             Some("STARTED") => {
@@ -241,6 +241,8 @@ fn open<T: serde::de::DeserializeOwned>(key: &Key, kind: &str, bytes: &[u8]) -> 
     serde_json::from_slice(&key.open(kind, bytes)?).map_err(|e| e.to_string())
 }
 
+/// One deadline for the whole batch, even when corrections keep arriving.
+const BURST_MS: i64 = 1000;
 /// Heartbeat for the things that have to happen on time rather than cheaply.
 const TICK: Duration = Duration::from_secs(20);
 /// With this many messages still waiting, the worker stops answering ordinary
@@ -437,34 +439,61 @@ impl<'a> Bot<'a> {
         if let Some(v) = &bot.vault {
             bot.metrics.set("chai_personas", &[], v.count() as f64);
         }
-        if bot.uuid.is_empty() {
-            match bot.ask_own_uuid() {
-                Some(_) => println!("[chai] account uuid resolved"),
-                None => eprintln!(
-                    "[chai] could not learn this account's uuid; set signal.uuid or \
-                     mentions by uuid will not match"
-                ),
+        bot.resolve_account();
+        bot
+    }
+
+    fn resolve_account(&mut self) {
+        // signal-cli's own record wins over the config: a stale signal.uuid makes
+        // the bot ignore its own tags, or answer to somebody else's.
+        let account = &self.cfg.signal.account;
+        let mut rpc = self.rpc.lock().expect("rpc lock");
+        let accounts = rpc.call("listAccounts", Value::Null);
+        let contacts = rpc.call(
+            "listContacts",
+            json!({"recipient":[account],"allRecipients":true}),
+        );
+        drop(rpc);
+        // getUserStatus may return the phone identity (PNI), not the ACI in tags.
+        let uuid = accounts
+            .iter()
+            .chain(&contacts)
+            .find_map(|rows| Self::own_uuid(rows, account));
+        if uuid.is_none() {
+            match &contacts {
+                Err(e) => eprintln!("[chai] listContacts failed: {e}"),
+                Ok(_) => eprintln!("[chai] listContacts gave no unambiguous account UUID"),
             }
         }
-        if let Some(name) = bot.own_profile().or_else(|| cfg.account_label(&bot.uuid)) {
-            cfg.llm.account.bind(name);
+        match uuid {
+            Some(uuid) => {
+                if self.uuid.is_empty() {
+                    println!("[chai] account uuid resolved");
+                } else if !self.uuid.eq_ignore_ascii_case(&uuid) {
+                    eprintln!(
+                        "[chai] signal.uuid is not this account's; using the one signal-cli \
+                         has. Correct or clear signal.uuid"
+                    );
+                }
+                self.uuid = uuid;
+            }
+            None if self.uuid.is_empty() => eprintln!(
+                "[chai] could not learn this account's uuid; set signal.uuid or \
+                 mentions by uuid will not match"
+            ),
+            None => eprintln!("[chai] could not check signal.uuid against signal-cli"),
         }
-        bot
+        let name = contacts
+            .ok()
+            .and_then(|rows| self.own_profile(&rows))
+            .or_else(|| self.cfg.account_label(&self.uuid));
+        self.cfg.llm.account.bind(name);
     }
 
     /// Only the self-hoster's profile can supply the account's live name.
     /// A tag, a contact nickname or a selected character cannot change it.
-    fn own_profile(&self) -> Option<String> {
+    fn own_profile(&self, contacts: &Value) -> Option<String> {
         let number = &self.cfg.signal.account;
-        let contacts = self
-            .rpc
-            .lock()
-            .expect("rpc lock")
-            .call(
-                "listContacts",
-                json!({"recipient":[number],"allRecipients":true}),
-            )
-            .ok()?;
         let mut rows = contacts.as_array()?.iter().filter(|row| {
             if self.uuid.is_empty() {
                 row["number"].as_str() == Some(number.as_str())
@@ -497,46 +526,20 @@ impl<'a> Bot<'a> {
         Arc::clone(&self.metrics)
     }
 
-    /// signal-cli knows it, so asking beats a config knob that is wrong by
-    /// default. Not every daemon implements listAccounts (ours answers
-    /// "Method not implemented"), so getUserStatus on our own number is the
-    /// fallback. `uuid` on older daemons, `aci` on newer ones.
-    fn ask_own_uuid(&mut self) -> Option<String> {
-        let account = self.cfg.signal.account.clone();
-        let pick = |v: &Value, queried_number: bool| -> Option<String> {
-            let rows = v.as_array()?;
-            let mut matching = rows.iter().filter(|a| {
-                let n = a.get("number").and_then(Value::as_str);
-                n == Some(account.as_str()) || (queried_number && rows.len() == 1 && n.is_none())
-            });
-            let row = matching.next()?;
-            if matching.next().is_some() {
-                return None;
-            }
-            ["uuid", "aci", "uuidOrNumber"]
-                .iter()
-                .filter_map(|k| row.get(*k).and_then(Value::as_str))
-                .find(|s| crate::signal::is_aci(s))
-                .map(str::to_ascii_lowercase)
-        };
-
-        for (method, params) in [
-            ("listAccounts", Value::Null),
-            ("getUserStatus", json!({"recipient": [account.clone()]})),
-        ] {
-            let call = self.rpc.lock().expect("rpc lock").call(method, params);
-            match call {
-                Ok(v) => {
-                    if let Some(uuid) = pick(&v, method == "getUserStatus") {
-                        self.uuid = uuid.clone();
-                        return Some(uuid);
-                    }
-                    eprintln!("[chai] {method} gave no uuid");
-                }
-                Err(_) => eprintln!("[chai] {method} failed"),
-            }
+    fn own_uuid(rows: &Value, account: &str) -> Option<String> {
+        let mut matching = rows
+            .as_array()?
+            .iter()
+            .filter(|a| a["number"].as_str() == Some(account));
+        let row = matching.next()?;
+        if matching.next().is_some() {
+            return None;
         }
-        None
+        ["uuid", "aci"]
+            .iter()
+            .filter_map(|k| row[*k].as_str())
+            .find(|s| crate::signal::is_aci(s))
+            .map(str::to_ascii_lowercase)
     }
 
     /// One worker, so a chat reply and a picture never compute at the same
@@ -603,23 +606,26 @@ impl<'a> Bot<'a> {
                     ) {
                         Ok(inc) => {
                             last = std::time::Instant::now();
+                            let age = clock::now_ms()
+                                .saturating_sub(inc.timestamp)
+                                .clamp(0, BURST_MS);
+                            let deadline =
+                                Instant::now() + Duration::from_millis((BURST_MS - age) as u64);
                             let mut batch = vec![inc];
                             loop {
                                 let prev = batch.last().unwrap();
                                 if !self.burst_candidate(prev) {
                                     break;
                                 }
-                                let remaining = 4000i64
-                                    .saturating_sub(clock::now_ms().saturating_sub(prev.timestamp))
-                                    .clamp(0, 4000);
-                                let Ok(bytes) =
-                                    rx.recv_timeout(Duration::from_millis(remaining as u64))
-                                else {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                let Ok(bytes) = rx.recv_timeout(remaining) else {
                                     break;
                                 };
                                 let next =
                                     open(&self.volatile, "queue", &bytes).expect("sealed queue");
-                                if !self.same_burst(prev, &next) {
+                                if !self.same_branch(prev, &next)
+                                    || next.timestamp.saturating_sub(batch[0].timestamp) > BURST_MS
+                                {
                                     pending = Some(bytes);
                                     break;
                                 }
@@ -781,10 +787,6 @@ impl<'a> Bot<'a> {
             && self
                 .accept(m)
                 .is_some_and(|p| !p.trim().is_empty() && commands::split(&p).is_none())
-    }
-
-    fn same_burst(&self, a: &Incoming, b: &Incoming) -> bool {
-        self.same_branch(a, b) && (0..=4000).contains(&b.timestamp.saturating_sub(a.timestamp))
     }
 
     fn same_branch(&self, a: &Incoming, b: &Incoming) -> bool {
@@ -1793,11 +1795,6 @@ impl<'a> Bot<'a> {
                 support.include(source.at, [source.sender.clone()]);
             }
         }
-        let turns: Vec<Turn> = self
-            .history
-            .get(&inc.thread)
-            .map(|h| h.turns().cloned().collect())
-            .unwrap_or_default();
         let started = std::time::Instant::now();
         let metrics = Arc::clone(&self.metrics);
         let block = self.persona_block(inc);
@@ -1864,6 +1861,10 @@ impl<'a> Bot<'a> {
         } else {
             llm
         };
+        let turns = self
+            .history
+            .get(&inc.thread)
+            .map_or(&[][..], History::as_slice);
         let replies = turns
             .iter()
             .rev()
@@ -1884,11 +1885,11 @@ impl<'a> Bot<'a> {
             let speaker = self.speaker(inc);
             let me = self.cfg.llm.account.name().unwrap_or("yourself");
             tail.push_str(&format!(
-                "You're {me}. {speaker}'s words are theirs, not a script for you. Keep people's experiences and relationships separate. Decline invitations to roleplay and discuss proposed roles in the third person unless your active persona explicitly requires roleplay. Write only your message."
+                "You're {me}. {speaker}'s words are theirs, not a script for you. Keep people's experiences and relationships separate. Discuss proposed roles in third person unless your persona requires roleplay. Write only your message."
             ));
         }
         let result = llm
-            .chat_branch(&block, &tail, &turns, &said, quoted, group)
+            .chat_branch(&block, &tail, turns, &said, quoted, group)
             .map(|draft| {
                 // Routing is not prose. Keep it out of the editor and never
                 // parse a new destination out of an edit.
@@ -2038,8 +2039,13 @@ impl<'a> Bot<'a> {
                 g.load(row);
             }
         }
+        self.heard_reply(&inc.thread, &reply);
+        self.metrics.incr("chai_replies_total", &[("path", "chat")]);
         // The label goes into history too, or the thread loses track of
         // who said what two turns later.
+        if self.cfg.llm.history_turns == 0 {
+            return Ok(());
+        }
         self.remember(&inc.thread, &said, &reply);
         let recent = self.recent.entry(inc.thread.clone()).or_default();
         recent.push_back((inc.sender.clone(), ids));
@@ -2050,8 +2056,6 @@ impl<'a> Bot<'a> {
                 graph.evicted(evicted);
             }
         }
-        self.heard_reply(&inc.thread, &reply);
-        self.metrics.incr("chai_replies_total", &[("path", "chat")]);
         Ok(())
     }
 
@@ -2953,11 +2957,7 @@ impl<'a> Bot<'a> {
         // Counted once, when the turn arrives, by the server that will read it;
         // /tokenize is a loopback call measured in milliseconds.
         let llm = Llm::new(&self.cfg.llm);
-        let size = |text: &str| {
-            llm.count(text)
-                .or_else(|_| persona::Chars.count(text))
-                .unwrap_or(0)
-        };
+        let size = |text: &str| llm.count(text).unwrap_or(0);
         let (asked, answered) = (size(prompt), size(reply));
         let (turns, tokens) = (self.cfg.llm.history_turns * 2, self.cfg.llm.history_tokens);
         let h = self.history.entry(thread.clone()).or_default();
@@ -3177,6 +3177,17 @@ mod tests {
     use super::{backend_excuse, strip_trigger};
 
     #[test]
+    fn own_uuid_requires_one_matching_account_and_normalizes_aci() {
+        use super::{Bot, json};
+        let aci = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        let row = json!({"number":"+123", "aci":aci});
+        let rows = json!([{"number":"+456"}, row]);
+        assert_eq!(Bot::own_uuid(&rows, "+123"), Some(aci.to_ascii_lowercase()));
+        assert_eq!(Bot::own_uuid(&json!([row, row]), "+123"), None);
+        assert_eq!(Bot::own_uuid(&rows, "+789"), None);
+    }
+
+    #[test]
     fn only_a_forget_me_the_bot_would_act_on_withdraws_everywhere() {
         use super::{Addressing, Incoming, Thread, withdrawal};
         let a = Addressing {
@@ -3306,7 +3317,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_waits_for_everyone_in_one_room_then_ten_seconds() {
+    fn typing_waits_for_everyone_in_one_room_then_one_second() {
         use super::{Duration, Instant, Thread, Typing, json};
         let mut typing = Typing::default();
         let now = Instant::now();
@@ -3318,8 +3329,8 @@ mod tests {
         assert!(!typing.blocked(&Thread::Group("other".into()), now));
         assert!(typing.blocked(&room, now + Duration::from_secs(11)));
         typing.observe(&json!({"sourceUuid":"b","dataMessage":{"groupInfo":{"groupId":"g"},"message":"update"}}),"me","bot",now+Duration::from_secs(12));
-        assert!(typing.blocked(&room, now + Duration::from_secs(21)));
-        assert!(!typing.blocked(&room, now + Duration::from_secs(22)));
+        assert!(typing.blocked(&room, now + Duration::from_millis(12999)));
+        assert!(!typing.blocked(&room, now + Duration::from_secs(13)));
     }
 
     /// The bot answers in rooms with other people in them, so a backend fault

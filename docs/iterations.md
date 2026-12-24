@@ -5,7 +5,7 @@ are kept out of the repository; this is the part that commits to something.
 
 ## Iteration 1: one laptop, one model, one character
 
-**Status at 0.25.0: code-complete, not closed.** Everything iteration 1 set out to
+**Status at 0.32.0: code-complete, not closed.** Everything iteration 1 set out to
 build exists: the bot, the sealed log and analysis database, personas, the
 character card, vision, metrics and the model harness. Its closing conditions were
 always measurements, and most of them have not been taken. So almost nothing below

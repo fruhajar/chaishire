@@ -138,8 +138,8 @@ pub fn review_span<'a>(text: &'a str, previous: &[&str]) -> Option<(&'a str, &'a
     })
 }
 
-/// Check recurring exchanges even when paraphrases share no vocabulary.
-/// For other conversations, use phrase overlap as a cheap trigger.
+/// A quote alone does not warrant a second inference. Keep semantic review
+/// for terse exchanges and inline tags where phrase overlap is unreliable.
 pub fn review_request(
     input: &str,
     draft: &str,
@@ -150,7 +150,10 @@ pub fn review_request(
     if draft.contains("```") || draft.trim().is_empty() || input.is_empty() {
         return None;
     }
-    let recurring = exchange && (previous.len() >= 2 || group && !previous.is_empty());
+    let short = draft.split_whitespace().nth(3).is_none();
+    let recurring = exchange
+        && (previous.len() >= 2 || group && !previous.is_empty())
+        && (short || input.split_whitespace().nth(3).is_none() || draft.contains('@'));
     let duplicate = previous.iter().position(|old| {
         prose(old).is_some_and(|(_, text)| text.trim().eq_ignore_ascii_case(draft.trim()))
     });
@@ -158,7 +161,7 @@ pub fn review_request(
         .then(|| previous.iter().position(|old| shares_passage(draft, old)))
         .flatten();
     let repeated = group && (duplicate.is_some() || passage.is_some());
-    if draft.split_whitespace().count() < 4 && !(group && (recurring || repeated)) {
+    if short && !(group && (recurring || repeated)) {
         return None;
     }
     let copied = mirrors(input, draft);
@@ -383,6 +386,18 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn a_new_answer_to_a_quoted_question_needs_no_editor() {
+        let prior = ["We can take the train.", "The bus arrives at noon."];
+        let question = "Where should we buy tickets?";
+        for group in [true, false] {
+            assert!(
+                review_request(question, "Try the station kiosk.", &prior, true, group).is_none()
+            );
+            assert!(review_request(question, prior[0], &prior, true, group).is_some());
+        }
+    }
+
     #[test]
     fn paraphrases_without_shared_words_are_reviewed_without_forcing_replacement() {
         let previous = [

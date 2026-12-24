@@ -157,10 +157,10 @@ how to check that on a real group before leaving it on.
 enabled = true
 ```
 
-Then in the group, by whoever wants one, twice:
+Then in the group, by whoever wants one:
 
 ```
-/persona refresh                 # prints the notice in the room, builds nothing
+/persona terms                   # what is kept, for how long, how to get out
 /persona refresh                 # builds, a few minutes, text sent privately
 /persona                         # sends the short one, its size, when it was built
 /persona correct I am not sarcastic, I just write like that

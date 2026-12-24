@@ -12,7 +12,6 @@
 //! exchanges waste most of a token budget, and one pasted page fills it.
 
 use crate::backend::Turn;
-use std::collections::VecDeque;
 
 /// What a chat template wraps around each turn, in tokens. An estimate: it is
 /// the role marker and an end-of-turn token or two, and it only has to keep a
@@ -21,8 +20,8 @@ pub const TURN_OVERHEAD: usize = 4;
 
 #[derive(Debug, Default, Clone)]
 pub struct History {
-    turns: VecDeque<Turn>,
-    sizes: VecDeque<usize>,
+    turns: Vec<Turn>,
+    sizes: Vec<usize>,
     tokens: usize,
 }
 
@@ -32,8 +31,8 @@ impl History {
     pub fn push(&mut self, turn: Turn, tokens: usize) {
         let size = tokens + TURN_OVERHEAD;
         self.tokens += size;
-        self.turns.push_back(turn);
-        self.sizes.push_back(size);
+        self.turns.push(turn);
+        self.sizes.push(size);
     }
 
     pub fn turns(&self) -> impl Iterator<Item = &Turn> {
@@ -52,10 +51,8 @@ impl History {
         self.tokens
     }
 
-    fn pop_front(&mut self) {
-        if self.turns.pop_front().is_some() {
-            self.tokens -= self.sizes.pop_front().unwrap_or(0);
-        }
+    pub fn as_slice(&self) -> &[Turn] {
+        &self.turns
     }
 
     /// Cuts back to half of both limits once either is exceeded, and does
@@ -70,20 +67,25 @@ impl History {
             *self = Self::default();
             return before;
         }
-        let over_tokens = |h: &Self, limit: usize| max_tokens > 0 && h.tokens > limit;
-        if self.len() <= max_turns && !over_tokens(self, max_tokens) {
+        let over = |tokens, limit| max_tokens > 0 && tokens > limit;
+        if before <= max_turns && !over(self.tokens, max_tokens) {
             return 0;
         }
-        let (turn_floor, token_floor) = (max_turns / 2, max_tokens / 2);
-        while self.len() > 2 && (self.len() > turn_floor || over_tokens(self, token_floor)) {
-            self.pop_front();
+        // Move the surviving turns once per cut, never clone text per request.
+        let mut cut = 0;
+        while before - cut > 2
+            && (before - cut > max_turns / 2 || over(self.tokens, max_tokens / 2))
+        {
+            self.tokens -= self.sizes[cut];
+            cut += 1;
         }
-        // Some chat templates refuse an assistant turn straight after the last
-        // example's reply, so the history has to open on a user turn.
-        while self.len() > 1 && self.turns.front().is_some_and(|t| t.role != "user") {
-            self.pop_front();
+        while before - cut > 1 && self.turns[cut].role != "user" {
+            self.tokens -= self.sizes[cut];
+            cut += 1;
         }
-        before - self.len()
+        self.turns.drain(..cut);
+        self.sizes.drain(..cut);
+        cut
     }
 }
 

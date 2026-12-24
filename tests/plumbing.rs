@@ -142,6 +142,8 @@ fn fake_signal_interleaved(
     // it cannot resolve: named in the test, so no other caller changes.
     let refuse_quotes = name.contains("refuse-quote");
     let profile = name == "card";
+    // A single-account daemon: no listAccounts, and getUserStatus gives the PNI.
+    let single = name == "stale-uuid";
     let handle = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
@@ -159,7 +161,13 @@ fn fake_signal_interleaved(
             let quoted = !req["params"]["quoteTimestamp"].is_null();
             tx.send(req).unwrap();
             // listAccounts is asked once at startup to learn the bot's own uuid
-            let result = if method == "listAccounts" {
+            let result = if single && method == "listContacts" {
+                r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
+                    .to_string()
+            } else if single && method == "getUserStatus" {
+                r#"[{"number":"+420111222333","uuid":"99999999-2222-3333-4444-555555555555"}]"#
+                    .to_string()
+            } else if method == "listAccounts" {
                 r#"[{"number":"+420111222333","uuid":"11111111-2222-3333-4444-555555555555"}]"#
                     .to_string()
             } else if method == "listContacts" && profile {
@@ -173,6 +181,10 @@ fn fake_signal_interleaved(
             let res = if refuse_quotes && method == "send" && quoted {
                 format!(
                     r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"no quote"}},"id":{id}}}"#
+                )
+            } else if single && method == "listAccounts" {
+                format!(
+                    r#"{{"jsonrpc":"2.0","error":{{"code":-32601,"message":"Method not implemented"}},"id":{id}}}"#
                 )
             } else {
                 format!(r#"{{"jsonrpc":"2.0","result":{result},"id":{id}}}"#)
@@ -229,6 +241,10 @@ fn test_key(name: &str) -> Option<std::sync::Arc<chaishire::crypt::Key>> {
 }
 
 fn config_extra(name: &str, socket: &str, llm_url: &str, extra: &str) -> Config {
+    config_with_names(name, socket, llm_url, extra, r#""+420111222333" = "Jerry""#)
+}
+
+fn config_with_names(name: &str, socket: &str, llm_url: &str, extra: &str, names: &str) -> Config {
     let path = std::env::temp_dir().join(format!("chai-{name}-{}.toml", std::process::id()));
     // Before the config is loaded, because the bot expects to find it.
     let _ = test_key(name);
@@ -258,7 +274,7 @@ max_chunks = 4
 scope = "all"
 
 [names]
-"+420111222333" = "Jerry"
+{names}
 "#,
             log = log_dir(name).display(),
             extra = extra
@@ -1100,6 +1116,74 @@ fn the_account_uuid_is_learned_from_the_daemon() {
     }
     assert!(methods.contains(&"listAccounts".to_string()), "{methods:?}");
     let _ = std::fs::remove_dir_all(log_dir("uuid"));
+}
+
+/// A signal.uuid that belongs to somebody else in the room: their tag is not
+/// ours, and our own tag, number and uuid both present, still is.
+#[test]
+fn a_stale_configured_uuid_loses_to_signal_clis_own_record() {
+    let group = "Z3JvdXA=";
+    let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let tagged = |ts: i64, text: &str, mention: Value| {
+        serde_json::json!({"jsonrpc":"2.0","method":"receive","params":{"envelope":{
+            "sourceNumber":"+420999888777","timestamp":ts,
+            "dataMessage":{"timestamp":ts,"message":format!("\u{FFFC} {text}"),
+                "groupInfo":{"groupId":group},"mentions":[mention]}
+        }}})
+        .to_string()
+    };
+    let (llm_url, asked, _llm) = fake_llm("pong");
+    let (socket, requests, _signal) = fake_signal_seq(
+        "stale-uuid",
+        vec![
+            tagged(
+                1700000011000,
+                "theirs",
+                serde_json::json!({"uuid":other,"start":0,"length":1}),
+            ),
+            tagged(
+                1700000012000,
+                "ours",
+                serde_json::json!({"number":"+420111222333",
+                    "uuid":"11111111-2222-3333-4444-555555555555","start":0,"length":1}),
+            ),
+        ],
+    );
+    let cfg = config_with_names(
+        "stale-uuid",
+        &socket,
+        &llm_url,
+        &format!(
+            "allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false\nuuid = \"{other}\""
+        ),
+        &format!(r#""{other}" = "Alice""#),
+    );
+    let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
+    let mut bot = Bot::new(&cfg, rpc);
+    bot.run_once().unwrap();
+    assert!(asked.try_recv().is_err(), "somebody else's tag is not ours");
+    bot.run_once().unwrap();
+
+    let body = asked
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("our own tag is answered");
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("You are one participant on Signal."),
+        "{system}"
+    );
+    let last = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(last.contains("ours"), "{last}");
+    let methods: Vec<_> = requests
+        .try_iter()
+        .map(|r| r["method"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(methods.iter().filter(|m| *m == "listContacts").count(), 1);
+    assert!(
+        !methods.contains(&"getUserStatus".to_string()),
+        "{methods:?}"
+    );
+    let _ = std::fs::remove_dir_all(log_dir("stale-uuid"));
 }
 
 #[test]
@@ -1981,9 +2065,8 @@ fn typing_grace_holds_one_group_without_blocking_another() {
             }
         };
         assert_eq!(next()["params"]["groupId"], "two");
-        assert!(start.elapsed().as_secs() < 10);
         assert_eq!(next()["params"]["groupId"], "one");
-        assert!(start.elapsed().as_secs() >= 10);
+        assert!((1..4).contains(&start.elapsed().as_secs()));
     });
     let calls: Vec<_> = asked.try_iter().collect();
     assert_eq!(calls.len(), 2);
@@ -1994,14 +2077,14 @@ fn typing_grace_holds_one_group_without_blocking_another() {
 #[test]
 fn correction_while_preparing_revises_one_draft_and_quotes_the_latest_message() {
     let now = chaishire::clock::now_ms();
-    // Outside the initial four-second burst. The worker has read the next
+    // Outside the initial one-second burst. The worker has read the next
     // envelope by the time the first answer is ready.
     let notes = ["chai Tuesday", "chai actually Friday", "chai /usage"]
         .iter()
         .enumerate()
         .map(|(i, text)| {
             serde_json::json!({"method":"receive","params":{"envelope":{
-                "sourceNumber":"alice","timestamp":now-1000+5000*i as i64,
+                "sourceNumber":"alice","timestamp":now+1500*i as i64,
                 "dataMessage":{"groupInfo":{"groupId":"group"},"message":text}
             }}})
             .to_string()
@@ -2027,7 +2110,7 @@ fn correction_while_preparing_revises_one_draft_and_quotes_the_latest_message() 
         .try_iter()
         .filter(|r| r["method"] == "send")
         .collect();
-    assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 4000);
+    assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 1500);
     assert_ne!(sends[1]["params"]["message"], "working copy");
     let _ = std::fs::remove_dir_all(log_dir("revise"));
 }
