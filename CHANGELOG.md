@@ -7,6 +7,28 @@ Still 0.x because the configuration and the on-disk formats are provisional:
 the sealed log, the analysis database and the persona vault have all changed
 shape inside the last month, and nobody should build on them yet.
 
+## [0.32.0] 2026-12-24
+
+### Changed
+
+- Consecutive lines can share an answer for one second from the first line,
+  not four seconds from the last. Once everyone stops typing, a prepared
+  answer waits one second rather than ten.
+- Quoting a message no longer costs a second model call just because there
+  are earlier replies. Short exchanges, inline tags and likely repetitions
+  can still go to the editor.
+- Chat borrows the recent history instead of copying it. Finding related
+  messages no longer counts the whole thread for each question.
+- The journal separates time spent reading the prompt from time spent
+  writing the answer when the server reports both. Context checkpoints
+  stay off. See [the measurements](docs/performance.md).
+
+### Fixed
+
+- After correcting a stale `signal.uuid`, the bot could still use the old
+  UUID's name in prompts if it had no name of its own. The configured
+  name remains available to offline tools.
+
 ## [0.31.0] 2026-12-23
 
 ### Changed
