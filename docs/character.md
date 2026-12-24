@@ -1,15 +1,12 @@
 # The character
 
-Chaishire has one personality for the whole run. There is no switching, no
-per-chat choice and no command to change it, and that is a design decision
-rather than a missing feature: it is what lets the system turn be assembled once
-at startup and stay byte-identical for every message afterwards.
+Chaishire has one character across rooms. An authorized `/character` upload
+can replace it on restart. The character sets the voice, not the Signal
+account name. Chat, tasks and vision share that account identity.
 
-That matters more here than it would elsewhere. On four cores with no GPU,
-prefill runs three to five times the cost of decode, and llama.cpp's
-exact prefix caching only helps while the front of the prompt does not change.
-`--cache-reuse 0` separately disables shifted chunk matching. A
-personality that moves is the most expensive thing a feature can do to this bot.
+The system turn and examples form a stable prefix. The bot requests exact
+prefix reuse; `--cache-reuse 0` separately disables shifted chunk matching.
+Actual reuse depends on the model, server build and slot state.
 
 ## Using a card
 
@@ -18,7 +15,7 @@ personality that moves is the most expensive thing a feature can do to this bot.
 card = "$HOME/.config/chaishire/character.card"
 ```
 
-Or, which also sets the Signal profile:
+Or install it and also apply the profile picture:
 
 ```sh
 deploy/setup.sh character ~/dinah.card
@@ -57,9 +54,10 @@ rather than described.
 
 Who may do it:
 
-- **Note to Self**, always. That is the account talking to itself, which means
+- **Note to Self**, when enabled. That is the account talking to itself, which means
   somebody who already has the account.
-- **A direct message from an id in `character.owners`**, by number or UUID.
+- **A permitted DM** whose sender also matches `character.owners`. The
+  owner list does not bypass the DM allowlist or trigger.
 - **Never a group**, whatever `allow_groups` says. One personality for the whole
   run means this is not a per-room decision, and a group is a room the bot was
   added to rather than a list of people it trusts. There is no wildcard.
@@ -84,14 +82,14 @@ message from a chat should do silently.
 
 | Card field | Where it ends up |
 |---|---|
-| `name`, or `nickname` if present | `{{char}}`, `/introduce`, `/status` |
+| `name`, or `nickname` if present | `{{char}}`, `/character`, `/status`; `/introduce` uses the account name |
 | `description` | the system turn, after the main prompt |
 | `personality` | the system turn, as `NAME's personality: ...` |
 | `scenario` | the system turn, as `Scenario: ...` |
 | `system_prompt` | the main prompt, with `{{original}}` standing for `llm.system` |
 | `mes_example` | split on `<START>` into the demonstration turns, replacing `[[llm.examples]]` |
 | `character_book` | sent after the conversation, keyword-matched, budgeted by `lore_chars` |
-| `post_history_instructions` | sent after the conversation, last |
+| `post_history_instructions` | in the live turn, before the current message |
 | `first_mes` | read and ignored: a bot that is summoned has nothing to greet |
 | the PNG itself | the Signal profile picture, via `--apply-character` |
 
@@ -104,14 +102,13 @@ crawly does, so a card written for either behaves the same way here.
 
 ## Why the lorebook goes at the end
 
-Everything else about the prompt is fixed at startup. Lorebook entries are not:
+The card is loaded at startup, but the selected lorebook entries vary:
 they depend on what the message says. Putting them in front would mean the
 system turn differs per message and every cached token after it is thrown away.
 
 So they are sent at the very end, together with
 `post_history_instructions`, in front of the live message and inside the same
-turn. The expensive, stable part of the prompt stays cached; only the last turn
-is re-read.
+turn. This leaves the earlier turns eligible for reuse even when the lore changes.
 
 SillyTavern puts post-history in a second system message, and llama.cpp will
 send one, but **the model's chat template is what decides**: Qwen3.5's raises
@@ -122,7 +119,7 @@ answers the person rather than the notes. The position is what the cache cares
 about, and it is unchanged.
 
 That is also the argument for keeping lore in the book rather than in the
-description. A 400-token description is paid on every message forever. Four
+description. A 400-token description takes space in every prompt. Four
 hundred tokens of lore spread over keyed entries is paid only when somebody
 mentions the thing.
 
@@ -165,8 +162,7 @@ replies are just the answer, with none of the character showing, and the
 character is in how little is said rather than in decoration.
 
 **Show the voice, do not describe it.** `mes_example` is imitated far more
-reliably than an adjective is followed, and it sits in the cached prefix, so it
-is the cheapest part of the card per message. Make the first example a
+reliably than an adjective is followed, and sits in the reusable prefix. Make the first example a
 completely plain factual answer with no character in it at all: that is the
 common case, and it needs demonstrating more than the flourishes do.
 
@@ -326,10 +322,10 @@ talking to".
 
 ## Cost
 
-A card costs what its fields cost, and the sizes are worth knowing before
-writing one. `description` plus `personality` plus `scenario` are paid on every
-single message. The examples are paid too, but they sit in the cached prefix, so
-they are paid once per conversation rather than once per message.
+The description, personality, scenario and examples all take context space.
+They cost prefill time only to the extent that the server evaluates them again.
+A stable card helps but cannot guarantee a hit. For example, the shipped
+settings gave no partial reuse in the [Qwen3.5 test](performance.md).
 
 `llama-server`'s `/tokenize` is how to measure it rather than guess. It is a
 POST, and it does not exist on every build:
@@ -349,19 +345,16 @@ Either way nothing breaks: the persona builder falls back to a character
 estimate and says so once in the journal, and the sizes it reports become
 approximate.
 
-**The measurement that always works** is the model's own report. Every request
-now prints one line:
+When the server reports usage, compare the `prime` line with two `chat`
+lines in the same thread. A prime includes the shared rules, examples,
+chat template and a short synthetic greeting. A chat prompt also includes
+history, retrieved context and the live question. Neither is the card alone.
 
-```
-[chai] chat: 412 prompt + 38 completion tok, 12.5 tok/s
-```
-
-Send one message with the card loaded and that `prompt` number is the real fixed
-cost, tokenizer endpoint or not.
-
-As a rule of thumb for this hardware, 400 tokens of fixed character is
-comfortable, 1000 is noticeable on every reply, and anything beyond that belongs
-in the lorebook.
+To isolate card cost, compare two primes on a disposable server with the
+same model, template and settings, once with the card and once without it.
+Then check how much of each chat prompt was actually evaluated. The
+[journal fields](monitoring.md#the-backends-own-numbers) distinguish prompt
+size from prefill time.
 
 ## Putting the profile name back
 

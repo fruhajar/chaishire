@@ -28,35 +28,33 @@ iteration 2 will try:
   linked device on yours      HTTP /v1/chat/completions --'    |        (optional)
                                       |                        |
                                 llama-server          sealed message log
-                                                      (for /summarize)
+                                                      (memory and summaries)
 ```
 
-`chaishire` is about 19,000 lines of Rust, tests included, and few direct
-dependencies: `serde`, TOML, the encryption and the optional sentence encoder. No
-async runtime, no HTTP crate, no TLS: every socket it opens is on loopback or a
-unix path, and the one that leaves the box is signal-cli's, which brings its own
-encryption.
+The two Rust crates use synchronous I/O. There is no async runtime, HTTP
+library or TLS client. Keep model endpoints local. For remote search use the
+[search proxy](deploy/searxng.md) or a tunnel. The optional metrics listener
+binds to the address you choose.
 
 ## What it does
 
-- **Summoned, not listening.** On its own number with `mention_only`, it answers
-  when the account is @mentioned in a permitted group, and stays quiet otherwise.
+- **Answers when addressed.** On its own number with `mention_only`, it answers
+  when @mentioned in a permitted group. `/stay` temporarily waives that rule.
   A mention of somebody else, or one carried inside a quoted message, is not an
   address.
 - **Or riding on your own number**, as a linked device, where Note to Self
-  becomes a private command channel and the trigger word `chai` gates everything
-  else. Both modes are config, not code.
-- Twelve slash commands, from `/joke` to `/summarize`, listed below.
-- **Everything it writes down is encrypted at rest**, and it refuses to start
-  without a key rather than log in the clear.
-- Logs what it sees so `/summarize` can look back further than the few turns it
-  keeps in memory.
-- Sends a read receipt and a typing indicator so you know it picked the message up.
-- **Answers in a group as a reply to the message that asked**, so the question and
-  the answer stay attached when several people are talking. `quote_replies = false`
-  turns it off, and a one-to-one chat is never quoted.
-- **Every message it declines says why** in the journal. Silence with no reason
-  printed means the message never arrived, which is a different problem.
+  becomes a private command channel. By default an allowed DM needs `chai`;
+  an allowed group accepts `chai` or a mention. Both modes are config, not code.
+- `/usage` lists twelve commands. Three more handle the character, personal
+  profiles and deletion.
+- **Reply rules and logging are separate.** By default the encrypted log keeps
+  group messages for 14 days, even in groups the bot does not answer in.
+  DMs and Note to Self are outside the default log. See [the message log](#the-message-log).
+- Sends read receipts and typing indicators by default. In groups it normally
+  replies to the message that asked. With `quote_replies` on, it can also quote
+  an earlier original from that thread. DMs are not quoted.
+- The journal reports some common reasons for silence, up to eight notices
+  per run. See [troubleshooting](#when-it-stays-silent).
 
 ## Commands
 
@@ -80,17 +78,19 @@ accepted as well, so the older `!help` and `!reset` keep working.
 | `/avatar [show\|me\|@someone]` | vision | describes a profile picture, its own by default; `show` posts its own into the chat |
 | `/status` | nothing | backend, context, log days, search |
 
-Three commands are deliberately not in `/usage`. `/character` is owner-only.
-`/persona [refresh|correct <what is wrong>]` sends you, privately, the short note
-the bot has gathered about you in this group, and builds, revises or corrects it;
-it is off by default and advertising a profile of somebody to a whole room is the
-wrong way to introduce it. And `/forget me` works anywhere: it deletes every persona of
-yours, drops your tags from the analysis database, removes your messages from the
-log and stops the collecting. Being able to ask a bot to forget you is assumed,
-and a list is for what somebody would not otherwise guess.
+Three commands are deliberately absent from `/usage`:
 
-Three deliberate choices in there. `/introduce` is assembled from config rather
-than generated, because asking a 0.8B what it is produced a confident claim that
+- `/character` inspects the active character. Installing a card is restricted
+  to Note to Self or an authorized DM. See [character cards](#the-character-from-a-card).
+- `/persona` sends the asker their existing short profile by DM. In a group
+  with personas enabled, `/persona terms` explains the feature, `/persona refresh`
+  builds or rebuilds the profile, and `/persona correct <text>` records a correction.
+- `/forget me` requests deletion across rooms and stops collection for that
+  sender. `/forget undo` allows future collection, not recovery. Use the same
+  addressing rules as for other commands.
+
+`/introduce` uses the resolved account name and local settings rather than
+asking the model, because asking a 0.8B what it is produced a confident claim that
 Google built it. `/news` prints titles and links without passing them through the
 model, because a model this small asked to digest news invents sources. And
 `/fact-check` must answer `SUPPORTED`, `CONTRADICTED` or `UNCLEAR` as its first
@@ -134,17 +134,15 @@ restart that puts it on. The card's description, personality and scenario become
 the system prompt and its `<START>` blocks become the demonstration turns.
 `/introduce` uses the Signal account name; `/character` shows the card.
 
-**One personality for the whole run.** There is no switching and no per-chat
-choice, which is the point: the system turn is assembled once at startup and
-stays byte-identical afterwards, so exact prefix caching can work. On four cores
-prefill is three to five times decode, and a prompt that moves is the most
-expensive thing a feature can do here.
+**One voice per run, not per room.** Installing a new card takes effect on
+restart. Keeping the system turn stable makes prefix reuse possible, not
+certain. See [exact prompt caching](#exact-prompt-caching).
 
 That is also why a card's `character_book` and `post_history_instructions` are
 sent *after* the conversation rather than in front of it, inside the last turn.
 Lore depends on the message, so in front it would invalidate every cached token
-behind it; at the back, only the last turn is re-read, and keyed entries cost
-nothing at all until somebody mentions the thing. They ride in the user turn
+behind it. At the back it leaves the prefix intact. Keyed entries are sent
+only when they match the message or its quoted parent. They ride in the user turn
 rather than in a second system message because the model's chat template is what
 decides, and Qwen3.5's refuses one outright. [docs/character.md](docs/character.md) has the field
 mapping, what of the spec is supported, and how to measure what a card costs.
@@ -199,13 +197,15 @@ Pictures posted in an allowed, logged group that nobody showed the bot keep
 their type ("Sent an image.") but are only described with
 `describe_unasked = true`. Off is the default: every photo in a busy group is a
 vision call on the same cores as chat, and a description of somebody's picture
-is a record they did not ask for. On, a later question can refer back to one. They are never used as the sender's style samples,
-interaction preferences, bridge evidence or Signal quote text.
+is a record they did not ask for. With the option on, a later question can
+refer back to the observation. Observations are not style samples, interaction
+preferences, bridge evidence or Signal quote text.
 
 The same applies to videos, including captionless clips and mixed albums.
 With `ffmpeg` installed and vision enabled, the bot samples up to six frames
 from the opening seconds of supported MP4/MOV and WebM/Matroska files into one
-silent JPEG over local pipes. Only the preview goes to the vision server.
+silent JPEG. It tries a pipe first. Some MP4/MOV clips need a seekable
+0600 temporary file, removed after use. Only the preview goes to the vision server.
 `vision.max_bytes` applies to the input (4 MiB by default, hard ceiling of
 20 MiB for clips). Missing downloads, larger files and failed previews still
 count as media posts, with no guess about their contents. View-once messages
@@ -308,6 +308,12 @@ b13526/Dolphin 3 run, 153 of 159 prompt tokens were reused in-thread, 40
 after a switch or reset and zero with caching off. Check the actual server
 counters for your model, especially hybrid or recurrent architectures.
 
+On the [Qwen3.5-2B comparison](docs/performance.md), the shipped settings
+reused **zero** tokens on two 1,260-token follow-ups. Four checkpoints helped
+that synthetic case but failed the shorter in-thread reuse test. They remain
+**off**. A successful prime does not prove a cache hit. Look for `cached` and
+`evaluated` in the [journal](docs/monitoring.md#the-backends-own-numbers).
+
 ### Optional multilingual recall
 
 After `deploy/setup.sh install`, run `deploy/setup.sh memory` to install
@@ -389,18 +395,18 @@ them on a 2B is a minute of waiting. The reply says how many messages, how many
 parts and how long it took, and says so explicitly when the cap dropped the
 oldest parts.
 
-**`store.scope` decides what reaches the disk, and the default is `groups`.** A
-group transcript is already shared with everyone in that group, so logging it
-tells nobody anything new. A one-to-one message is shared with nobody, which
-makes it the thing whose exposure would be a betrayal rather than an
-inconvenience, so DMs and Note to Self stay in memory and `/summarize` says so
-when asked in one. `all` includes them, which is only reasonable on an account
-nobody else messages; `none` writes nothing, like `enabled = false`.
+**`store.scope` is not `signal.allow_groups`.** The latter controls where the
+bot can answer. With logging enabled, `groups` (the default) includes groups
+outside that list. `all` also includes Note to Self and DMs with an account
+UUID. `none` excludes all threads. `store.enabled = false` disables the log.
+Private commands (`/persona`, `/character`, `/forget`) are not conversation
+records. View-once messages are ignored.
 
-One honest caveat about group logging: Signal does not give a new member the
-conversation from before they joined, but this log does, so somebody added to a
-group today can `/summarize 2d` and read yesterday. `retention_days` is the only
-bound on that. Lower it, or keep the bot out of groups where that matters.
+Signal does not give a new member earlier messages, but the bot can summarize
+retained history from before they joined. Shorten `retention_days` or turn off
+logging if that is unacceptable. The bot processes disappearing-message timers
+and matching remote deletions it receives. Deleting a message only on another
+device does not notify the bot.
 
 ### Profile pictures
 
@@ -421,7 +427,7 @@ card art, `--set-name NAME` the name, and `--set-about TEXT` the line underneath
 
 ### Encryption at rest
 
-The message log, the analysis database, every persona and every card are sealed
+The message log, the analysis database, personas and their generated cards are sealed
 with one key: XChaCha20-Poly1305, a fresh random nonce per record, and additional
 authenticated data naming the day, the person and the room a record belongs to,
 so a sealed record cannot be moved anywhere else. `crypt.required = true` is the
@@ -449,41 +455,30 @@ asked for it, and it outlives the retention window the messages themselves get.
 [docs/personas.md](docs/personas.md) is what the feature commits to, and it is
 worth reading before `persona.enabled = true`.
 
-What the code enforces, so that none of it rests on good intentions: group
-threads only, a person's own messages only, never merged across groups, never
-shown to anybody but the person themselves (the text comes back as a one-to-one
-message, and the room sees only that something was built). The bot does not
-announce the feature: `/persona terms` prints what is kept, and telling the room
-is the operator's job. `/forget me` deletes every persona
-of that sender in every group, removes their messages from the log day files, and
-adds them to an exclusion list the log writer consults on every append. The lines
-are gone, not flagged.
+Collection starts without an announcement. Tell people **before** enabling it,
+including groups outside the reply allowlist if they are logged. `/persona terms`
+explains the scope and how to opt out, not your configured retention periods.
 
-Collection and analysis are two stores. The analysis database keeps each
-person's own replies filed under their tag, where a tag is a person in a room,
-with its own retention of 180 days: that number is
-the real answer to how long the bot remembers somebody, so it is a choice rather
-than a side effect of the log's two weeks.
+The analysis database keeps eligible messages by sender and room for 180 days
+by default, independently of the 14-day message log. A manual build uses the
+last 30 days by default. Profiles and their generated cards can outlive both
+windows. `/forget me` reaches the open stores across rooms. `across_groups = true`
+loads as false; old merged profiles are not used in replies.
 
-Three sizes, 2000, 1000 and 200 tokens, each compacted from the one above it
-rather than from the log a second time, and counted by llama.cpp's `/tokenize`
-rather than estimated from characters. After the first build a persona is revised
-rather than rebuilt, from itself plus whatever has been said since, while the
-worker has had nothing else to do for five minutes. `/persona correct <what is
-wrong>` puts the subject's own words on the record, and they are carried into
-every later revision and outrank anything inferred. `across_groups` is retired:
-old configs still load, but merged profiles aren't used in chat. Without a database
-key, `crypt.required = false` allows running with persistent logging off.
-Cards use the SillyTavern V2
-shape, which is what crawly's `tavern.rs` reads, and
-`deploy/setup.sh cards DIR` is how one gets out in the clear.
+The three profile sizes target 2,000, 1,000 and 200 tokens. By default, after
+five minutes idle the worker can revise one profile due for its weekly update.
+`persona.in_replies` is a separate opt-in. The profile text is returned privately
+to the asker, never posted as a fallback if the DM fails. The operator can
+export unencrypted V2 cards with `deploy/setup.sh cards DIR`.
 
 ### Who is talking
 
-At startup Chaishire uses the self-hoster's Signal profile name, matching
-the account's UUID. Set an entry for your own UUID or number in `[names]`
-as a fallback. Chat, summaries, private reviews and vision use one identity.
-Changing the model or character changes the voice of that same account.
+At startup the bot asks `listAccounts` for its account UUID (ACI), falling
+back to the contact record for its own number. It prefers the Signal profile
+name, then the resolved UUID or account number in `[names]`. If none match,
+the model gets a generic identity, not a name attached to a rejected UUID.
+Chat, tasks and vision share that identity. A card changes the voice, not the
+account. Offline tools can only use configured names.
 
 Group chat is real and ongoing. The character is a peer with its own interests
 and opinions and takes people at face value. Only explicit instructions in the
@@ -518,9 +513,9 @@ terminates TLS on loopback, because chaishire refuses a non-`http://`
 history and process arguments, and point `search.url` at `http://127.0.0.1:8088`.
 With no upstream set the unit exits cleanly and stays stopped.
 
-Search is the only thing here that leaves the machine, and on a third-party
-instance the operator sees the query text and your address. `/news` topics and
-`/fact-check` claims go out; ordinary messages and `/summarize` never do.
+With local inference, the text sent to search is limited to `/news` topics
+and `/fact-check` claims. A third-party search operator can see the query and
+your address. Ordinary messages and summaries are not sent to search.
 
 ## Hardware
 
@@ -611,7 +606,7 @@ the journal during a crash loop.
   signal-cli tarball into `/opt`, or take the GraalVM native build from the
   releases page and skip Java entirely.
 - **llama.cpp** for `llama-server` (distro package, or build it).
-- **cargo** to build this.
+- **Rust 1.98 or newer** and **Cargo** to build both crates.
 - **python3**, for `setup.sh groups`, `deploy/rpc.py`, `bench.py` and `sweep.py`.
 - **qrencode**, only for the linking step.
 
@@ -668,16 +663,15 @@ mechanism, and `strip_thinking()` covers the case where neither takes effect.
 `enable_thinking:false` matters more than it looks. With thinking on, a small
 model on a CPU can spend half a minute narrating before the first visible word.
 
-Measure what the machine actually does before building habits on top of it:
+Benchmark this standalone server before starting the service. Stop the manual
+server after the test to free port 8080. Do not benchmark a live chat slot.
 
 ```sh
 python3 deploy/bench.py
 ```
 
-It samples CPU clocks *during* the request, not around it, because an idle
-reading tells you nothing. Decode multiplied by the model's file size should land
-near the machine's memory bandwidth; materially less means the cores are being
-held back rather than the model being too big.
+The benchmark samples CPU clocks during the request. Pass `--weights-gb`
+with the resident weight size for a meaningful bandwidth estimate.
 
 ### 4. Configure and install
 
@@ -685,14 +679,18 @@ held back rather than the model being too big.
 deploy/setup.sh install
 ```
 
-Builds the release binary into `~/.local/bin`, writes
-`~/.config/chaishire/chaishire.toml` from the example, and enables three systemd
-**user** services: `llama-server`, `signal-cli`, `chaishire`.
+Builds the release binary into `~/.local/bin`, creates the config from the
+example if absent, preserves an existing config and runs the key setup. It
+enables the `llama-server`, `signal-cli`, `chaishire` and `search-proxy` user
+units, plus `llama-vision` when configured. It restarts the stack so a running
+daemon cannot keep serving the previous account.
 
 ```sh
 journalctl --user -fu llama-server -u signal-cli -u chaishire
-sudo loginctl enable-linger "$USER"   # keep answering with the lid shut
+sudo loginctl enable-linger "$USER"   # keep user services running after logout
 ```
+
+Lingering does not prevent suspend when the lid closes.
 
 Change settings from the command line rather than by hand:
 
@@ -704,23 +702,19 @@ chaishire config unset llm.top_p          # back to the built-in default
 chaishire config show                      # the whole file
 ```
 
-A change is written only if the bot would start with it, so a misspelt key or a
+The config reader validates changes before writing them. A misspelt key or a
 wrong type is refused with the reader's own error and the file stays as it was.
 Comments survive, the previous file is kept as `chaishire.toml.bak`, and the bot
 reads its config at startup, so restart it to apply.
 
-It restarts all three rather than relying on `enable --now`, which leaves an
-already-running unit alone: that is how a signal-cli daemon ends up still serving
-the previous account while everything else has moved on.
-
-Then edit `~/.config/chaishire/chaishire.toml` for groups and DMs:
+Then set the permitted groups and DMs in `~/.config/chaishire/chaishire.toml`:
 
 ```sh
 deploy/setup.sh groups     # group ids, membership state, via the running daemon
 systemctl --user restart chaishire
 ```
 
-The rest of `setup.sh`, all of which assumes the three user units:
+Other `deploy/setup.sh` commands:
 
 | | |
 |---|---|
@@ -728,7 +722,7 @@ The rest of `setup.sh`, all of which assumes the three user units:
 | `account [+E164]` | show or set the number in `env` **and** the toml |
 | `model [REPO:QUANT]` | show or switch `CHAI_MODEL`, reload the backend, print what serves |
 | `groups` | group ids, flagging `PENDING-INVITE` and `NOT-A-MEMBER` |
-| `stop` / `start` | all three in dependency order |
+| `stop` / `start` | the configured service set |
 | `units` | reinstall the unit files after editing them |
 
 `deploy/rpc.py` talks to the daemon's socket directly, which is the way to call
@@ -793,16 +787,13 @@ account = "+420BOTNUMBER"
 self_chat = false                 # no sync transcripts reach a primary device
 allow_dm = []                     # no DMs at all
 mention_only = true               # answer when @mentioned, and only then
-uuid = ""                         # from `signal-cli listAccounts`, see below
+uuid = ""                         # fallback only; normally leave empty
 allow_groups = ["*"]              # any group it is added to
 ```
 
-With phone number privacy on, Signal identifies senders by UUID and sends
-`sourceNumber: null`, so a DM thread is keyed by UUID and a number in `allow_dm`
-will never match: use the UUID the journal prints when it declines. There is no
-wildcard for `allow_dm`, deliberately, because a DM is anyone who has the number.
-Group mentions are unaffected, since a mention carries the number as well as the
-UUID.
+`allow_dm` accepts explicit numbers and UUIDs, never a wildcard. With phone
+number privacy, `sourceNumber` can be null. In that case use the sender's
+account UUID, not their number. The decline notice does not print it.
 
 `allow_groups = ["*"]` means any group the account is a member of, which is the
 right default here: somebody had to add the bot to a group deliberately, and the
@@ -810,15 +801,16 @@ mention still has to name it. List ids instead if you want a narrower set. On a
 linked device, where the account is in every group you are, keep it to ids.
 
 With `allow_dm` empty and `mention_only` on, an @mention in a permitted group
-is the only way to reach the bot. That is the tightest sensible setting: nothing
+is required unless `/stay` is active. That is the tightest sensible setting: nothing
 it answers is ambiguous, and a group it is not listed in cannot summon it at all.
 If you want a private channel, make a two-person group with yourself and the bot
 rather than opening DMs.
 
 A mention is the address, so the trigger word stops working in those groups, and
 `@Chaishire /news prague trams` is how a command is sent. Mentions arrive as a
-separate array with a U+FFFC placeholder in the body, which the bot strips before
-the model sees it. Clients vary in whether they identify the mentioned account by
+separate array with a U+FFFC placeholder in the body, which the bot renders before
+the model sees it. A leading address to the bot is removed; inline tags keep
+their names. Clients vary in whether they identify the mentioned account by
 number or by UUID, and the UUID decides when both are there. The bot asks the
 daemon for its own UUID at startup, so leave `signal.uuid` empty; it is used only
 if that lookup fails, and one that disagrees with signal-cli is reported and
@@ -857,16 +849,14 @@ errors. It deliberately prints no message contents and not the search upstream.
 
 Otherwise, in order, because each step rules out a layer:
 
-1. **Is anything arriving?** `ls ~/.local/state/chaishire/log/`. A group message
-   is appended before any accept decision, so a file there means messages reach
-   the bot and the problem is a rule. Note the limit of this test: under the
-   default `store.scope = "groups"` a DM is never written, so an empty directory
-   proves nothing about DMs. For those, go straight to the journal.
-2. **Did it decline, and why?** `journalctl --user -u chaishire --since "5 min ago"`
-   prints a reason for every declined message, up to eight per run: a group not in
-   `allow_groups` (with the id it saw, to paste in), a mention matching neither
-   the account nor `signal.uuid`, a message mentioning nobody under
-   `mention_only`, or a DM without the trigger word.
+1. **Is logging on?** `chaishire --check` shows the configured scope. Check
+   the startup journal for the active store and key errors. A daily file in
+   `~/.local/state/chaishire/log/` does not prove a particular message arrived.
+2. **Did it decline?** `journalctl --user -u chaishire --since "5 min ago"`
+   shows up to eight decline notices per run, including allowlist, mention and
+   DM trigger failures. Ordinary group chatter without the trigger can be
+   silent. Use `deploy/setup.sh groups` for group IDs. Check for a UUID lookup
+   warning at startup if tags fail.
 3. **Is the daemon delivering?** Stop the bot and watch the socket raw:
    `systemctl --user stop chaishire` then
    `python3 deploy/rpc.py "$XDG_RUNTIME_DIR/signal-cli/socket" --watch`. JSON on a
@@ -891,16 +881,11 @@ feeds a whole transcript, so anyone in the group can write instructions into it
 and have them read back later, and `/fact-check` feeds third-party web snippets,
 which is the strongest vector of the three.
 
-What limits the damage today is a lack of capability rather than any filtering:
-the bot has no tools, no shell, no file access, and can only send to the thread
-the message came from, so a successful injection changes the wording of one
-reply where it happened. It cannot reach another thread, and it cannot make the
-bot act. Three paths also avoid the model entirely or outrank it: `/news` never
-shows results to the model, `/fact-check` answers in a fixed verdict vocabulary
-rather than free prose, and `/introduce` is assembled from config. What is genuinely
-exposed is the trustworthiness of a summary: a steered summary of a real
-conversation, presented as a summary, is the realistic attack and nothing here
-detects it.
+The model has no shell, file access or tool loop. The application chooses the
+recipient. `/news` and `/introduce` do not call the model, and `/fact-check`
+checks the verdict format, not the truth of the explanation. A misleading reply
+can itself enter history. Treat summaries, generated profiles and search-based
+verdicts as model output, not verified evidence.
 
 **The log needs re-evaluating.** `store.scope = "groups"` keeps one-to-one
 messages off disk, which is the first cut, not the last word. Still open: the log
@@ -924,8 +909,9 @@ Signal does not report local-only deletions on another device.
   proceed during the wait. Pending messages and drafts do not survive restart.
 - Typing indicators expire after about 15 seconds, so a slow answer shows as idle
   before it lands. Fixing it properly needs a re-ping thread.
-- Reactions and voice notes are ignored, and non-image attachments are seen but
-  not read. Quoted mentions are not addresses to the bot.
+- Reactions do not trigger replies. There is no audio transcription. Supported
+  videos are sampled without sound; other unsupported attachments can be
+  acknowledged but not read. Quoted mentions are not addresses to the bot.
 - No streaming: the reply arrives whole, after the full generation.
 - Reconnection is `Restart=always`. If signal-cli drops the socket, chaishire
   exits and systemd starts it again five seconds later. At startup it waits up
@@ -937,17 +923,15 @@ Signal does not report local-only deletions on another device.
 
 `core/` is `chaishire-core`: envelope parsing, the command table, chunked
 summarisation, the message log, metrics, HTTP and the JSON-RPC client. It knows
-nothing about this bot's config file, persona or event loop. The root crate is the
+nothing about the application event loop. It also contains the profile builder,
+corpus, history and repetition checks. The root crate is the
 bot, and `src/lib.rs` re-exports the core modules under the names they had before
 the split, so `crate::signal` still means what it always did.
 
-Two traits are the seam. `Backend` is a model that completes text, implemented
-here by `llm.rs` over llama.cpp. `Transcript` is a source of messages to read
-back, implemented here by the day files, and it exists so that `persona` is not
-written against one storage decision: a bot that keeps nothing can satisfy it
-over an in-memory window, and gets no persona rather than an error. `Transcript`
-also carries `forgotten`, so a request to be forgotten is honoured inside the
-module that reads rather than by whoever called it.
+`Backend` supplies text completions, implemented here by `src/llm.rs` over
+llama.cpp. `Transcript` abstracts reading message windows and checking
+exclusions. The running bot builds profiles from the separate per-room
+analysis corpus, not from summary transcripts.
 
 ## Monitoring
 
@@ -962,7 +946,7 @@ listen = "127.0.0.1:9099"
 
 Label values are `&'static str` in the source, which is the privacy boundary and
 not a convention: message text, sender ids and group names are never static
-strings, so none of them can reach a counter. `docs/monitoring.md` has the metric
+strings, so none of them can reach a counter. [Monitoring](docs/monitoring.md) has the metric
 list, the three choices of listen address, the scrape config and the queries.
 
 ## Trying models
@@ -1030,7 +1014,8 @@ cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
 
-`.github/workflows/ci.yml` runs those three on every push and pull request, plus
+[CI](.github/workflows/ci.yml) runs those checks on pushes to `main`, `v*`
+tags and pull requests, plus
 `chaishire --check` against the shipped `chaishire.example.toml`, `shellcheck` and
 `bash -n` over `deploy/*.sh` and a byte-compile of `deploy/*.py`. The config check
 is there because four config edits in one evening became crash loops, and the
@@ -1045,8 +1030,8 @@ generation, `/summarize` handing a seeded log to the model with names substitute
 a group that answers only when mentioned, `allow_groups = ["*"]` admitting a
 group that was never listed while an empty list still admits none, and `/forget
 me` scrubbing a seeded log and writing the exclusion through to disk. All of it
-runs against a sealed store, because the test config generates a key: the
-plaintext fallback is the path that is not covered.
+runs against a sealed store with a generated test key. The bot never falls
+back to writing plaintext when a key is missing.
 
 The card reader is tested against the shapes that exist in the wild: a V2 card in
 a PNG text chunk, `ccv3` winning over `chara` when both are there, V1 fields at
@@ -1067,19 +1052,15 @@ message until it was fixed), mentions inside quotes, the chunked HTTP decoder
 against multibyte boundaries and malformed framing, civil-date arithmetic and
 window parsing, log retention and file permissions, and every command's rendering.
 
-Deployed and used live as of 2026-12-23: signal-cli delivery, a real model, real
-Signal conversations, and the commands, search included.
+The December 23 live check covered Signal delivery, local inference and
+commands including search. It predates 0.32.0. The [December 24 measurements](docs/performance.md)
+used synthetic requests, not a live deployment of the new release.
 
 ## Where it goes next
 
-Six things a change here is not allowed to break, which is the short version of
-the plan. A helper and not an assistant: it answers when named and stays quiet
-otherwise. Inference stays local, because four cores and no GPU is what the voice
-and the length limits are tuned around. One-to-one messages do not reach the
-disk. Nothing the bot writes down is in the clear. Nothing identifying leaves in
-telemetry, enforced by static label values rather than by care. And one
-personality, assembled once at startup, since a prompt that moves per message is
-the most expensive thing a feature can do on this hardware.
+Keep inference local and the default log group-only. Keep private records
+sealed and identifying data out of metrics. Use one Signal identity and a
+stable character across rooms, without sharing their private histories.
 
 What is actually next is measurement rather than code. Iteration 1's remaining
 steps, each with its done-condition, are in

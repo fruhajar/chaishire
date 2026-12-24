@@ -33,11 +33,10 @@ Three stores, all sealed with the database key, none of them readable without it
   tag, where a tag is a person in a room. It holds a timestamp and the text of
   each of their own messages, under a file name that is a digest. Its retention
   is separate and longer, `persona.corpus_retention_days`, default 180 days,
-  enforced on startup and once a day after that. This is the honest answer to
-  "how long does the bot remember you", and it is a number somebody has to
-  choose rather than a side effect of the log's.
+  pruned on startup and during idle maintenance. This limits source messages,
+  not the lifetime of an already built profile.
 - **The vault**, `~/.local/state/chaishire/personas`, one sealed persona and one
-  sealed card per tag.
+  sealed card per built tag. They can outlive both source windows.
 
 A tag is deliberately not a person. The same human in two groups is two tags
 that never meet, because merging them is the step that turns a convenience into
@@ -58,25 +57,25 @@ and was deliberately made less so.
   there is nothing to compact even if the rule were dropped.
 - **A person's own messages only.** What a room says about somebody is not
   evidence about them, and a profile assembled from other people's remarks is a
-  worse object than a summary of how somebody writes. `persona::lines_for`
-  filters to the subject's own lines before a single model call is made.
+  worse object than a summary of how somebody writes. The builder reads one
+  sender and group from the analysis corpus, not the room transcript.
 - **One persona per person per room.** What someone is like in one room is
   not evidence about another.
 - **Never shown to anybody else, including the room.** `/persona` is asked in
   the group, because that is where the persona is scoped, and the text comes back
   as a one-to-one message. The group sees that something was built and nothing of
   what it says. If that private message cannot be delivered, the text is not
-  printed in the room as a fallback. There is no way to look at somebody else's.
-- **The terms are printed on request, not as a gate.** `/persona terms` says what
-  is kept, for how long, with what scope, and how to get out. Telling a room is
-  deliberately the operator's job here and not something the bot does on its own:
-  a bot that posts unprompted into every group it is in, because a config flag
-  changed, is the wrong shape. `/persona refresh` builds on the first call.
-- **`/forget me` is real.** It deletes every persona of that sender in every
-  group, removes their messages from the log day files, and adds them to an
-  exclusion list the log writer consults on every append. Not a flag on a row:
-  the lines are gone, and nothing further is written. `/forget undo` resumes the
-  collecting, and what was deleted stays deleted.
+  printed in the room as a fallback. The operator with the key can read the vault.
+- **No automatic notice.** `/persona terms` explains the scope and how to opt
+  out. It does not show the configured retention periods. Tell every logged
+  group about collection, retention and deletion before enabling it. An
+  allowlist for replies does not restrict collection. A group the bot cannot
+  answer in cannot use its commands there.
+- **`/forget me`** asks the bot to remove the sender's log entries, corpus
+  and profiles across rooms, including old merged profiles. It operates on
+  stores the bot has open. The log holds the exclusion for future collection.
+  `/forget undo` lifts that exclusion without recovering deleted messages.
+  Neither command can remove copies already exported by an operator.
 - **Nothing identifying in telemetry.** The only new series are
   `chai_personas` and `chai_persona_revisions_total`, both counts. Static label
   values are the mechanism, as everywhere else.
@@ -120,7 +119,7 @@ display name. `/forget me` still reaches every room and legacy profile.
 
 ## Staying current
 
-A persona is revised, not rebuilt. The long size is rewritten from itself plus
+Idle maintenance revises rather than rebuilds. The long size is rewritten from itself plus
 whatever has been said since, and the two smaller ones come down from the
 revision. A persona rebuilt from scratch every week reads like a different person
 every week, and the revision is also the cheaper call.
@@ -131,24 +130,23 @@ revisions happen on the worker thread, but only once it has had nothing to do fo
 one that answers messages, so it waits for a gap rather than making one. One
 revision per idle pass, and a message that arrives during one waits for it.
 
-`/persona refresh` does the same thing on demand: it revises when a persona
-exists and builds from scratch when it does not.
+`/persona refresh` **rebuilds** from this room's recent corpus, carrying
+forward the subject's corrections. By default `window_days` is 30 and
+`min_messages` is 20. The corpus retention, not the message log retention,
+limits which source lines are available. `/persona correct <text>` revises an
+existing profile without reading another window.
 
 ## Cost
 
-A build is one model call per chunk read, plus three for the sizes. At the
-prefill this laptop manages that is minutes, during which the single worker
-answers nothing else. So a build only ever happens when someone asks for it with
-`/persona refresh`, never on a timer, and never in the middle of a conversation.
+A build reads up to `max_chunks` chunks, then generates the three sizes.
+Retries can add model calls. The worker keeps other replies waiting during
+an in-chat build. Idle maintenance only revises existing profiles.
 
-With `in_replies = true` the small persona travels in the live turn, after the
-history, next to the lorebook. It used to sit in the system turn, inside the
-prefix llama.cpp caches, which sounds cheaper and is not: the prefix then belonged
-to one speaker, so in a group where people talk in turn every change of speaker
-re-evaluated the examples and the whole history behind the persona. In the live
-turn it costs its own 150 to 200 tokens on every message and never invalidates
-anything else. The per-request log line says `(N cached, M evaluated)`, which is
-how to check that on a real group before leaving it on.
+With `in_replies = true`, the small profile, when available, goes in the
+live user turn next to the lorebook. It takes context space on that request
+without changing the system turn when the speaker changes. Check the
+[reported cache hits](monitoring.md#the-backends-own-numbers) rather than
+assuming the earlier turns were reused.
 
 ## Turning it on
 
@@ -157,18 +155,19 @@ how to check that on a real group before leaving it on.
 enabled = true
 ```
 
-Then in the group, by whoever wants one:
+Restart the service after editing the config. In an allowed group, the person
+who wants a profile can use these commands:
 
 ```
-/persona terms                   # what is kept, for how long, how to get out
+/persona terms                   # scope and how to opt out
 /persona refresh                 # builds, a few minutes, text sent privately
 /persona                         # sends the short one, its size, when it was built
 /persona correct I am not sarcastic, I just write like that
 /forget me                       # deletes all of it, everywhere, and stops
 ```
 
-After the first build, revisions happen by themselves while the bot is idle, and
-`/persona refresh` revises rather than rebuilds.
+Use the usual mention or trigger before each command. A refresh needs enough
+eligible messages; it does not require an earlier call to `/persona terms`.
 
 The group sees `Built yours from 412 messages in 94s`, and the asker gets the
 text. `/persona` in a one-to-one chat says to ask in the group instead, because a
@@ -181,8 +180,8 @@ persona belongs to a room and the bot would not know which one.
 announcement from the bot. Every message that arrives is filed under its
 sender's tag if all of these hold: it is a group thread, it is not from the
 bot's own device, it has text, it is not a slash command, the thread is logged
-by `store.scope`, and that sender has not said `/forget me`. No model is
-involved, so it keeps collecting while the backend is down.
+by `store.scope`, it is not disappearing, and that sender is not excluded.
+Collecting these lines does not require the model.
 
 **Building is not automatic.** In a chat the only trigger is the person
 themselves running `/persona refresh`, which is the right rule there and useless
@@ -200,8 +199,8 @@ chaishire --export-cards ~/cards
 It builds for anybody with at least `min_messages` lines and revises anybody who
 already has a persona and has said something since, skipping the rest. One
 person per room. Each build is
-several model calls over months of messages, so it is minutes per person, and
-the bot answers nothing while the model is busy with it.
+several model calls over the configured window. Do not share the chat slot
+with a running bot: stop the bot for an offline build and restart it afterwards.
 
 What it does not change: nobody ever sees anybody else's persona over Signal.
 Building from data the operator already holds and showing it to a third party
@@ -253,15 +252,12 @@ command lasts.
 enabled = false
 ```
 
-That stops the collection and the analysis. It does not delete what is already
-on disk, so:
+Restart the bot to apply the change. Disabling personas does not remove any
+files. If deletion is intended, stop the bot, verify the configured `dir` and
+`corpus_dir`, and remove those directories before restarting. This does not
+remove the separate message log or any earlier exports.
 
-```
-rm -rf ~/.local/state/chaishire/personas ~/.local/state/chaishire/corpus
-```
-
-Cards are sealed like everything else. To get one out for crawly, or for
-anything that reads SillyTavern V2:
+If an export is needed, do it **before deletion**:
 
 ```
 deploy/setup.sh cards ~/chaishire-cards     # or chaishire --export-cards DIR
@@ -270,5 +266,4 @@ deploy/setup.sh cards ~/chaishire-cards     # or chaishire --export-cards DIR
 That writes them in the clear, which is why it is a command somebody runs rather
 than files left lying beside the sealed ones.
 
-A person who wants out does not need the laptop. `/forget me`, in any thread,
-does all of it for them.
+A participant can opt out with `/forget me` in a thread the bot answers.

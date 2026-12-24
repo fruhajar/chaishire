@@ -1,15 +1,12 @@
-# Ordinary chat performance pass
+# Ordinary chat performance in 0.32.0
 
-## Plan
+The release shortened the waits around chat and reduced repeated application
+work. It did **not** enable context checkpoints or demonstrate faster live
+inference. The comparison below separates backend throughput from reply time.
 
-1. Compare short, long cold and shared-prefix requests on an isolated loopback llama-server using the local GGUF, fixed output length and synthetic text. Record decode, prompt reuse, wall time and clock samples. Compare checkpoint settings only on the disposable server. Never feed production history into the benchmark.
-2. Reduce the initial wait to at most one second per batch, shorten the post-typing hold, and preserve active typing, branch boundaries and withdrawal checks. Simplify the ordinary request path without weakening prompt budgets or speaker isolation.
-3. Keep the second generation for concrete repetition evidence, not merely a conversation getting longer. Test quality-sensitive exceptions. Review history ranking for safe reductions in work.
-4. Check the workspace, formatting and regression tests. Record results and separate measured backend throughput from application delays. Do not change the live service or relax the single-slot privacy policy.
-
-## Targets
-
-Aim for 12 generated tokens/s, 70% shared-prefix hits where supported, under 15 seconds for a warm basic reply and one generation on the common path. These are goals, not release claims. Preserve revocation, per-room isolation and reply attribution. No new dependencies.
+The targets remain 12 generated tokens/s, 70% shared-prefix hits where
+supported, under 15 seconds for a warm basic reply and one generation on the
+common path. Preserve revocation, per-room isolation and reply attribution.
 
 ## Results — 2026-12-24
 
@@ -44,13 +41,13 @@ cargo test --locked --lib scoped_prefix_reuse_on_llama_server -- --ignored --noc
 
 Four checkpoints, both default spacing and `--checkpoint-min-step 0`, **failed** the expected increase in private in-thread reuse: 299 tokens reused on both the first and second 433-token requests. Switch, reset, task and transient boundaries also showed 299; cache-off showed zero. That does not demonstrate a cross-room leak, nor does it prove snapshot disposal. A third run adding `--ubatch-size 128` also failed: 299 first, 301 same, 301 on switch and reset. Do not weaken the assertion.
 
-## Application changes and remaining checks
+## Changes in 0.32.0 and remaining checks
 
 - A single one-second deadline per batch, not a rolling four-second wait. Hold a finished draft one second after typing stops instead of ten. A follow-up can still revise an unsent draft.
-- Borrow contiguous turn history, move the message array into the request, and skip history tokenization entirely when history is disabled. Preserve exact prompt sizing and quote fallback. Maintain ranking totals on insert, conflict and reset; subtract later records for out-of-order queries.
-- Skip the editor for fresh, substantive quoted exchanges. Keep checks for echoes, repeated passages, terse exchanges and inline tags. This can miss paraphrases with no lexical overlap; compare quality before release.
+- Borrow contiguous turn history, move the message array into the request, and skip history tokenization entirely when history is disabled. Keep the existing prompt budget and quote fallback. Maintain ranking totals on insert, conflict and reset; subtract later records for out-of-order queries.
+- Skip the editor for fresh, substantive quoted exchanges. Keep checks for echoes, repeated passages, terse exchanges and inline tags. This can miss paraphrases with no lexical overlap; compare quality on real exchanges.
 - Backend log lines separate prefill, decode and wall time where supported. Wall time can include budgeting, slot cleanup and retries. `prepared reply` excludes batching and delivery. Compare both with observed send latency rather than adding overlapping intervals.
-- Before rollout, compare short greetings, ordinary group questions, quotes and follow-ups with short and long histories under the same load. Check attribution and repetitions, and report warm and cold latency separately. Synthetic speed is not an end-to-end production result.
+- To validate the release, compare short greetings, ordinary group questions, quotes and follow-ups with short and long histories under the same load. Check attribution and repetitions, and report warm and cold latency separately. Synthetic speed is not an end-to-end production result.
 
 ## Verification
 

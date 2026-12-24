@@ -3,13 +3,39 @@
 Where the project stands and what closes each stage. The working notes behind it
 are kept out of the repository; this is the part that commits to something.
 
+## Design rule: minimize work per successful task
+
+Keep the harness small by choosing which work to do, not by counting lines.
+Use deterministic code where it suffices. Retrieve only relevant context and
+invoke the least expensive specialist that meets the quality target. A model
+can propose an action; the harness checks permission and bounds the time,
+context and number of calls. Optional capabilities should fail independently.
+Keep Chaishire a Signal bot. Extract shared code for future agent-like
+harnesses only when a second project needs it.
+
+### Next pass: isolate services on the laptop
+
+1. Map the files, credentials, sockets and network access each service needs.
+   Start with the Signal account, database key and downloaded attachments.
+2. Test tighter systemd permissions and separate service users. Isolate media
+   decoding from the network and credentials. Keep inference local and model
+   downloads separate from serving. Aim for no new Rust dependencies.
+3. Check reboot, credentials, attachments, card replacement, profile operations
+   and deletion. Repeat the [performance comparison](performance.md) before
+   and after. Track median and p95 reply time, queue delay, evaluated tokens,
+   calls per successful task, CPU and memory alongside answer quality.
+4. Keep restrictions that work. Consider rootless containers only for concrete
+   gaps. Revisit a rented VM for availability or isolated compute, not as a
+   presumed privacy upgrade. Keep Signal credentials and private chat data on
+   owned hardware.
+
 ## Iteration 1: one laptop, one model, one character
 
-**Status at 0.32.0: code-complete, not closed.** Everything iteration 1 set out to
-build exists: the bot, the sealed log and analysis database, personas, the
-character card, vision, metrics and the model harness. Its closing conditions were
-always measurements, and most of them have not been taken. So almost nothing below
-is new code. It is the measuring that turns machinery into a decision.
+**Status at 0.32.0: the baseline is implemented; validation is open.**
+The [performance pass](performance.md) measured cold and warm synthetic
+requests on Qwen3.5-2B. It did not establish production latency or select a
+new default. The installer still uses Qwen3.5-0.8B on a fresh setup. A
+configured model survives reinstall. Vision can use a separate server.
 
 The steps are in dependency order. A step closes when its done-condition is met,
 or when it is dropped with the reason written here.
@@ -32,11 +58,12 @@ date from 2025), the 3B-active MoEs at 19 GB (prefill under 10 tok/s, so a
 900-token prompt is a minute and a half before the first word), and Qwen4-35B-A3B
 (31.7 GB at IQ4_XS, which does not fit).
 
-- `model-try.sh --bench --only NAME` per candidate, on an idle machine, so decode,
-  prefill and the CPU clock land on one line.
-- A twelve-turn conversation per candidate, on the installed card, with the shipped
-  sampler. **New code, small:** `model-try.sh --chat N` drives N turns and feeds the
-  replies back in, so the comparison is a transcript and not an impression.
+- Run `deploy/model-try.sh --bench --only NAME` per candidate on an idle
+  machine. Record the model and build, prefill, decode and clock speed.
+- Compare twelve turns using the installed card and sampler. Include a short
+  greeting, an ordinary group question, a quote and a follow-up. Record
+  cold and warm latency, evaluated tokens, speaker attribution and repetitions.
+  This is a manual comparison; `model-try.sh` has no `--chat` option.
 
 **Done when** one model is the default, with its decode and prefill numbers and a
 twelve-turn transcript that holds its register, and the sampler values in
@@ -44,8 +71,8 @@ twelve-turn transcript that holds its register, and the sampler values in
 
 ### 2. Measure what the character costs
 
-Depends on 1. The card's fixed cost by `/tokenize`, and the first reply's
-`prompt_tokens`.
+Depends on 1. Compare primes with and without the card, then measure how
+many tokens are evaluated on a same-thread follow-up. See [card cost](character.md#cost).
 
 **Done when** the cost table in `docs/character.md` has numbers for the chosen
 model instead of estimates.
@@ -87,24 +114,23 @@ Operational, and cheap now that the key is backed up elsewhere.
 
 ### 7. The carried-over four
 
-Container work, independent of everything above.
+These are open decisions, not features of 0.32.0.
 
-- `/fact-check` on a quoted message. `signal.rs` has read quotes since 0.16.0, so
-  this is the command reading `inc.quote`.
-- DM access for anyone who shares a group with the bot, through a cached
-  `listGroups`.
-- Sending real mentions, after probing which wire format signal-cli accepts.
-- The logging re-evaluation: retention is the only bound on how far back a new
-  member can `/summarize`, deleted messages persist in the log, and the log is the
-  corpus a prompt injection would mine. This one closes as a written decision here,
-  plus whatever code it implies.
+- `/fact-check` currently searches its argument. Decide whether an empty
+  argument should resolve an explicit reply parent, and what to do if the
+  original is unavailable. Reading a quote is not consent to send it to search.
+- DM access for people who share a group. Today `allow_dm` is an explicit list.
+- Outgoing Signal mentions rather than rendered names.
+- Decide how much retained history a new group member may summarize. The bot
+  handles remote deletions it receives and disappearing-message timers, not
+  local deletions on another device. Retained text can influence later replies.
 
 **Done when** each has landed or been dropped with a reason.
 
 ### 8. Close
 
 The README describes the deployed model and its measured numbers, not the 0.8B
-default it was first written around, and the test and line counts are current.
+installer default alone. Record the test results and outstanding limitations.
 Then tag it. 1.0.0 is the natural number for a closed baseline.
 
 Two tracks leave iteration 1 by decision. Sharing modules with signal-bot-crawly is
@@ -194,9 +220,7 @@ bursty coding job, which handles code rather than anyone's messages.
 
 ### What iteration 2 must not break
 
-The invariants iteration 1 was built under all carry over. It is a helper and not
-an assistant. Inference stays on owned hardware. One-to-one messages do not reach
-the disk. Nothing written down is in the clear, and nothing identifying leaves in
-telemetry. There is one personality, assembled once, which in a mesh means only the
-chat node carries the character, with a byte-stable system turn and its own prefix
-cache.
+Keep the default log group-only, private records sealed and identifying data
+out of metrics. Keep inference on owned hardware. One Signal identity and a
+stable character must not mean sharing private history between rooms. Any
+new backend must respect the same isolation and invalidation rules.
