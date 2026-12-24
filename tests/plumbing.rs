@@ -2065,9 +2065,8 @@ fn typing_grace_holds_one_group_without_blocking_another() {
             }
         };
         assert_eq!(next()["params"]["groupId"], "two");
-        assert!(start.elapsed().as_secs() < 10);
         assert_eq!(next()["params"]["groupId"], "one");
-        assert!(start.elapsed().as_secs() >= 10);
+        assert!((1..4).contains(&start.elapsed().as_secs()));
     });
     let calls: Vec<_> = asked.try_iter().collect();
     assert_eq!(calls.len(), 2);
@@ -2078,14 +2077,14 @@ fn typing_grace_holds_one_group_without_blocking_another() {
 #[test]
 fn correction_while_preparing_revises_one_draft_and_quotes_the_latest_message() {
     let now = chaishire::clock::now_ms();
-    // Outside the initial four-second burst. The worker has read the next
+    // Outside the initial one-second burst. The worker has read the next
     // envelope by the time the first answer is ready.
     let notes = ["chai Tuesday", "chai actually Friday", "chai /usage"]
         .iter()
         .enumerate()
         .map(|(i, text)| {
             serde_json::json!({"method":"receive","params":{"envelope":{
-                "sourceNumber":"alice","timestamp":now-1000+5000*i as i64,
+                "sourceNumber":"alice","timestamp":now+1500*i as i64,
                 "dataMessage":{"groupInfo":{"groupId":"group"},"message":text}
             }}})
             .to_string()
@@ -2111,7 +2110,7 @@ fn correction_while_preparing_revises_one_draft_and_quotes_the_latest_message() 
         .try_iter()
         .filter(|r| r["method"] == "send")
         .collect();
-    assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 4000);
+    assert_eq!(sends[0]["params"]["quoteTimestamp"], now + 1500);
     assert_ne!(sends[1]["params"]["message"], "working copy");
     let _ = std::fs::remove_dir_all(log_dir("revise"));
 }

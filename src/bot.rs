@@ -164,7 +164,7 @@ impl Typing {
                 |g| Thread::Group(g.into()),
             );
         let key = (thread, who.into());
-        let grace = now + Duration::from_secs(10);
+        let grace = now + Duration::from_secs(1);
         self.0.retain(|_, until| *until > now);
         match typing["action"].as_str() {
             Some("STARTED") => {
@@ -241,6 +241,8 @@ fn open<T: serde::de::DeserializeOwned>(key: &Key, kind: &str, bytes: &[u8]) -> 
     serde_json::from_slice(&key.open(kind, bytes)?).map_err(|e| e.to_string())
 }
 
+/// One deadline for the whole batch, even when corrections keep arriving.
+const BURST_MS: i64 = 1000;
 /// Heartbeat for the things that have to happen on time rather than cheaply.
 const TICK: Duration = Duration::from_secs(20);
 /// With this many messages still waiting, the worker stops answering ordinary
@@ -604,23 +606,26 @@ impl<'a> Bot<'a> {
                     ) {
                         Ok(inc) => {
                             last = std::time::Instant::now();
+                            let age = clock::now_ms()
+                                .saturating_sub(inc.timestamp)
+                                .clamp(0, BURST_MS);
+                            let deadline =
+                                Instant::now() + Duration::from_millis((BURST_MS - age) as u64);
                             let mut batch = vec![inc];
                             loop {
                                 let prev = batch.last().unwrap();
                                 if !self.burst_candidate(prev) {
                                     break;
                                 }
-                                let remaining = 4000i64
-                                    .saturating_sub(clock::now_ms().saturating_sub(prev.timestamp))
-                                    .clamp(0, 4000);
-                                let Ok(bytes) =
-                                    rx.recv_timeout(Duration::from_millis(remaining as u64))
-                                else {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                let Ok(bytes) = rx.recv_timeout(remaining) else {
                                     break;
                                 };
                                 let next =
                                     open(&self.volatile, "queue", &bytes).expect("sealed queue");
-                                if !self.same_burst(prev, &next) {
+                                if !self.same_branch(prev, &next)
+                                    || next.timestamp.saturating_sub(batch[0].timestamp) > BURST_MS
+                                {
                                     pending = Some(bytes);
                                     break;
                                 }
@@ -782,10 +787,6 @@ impl<'a> Bot<'a> {
             && self
                 .accept(m)
                 .is_some_and(|p| !p.trim().is_empty() && commands::split(&p).is_none())
-    }
-
-    fn same_burst(&self, a: &Incoming, b: &Incoming) -> bool {
-        self.same_branch(a, b) && (0..=4000).contains(&b.timestamp.saturating_sub(a.timestamp))
     }
 
     fn same_branch(&self, a: &Incoming, b: &Incoming) -> bool {
@@ -3318,7 +3319,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_waits_for_everyone_in_one_room_then_ten_seconds() {
+    fn typing_waits_for_everyone_in_one_room_then_one_second() {
         use super::{Duration, Instant, Thread, Typing, json};
         let mut typing = Typing::default();
         let now = Instant::now();
@@ -3330,8 +3331,8 @@ mod tests {
         assert!(!typing.blocked(&Thread::Group("other".into()), now));
         assert!(typing.blocked(&room, now + Duration::from_secs(11)));
         typing.observe(&json!({"sourceUuid":"b","dataMessage":{"groupInfo":{"groupId":"g"},"message":"update"}}),"me","bot",now+Duration::from_secs(12));
-        assert!(typing.blocked(&room, now + Duration::from_secs(21)));
-        assert!(!typing.blocked(&room, now + Duration::from_secs(22)));
+        assert!(typing.blocked(&room, now + Duration::from_millis(12999)));
+        assert!(!typing.blocked(&room, now + Duration::from_secs(13)));
     }
 
     /// The bot answers in rooms with other people in them, so a backend fault

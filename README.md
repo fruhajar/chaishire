@@ -913,11 +913,11 @@ Signal does not report local-only deletions on another device.
   off the socket and one worker answers them, so a 60-second picture no longer
   makes the bot deaf: receipts land, `/shut` arrives, and the queue drains in
   order. Consecutive addressed texts from one sender on the same reply branch
-  within four seconds can share an answer. Commands, media and Note-to-Self
+  within one second of the first can share an answer. Commands, media and Note-to-Self
   remain separate. Exactly one model call runs at a time, which is deliberate rather than a
   limitation, since the chat and vision backends share four cores and would halve
   each other. The in-memory queue is sealed with a process-only key. A pending
-  chat answer waits while anyone in its thread is typing and for ten seconds
+  chat answer waits while anyone in its thread is typing and for one second
   afterwards. A same-speaker follow-up on the same branch can revise that
   private draft; only the delivered reply enters history. Other threads can
   proceed during the wait. Pending messages and drafts do not survive restart.
