@@ -536,7 +536,8 @@ and the tuning assumes there is none. Two numbers decide what runs:
   is paid for again whenever the prefix cache misses, so prompt size matters far
   more here than on a GPU.
 
-Measure rather than estimate:
+Measure rather than estimate. See the [performance pass](docs/performance.md)
+for a controlled cache comparison and its limits:
 
 ```sh
 python3 deploy/bench.py                                         # decode, prefill, clocks during the request
@@ -1024,7 +1025,7 @@ re-downloading. `model-try.sh --add /path/to.gguf` load-tests one the same way.
 ## Tests
 
 ```sh
-cargo test --workspace      # 225 tests, 5 of them opt-in
+cargo test --workspace      # 228 tests, 5 of them opt-in
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
