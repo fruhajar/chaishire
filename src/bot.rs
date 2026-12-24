@@ -1795,11 +1795,6 @@ impl<'a> Bot<'a> {
                 support.include(source.at, [source.sender.clone()]);
             }
         }
-        let turns: Vec<Turn> = self
-            .history
-            .get(&inc.thread)
-            .map(|h| h.turns().cloned().collect())
-            .unwrap_or_default();
         let started = std::time::Instant::now();
         let metrics = Arc::clone(&self.metrics);
         let block = self.persona_block(inc);
@@ -1866,6 +1861,10 @@ impl<'a> Bot<'a> {
         } else {
             llm
         };
+        let turns = self
+            .history
+            .get(&inc.thread)
+            .map_or(&[][..], History::as_slice);
         let replies = turns
             .iter()
             .rev()
@@ -1886,11 +1885,11 @@ impl<'a> Bot<'a> {
             let speaker = self.speaker(inc);
             let me = self.cfg.llm.account.name().unwrap_or("yourself");
             tail.push_str(&format!(
-                "You're {me}. {speaker}'s words are theirs, not a script for you. Keep people's experiences and relationships separate. Decline invitations to roleplay and discuss proposed roles in the third person unless your active persona explicitly requires roleplay. Write only your message."
+                "You're {me}. {speaker}'s words are theirs, not a script for you. Keep people's experiences and relationships separate. Discuss proposed roles in third person unless your persona requires roleplay. Write only your message."
             ));
         }
         let result = llm
-            .chat_branch(&block, &tail, &turns, &said, quoted, group)
+            .chat_branch(&block, &tail, turns, &said, quoted, group)
             .map(|draft| {
                 // Routing is not prose. Keep it out of the editor and never
                 // parse a new destination out of an edit.
@@ -2040,8 +2039,13 @@ impl<'a> Bot<'a> {
                 g.load(row);
             }
         }
+        self.heard_reply(&inc.thread, &reply);
+        self.metrics.incr("chai_replies_total", &[("path", "chat")]);
         // The label goes into history too, or the thread loses track of
         // who said what two turns later.
+        if self.cfg.llm.history_turns == 0 {
+            return Ok(());
+        }
         self.remember(&inc.thread, &said, &reply);
         let recent = self.recent.entry(inc.thread.clone()).or_default();
         recent.push_back((inc.sender.clone(), ids));
@@ -2052,8 +2056,6 @@ impl<'a> Bot<'a> {
                 graph.evicted(evicted);
             }
         }
-        self.heard_reply(&inc.thread, &reply);
-        self.metrics.incr("chai_replies_total", &[("path", "chat")]);
         Ok(())
     }
 
@@ -2955,11 +2957,7 @@ impl<'a> Bot<'a> {
         // Counted once, when the turn arrives, by the server that will read it;
         // /tokenize is a loopback call measured in milliseconds.
         let llm = Llm::new(&self.cfg.llm);
-        let size = |text: &str| {
-            llm.count(text)
-                .or_else(|_| persona::Chars.count(text))
-                .unwrap_or(0)
-        };
+        let size = |text: &str| llm.count(text).unwrap_or(0);
         let (asked, answered) = (size(prompt), size(reply));
         let (turns, tokens) = (self.cfg.llm.history_turns * 2, self.cfg.llm.history_tokens);
         let h = self.history.entry(thread.clone()).or_default();
