@@ -241,6 +241,10 @@ fn test_key(name: &str) -> Option<std::sync::Arc<chaishire::crypt::Key>> {
 }
 
 fn config_extra(name: &str, socket: &str, llm_url: &str, extra: &str) -> Config {
+    config_with_names(name, socket, llm_url, extra, r#""+420111222333" = "Jerry""#)
+}
+
+fn config_with_names(name: &str, socket: &str, llm_url: &str, extra: &str, names: &str) -> Config {
     let path = std::env::temp_dir().join(format!("chai-{name}-{}.toml", std::process::id()));
     // Before the config is loaded, because the bot expects to find it.
     let _ = test_key(name);
@@ -270,7 +274,7 @@ max_chunks = 4
 scope = "all"
 
 [names]
-"+420111222333" = "Jerry"
+{names}
 "#,
             log = log_dir(name).display(),
             extra = extra
@@ -1145,13 +1149,14 @@ fn a_stale_configured_uuid_loses_to_signal_clis_own_record() {
             ),
         ],
     );
-    let cfg = config_extra(
+    let cfg = config_with_names(
         "stale-uuid",
         &socket,
         &llm_url,
         &format!(
             "allow_groups = [\"{group}\"]\nmention_only = true\nself_chat = false\nuuid = \"{other}\""
         ),
+        &format!(r#""{other}" = "Alice""#),
     );
     let rpc = Rpc::connect(std::path::Path::new(&cfg.signal.socket)).unwrap();
     let mut bot = Bot::new(&cfg, rpc);
@@ -1162,12 +1167,18 @@ fn a_stale_configured_uuid_loses_to_signal_clis_own_record() {
     let body = asked
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("our own tag is answered");
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("You are one participant on Signal."),
+        "{system}"
+    );
     let last = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
     assert!(last.contains("ours"), "{last}");
     let methods: Vec<_> = requests
         .try_iter()
         .map(|r| r["method"].as_str().unwrap_or("").to_string())
         .collect();
+    assert_eq!(methods.iter().filter(|m| *m == "listContacts").count(), 1);
     assert!(
         !methods.contains(&"getUserStatus".to_string()),
         "{methods:?}"

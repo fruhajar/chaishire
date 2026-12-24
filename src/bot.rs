@@ -437,45 +437,61 @@ impl<'a> Bot<'a> {
         if let Some(v) = &bot.vault {
             bot.metrics.set("chai_personas", &[], v.count() as f64);
         }
+        bot.resolve_account();
+        bot
+    }
+
+    fn resolve_account(&mut self) {
         // signal-cli's own record wins over the config: a stale signal.uuid makes
         // the bot ignore its own tags, or answer to somebody else's.
-        match bot.ask_own_uuid() {
+        let account = &self.cfg.signal.account;
+        let mut rpc = self.rpc.lock().expect("rpc lock");
+        let accounts = rpc.call("listAccounts", Value::Null);
+        let contacts = rpc.call(
+            "listContacts",
+            json!({"recipient":[account],"allRecipients":true}),
+        );
+        drop(rpc);
+        // getUserStatus may return the phone identity (PNI), not the ACI in tags.
+        let uuid = accounts
+            .iter()
+            .chain(&contacts)
+            .find_map(|rows| Self::own_uuid(rows, account));
+        if uuid.is_none() {
+            match &contacts {
+                Err(e) => eprintln!("[chai] listContacts failed: {e}"),
+                Ok(_) => eprintln!("[chai] listContacts gave no unambiguous account UUID"),
+            }
+        }
+        match uuid {
             Some(uuid) => {
-                if bot.uuid.is_empty() {
+                if self.uuid.is_empty() {
                     println!("[chai] account uuid resolved");
-                } else if !bot.uuid.eq_ignore_ascii_case(&uuid) {
+                } else if !self.uuid.eq_ignore_ascii_case(&uuid) {
                     eprintln!(
                         "[chai] signal.uuid is not this account's; using the one signal-cli \
                          has. Correct or clear signal.uuid"
                     );
                 }
-                bot.uuid = uuid;
+                self.uuid = uuid;
             }
-            None if bot.uuid.is_empty() => eprintln!(
+            None if self.uuid.is_empty() => eprintln!(
                 "[chai] could not learn this account's uuid; set signal.uuid or \
                  mentions by uuid will not match"
             ),
             None => eprintln!("[chai] could not check signal.uuid against signal-cli"),
         }
-        if let Some(name) = bot.own_profile().or_else(|| cfg.account_label(&bot.uuid)) {
-            cfg.llm.account.bind(name);
-        }
-        bot
+        let name = contacts
+            .ok()
+            .and_then(|rows| self.own_profile(&rows))
+            .or_else(|| self.cfg.account_label(&self.uuid));
+        self.cfg.llm.account.bind(name);
     }
 
     /// Only the self-hoster's profile can supply the account's live name.
     /// A tag, a contact nickname or a selected character cannot change it.
-    fn own_profile(&self) -> Option<String> {
+    fn own_profile(&self, contacts: &Value) -> Option<String> {
         let number = &self.cfg.signal.account;
-        let contacts = self
-            .rpc
-            .lock()
-            .expect("rpc lock")
-            .call(
-                "listContacts",
-                json!({"recipient":[number],"allRecipients":true}),
-            )
-            .ok()?;
         let mut rows = contacts.as_array()?.iter().filter(|row| {
             if self.uuid.is_empty() {
                 row["number"].as_str() == Some(number.as_str())
@@ -508,41 +524,20 @@ impl<'a> Bot<'a> {
         Arc::clone(&self.metrics)
     }
 
-    /// signal-cli knows it, so asking beats a config knob that is wrong by
-    /// default. A single-account daemon does not implement listAccounts, so the
-    /// fallback is its local contact record for our own number. Not
-    /// getUserStatus: that can report the phone number identity (PNI) as
-    /// `uuid`, and mentions carry the account identity (ACI).
-    fn ask_own_uuid(&self) -> Option<String> {
-        let account = self.cfg.signal.account.as_str();
-        let pick = |v: &Value| -> Option<String> {
-            let mut matching = v
-                .as_array()?
-                .iter()
-                .filter(|a| a["number"].as_str() == Some(account));
-            let row = matching.next()?;
-            if matching.next().is_some() {
-                return None;
-            }
-            ["uuid", "aci"]
-                .iter()
-                .filter_map(|k| row[*k].as_str())
-                .find(|s| crate::signal::is_aci(s))
-                .map(str::to_ascii_lowercase)
-        };
-
-        [
-            ("listAccounts", Value::Null),
-            (
-                "listContacts",
-                json!({"recipient": [account], "allRecipients": true}),
-            ),
-        ]
-        .into_iter()
-        .find_map(|(method, params)| {
-            let found = self.rpc.lock().expect("rpc lock").call(method, params);
-            found.ok().as_ref().and_then(pick)
-        })
+    fn own_uuid(rows: &Value, account: &str) -> Option<String> {
+        let mut matching = rows
+            .as_array()?
+            .iter()
+            .filter(|a| a["number"].as_str() == Some(account));
+        let row = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        ["uuid", "aci"]
+            .iter()
+            .filter_map(|k| row[*k].as_str())
+            .find(|s| crate::signal::is_aci(s))
+            .map(str::to_ascii_lowercase)
     }
 
     /// One worker, so a chat reply and a picture never compute at the same
@@ -3181,6 +3176,17 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{backend_excuse, strip_trigger};
+
+    #[test]
+    fn own_uuid_requires_one_matching_account_and_normalizes_aci() {
+        use super::{Bot, json};
+        let aci = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        let row = json!({"number":"+123", "aci":aci});
+        let rows = json!([{"number":"+456"}, row]);
+        assert_eq!(Bot::own_uuid(&rows, "+123"), Some(aci.to_ascii_lowercase()));
+        assert_eq!(Bot::own_uuid(&json!([row, row]), "+123"), None);
+        assert_eq!(Bot::own_uuid(&rows, "+789"), None);
+    }
 
     #[test]
     fn only_a_forget_me_the_bot_would_act_on_withdraws_everywhere() {

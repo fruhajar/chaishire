@@ -12,19 +12,17 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, Default)]
 pub(crate) struct Account {
     configured: Option<String>,
-    resolved: OnceLock<String>,
+    // A live lookup with no name must also supersede the offline label.
+    resolved: OnceLock<Option<String>>,
 }
 
 impl Account {
-    pub fn bind(&self, name: String) {
+    pub fn bind(&self, name: Option<String>) {
         let _ = self.resolved.set(name);
     }
 
     pub fn name(&self) -> Option<&str> {
-        self.resolved
-            .get()
-            .or(self.configured.as_ref())
-            .map(String::as_str)
+        self.resolved.get().unwrap_or(&self.configured).as_deref()
     }
 
     pub fn identity(&self) -> String {
